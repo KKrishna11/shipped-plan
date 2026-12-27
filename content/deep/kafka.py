@@ -3,14 +3,14 @@ PAGE = {
 "title": "Kafka",
 "standfirst": "A log that many services can read at once, at their own pace. The mental model takes an hour; everything after that is operations.",
 "what": {
-  "plain": "Kafka is a durable, ordered log that lives on disk and that many programs can read independently. A producer appends messages to a topic. Kafka keeps them, in order, in partitions. Any number of consumers read those partitions at their own speed, remembering their own position. Nothing is deleted when it is read; it is deleted when it expires.",
-  "picture": "An e-commerce site in India: every order event is published to an `orders` topic. The billing service reads it to raise an invoice, the warehouse service reads it to reserve stock, the analytics service reads it to update a dashboard, and the notification service reads it to send the WhatsApp. Four readers, one write, none of them waiting for the others, and a reader that was down for two hours can start where it stopped.",
-  "aside": "If you have used a message queue before: a queue deletes a message once it is consumed. A log does not. That single difference is why Kafka can serve four consumers with one message and a queue cannot."
+  "plain": "Kafka is an ordered log on disk that many programs read independently: producers append to a topic, the topic is split into partitions, and each consumer tracks its own position. Nothing is deleted when it is read, only when it expires.",
+  "picture": "In an Indian e-commerce site every order event goes to an `orders` topic that billing, warehouse, analytics and notifications each read at their own speed. A reader that was down for two hours resumes where it stopped while the other three keep going.",
+  "aside": "A queue deletes a message once it is consumed; a log does not. That one difference is why four services can read the same order and a queue cannot."
 },
 "why": {
-  "problem": "Without a log, a service that needs to tell four other services something has to call all four, handle four failures, and retry four ways. Add a fifth consumer and you edit the producer. If the analytics service is down, either the order fails or the event is lost. Everything is coupled to the producer's uptime.",
-  "before": "Before Kafka, LinkedIn's activity feed was a mesh of point-to-point pipes and batch jobs that ran behind. Jay Kreps' team built Kafka in 2010 around a simple idea borrowed from database write-ahead logs: make the log itself the integration point, and let consumers be responsible for their own position. It became open source in 2011 and is now the default plumbing in most large Indian product companies.",
-  "aside": "The name is a writer's name, not an acronym. Kreps has said he picked it because it sounded like a system for writing."
+  "problem": "Without a log, a service telling four others something has to call all four, handle four failures and retry four ways. If analytics is down, either the order fails or the event is lost.",
+  "before": "LinkedIn's activity feed was a mesh of point-to-point pipes and lagging batch jobs until Jay Kreps' team built Kafka in 2010 around the write-ahead log: make the log the integration point and let consumers own their position. It has been open source since 2011 and is now the default plumbing in most large Indian product companies.",
+  "aside": "The name is a writer's name, not an acronym. Kreps picked it because it sounded like a system for writing."
 },
 "concepts": [
   {"name": "Topics and partitions",
