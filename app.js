@@ -428,13 +428,15 @@ function viewDeep(slug) {
                '<div><p class="flow-text">' + esc(s.step) + "</p>" + codeBlock(s.code, s.lang || "js") + "</div></li>";
            }).join("");
            var fails = c.failures.map(function (f) {
-             return '<tr><td class="f-what">' + esc(f.what) + '</td><td class="f-why">' + esc(f.why) + '</td><td class="f-fix">' + esc(f.fix) + "</td></tr>";
+             return '<li class="fail"><p class="fail-what">' + esc(f.what) + "</p>" +
+               '<p class="fail-line"><span class="label">Why it happens</span>' + esc(f.why) + "</p>" +
+               '<p class="fail-line"><span class="label">What fixes it</span>' + esc(f.fix) + "</p></li>";
            }).join("");
            return '<div class="company"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.title) + "</h3>" +
              '<p class="company-context">' + esc(c.context) + "</p>" +
              '<p class="label-row">The flow, in order</p><ol class="flow">' + flow + "</ol>" +
              '<p class="label-row">What breaks in production</p>' +
-             '<div class="table-wrap"><table class="fails"><thead><tr><th>What you see</th><th>Why</th><th>What fixes it</th></tr></thead><tbody>' + fails + "</tbody></table></div>" +
+             '<ul class="fails-list">' + fails + "</ul>" +
              '<p class="company-q"><span class="label">The question that follows</span>' + esc(c.question) + "</p></div>";
          }).join("") + "</section>";
   }
