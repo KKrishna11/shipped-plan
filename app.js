@@ -186,28 +186,106 @@ function deepStrip() {
 }
 
 function viewContents(data) {
-  var sections = data.categories.map(function (c) {
-    var items = c.entries.map(function (e) {
-      var cls = e.hasPage ? "entry" : "entry missing";
-      var href = e.hasPage ? '#/skill/' + e.slug : null;
-      var label = esc(e.name);
-      var inner = href ? '<a class="' + cls + '" href="' + href + '">' + label + "</a>"
-                       : '<span class="' + cls + '">' + label + '<span class="entry-note">no page yet</span></span>';
-      return "<li>" + inner + "</li>";
-    }).join("");
-    return '<section class="cat">' +
-      '<div class="cat-head"><h3 class="cat-name">' + esc(c.name) + "</h3>" +
-      '<span class="cat-count">' + c.entries.length + "</span></div>" +
-      '<ul class="entries">' + items + "</ul></section>";
-  }).join("");
+  var ALIAS = {
+    js: ["javascript", "nextjs", "nodejs", "expressjs"],
+    ts: ["typescript"],
+    py: ["python", "pandas", "pytorch"],
+    k8s: ["kubernetes"],
+    db: ["sql", "nosql", "postgres", "mysql", "mongodb"],
+    "react": ["reactjs", "react native"],
+    "node": ["nodejs", "nextjs"],
+    "ai": ["ai agents", "llm applications", "machine learning"],
+    "ml": ["machine learning", "pytorch", "tensorflow"],
+    "ci": ["cicd", "ci/cd", "github actions"],
+    "api": ["rest apis", "graphql", "grpc", "api design"],
+  };
+  var rows = [];
+  data.categories.forEach(function (c) {
+    c.entries.forEach(function (e) {
+      var deep = window.DEEP && window.DEEP[e.slug];
+      rows.push({
+        name: e.name, slug: e.slug, cat: c.name, hasPage: !!e.hasPage,
+        deep: !!deep, interview: !!(deep && deep.interview && deep.interview.length),
+        key: (e.name + " " + e.slug.replace(/-/g, " ") + " " + c.name).toLowerCase(),
+      });
+    });
+  });
+  var interviewCount = rows.filter(function (r) { return r.interview; }).length;
 
-  main.innerHTML = '' +
+  var state = { q: "", cat: "all", interview: false, page: "all" };
+
+  function matches(r) {
+    if (state.cat !== "all" && r.cat !== state.cat) return false;
+    if (state.interview && !r.interview) return false;
+    if (state.page === "full" && !r.deep) return false;
+    if (state.page === "none" && r.hasPage) return false;
+    var q = state.q.trim().toLowerCase();
+    if (!q) return true;
+    if (q === "interview") return r.interview;
+    if (r.key.indexOf(q) > -1) return true;
+    var al = ALIAS[q];
+    if (al) {
+      for (var i = 0; i < al.length; i++) if (r.key.indexOf(al[i]) > -1) return true;
+    }
+    return false;
+  }
+
+  function entryEl(r) {
+    var cls = "entry" + (r.hasPage ? "" : " missing");
+    var mark = r.interview ? '<span class="entry-interview" title="Carries interview questions">interview</span>' : "";
+    if (!r.hasPage) return '<span class="' + cls + '">' + esc(r.name) + mark + '<span class="entry-note">no page yet</span></span>';
+    return '<a class="' + cls + '" href="#/skill/' + r.slug + '">' + esc(r.name) + mark + "</a>";
+  }
+
+  function render() {
+    var shown = rows.filter(matches);
+    var byCat = {};
+    shown.forEach(function (r) { (byCat[r.cat] = byCat[r.cat] || []).push(r); });
+    var sections = Object.keys(byCat).map(function (name) {
+      return '<section class="cat"><div class="cat-head"><h3 class="cat-name">' + esc(name) + "</h3>" +
+        '<span class="cat-count">' + byCat[name].length + "</span></div>" +
+        '<ul class="entries">' + byCat[name].map(function (r) { return "<li>" + entryEl(r) + "</li>"; }).join("") + "</ul></section>";
+    }).join("");
+    document.getElementById("skill-list").innerHTML = sections ||
+      '<p class="lede">Nothing matches that. Try a shorter word, or clear the filters.</p>';
+    document.getElementById("shown-count").textContent = shown.length + " of " + rows.length + " skills";
+  }
+
+  var cats = ["all"].concat(data.categories.map(function (c) { return c.name; }));
+  main.innerHTML = "" +
     '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Every skill</span></div>' +
     '<h1 class="plan-title">The sheet, column by column</h1>' +
     '<p class="lede">Same order as your sheet, so you can open them side by side and check every column lines up.</p>' +
     coverageLine(data.counts) +
+    '<p class="interview-line"><span class="itag">' + interviewCount + ' carry interview questions</span>' +
+    "Start with those if a placement season is close.</p>" +
     deepStrip() +
-    '<div class="cats">' + sections + "</div>";
+    '<div class="finder">' +
+    '<input id="q" class="finder-q" type="search" placeholder="Search a skill, or try js, k8s, interview" aria-label="Search skills" autocomplete="off">' +
+    '<select id="cat" class="finder-cat" aria-label="Filter by column">' +
+    cats.map(function (c) { return '<option value="' + esc(c) + '">' + (c === "all" ? "Every column" : esc(c)) + "</option>"; }).join("") +
+    "</select>" +
+    '<div class="finder-chips">' +
+    '<button type="button" class="chip" data-f="interview">Interview ready</button>' +
+    '<button type="button" class="chip" data-f="full">Full page</button>' +
+    '<button type="button" class="chip" data-f="none">No page yet</button>' +
+    '<span id="shown-count" class="finder-count"></span>' +
+    "</div></div>" +
+    '<div class="cats" id="skill-list"></div>';
+
+  var q = document.getElementById("q");
+  q.addEventListener("input", function () { state.q = q.value; render(); });
+  document.getElementById("cat").addEventListener("change", function (e) { state.cat = e.target.value; render(); });
+  [].forEach.call(document.querySelectorAll(".chip"), function (b) {
+    b.addEventListener("click", function () {
+      var f = b.getAttribute("data-f");
+      if (f === "interview") { state.interview = !state.interview; b.classList.toggle("on", state.interview); }
+      if (f === "full") { state.page = state.page === "full" ? "all" : "full"; b.classList.toggle("on", state.page === "full"); }
+      if (f === "none") { state.page = state.page === "none" ? "all" : "none"; b.classList.toggle("on", state.page === "none"); }
+      render();
+    });
+  });
+  render();
   document.title = "Every skill on the sheet — Shipped";
   document.getElementById("topbar-meta").textContent = data.counts.entries + " entries";
 }
