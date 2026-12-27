@@ -103,7 +103,7 @@ def lanes():
 
 
 def loop():
-    h = 268
+    h = 300
     out = ['<svg viewBox="0 0 %d %d" role="img" aria-label="The event loop: stack, Web APIs, queues">' % (W, h)]
     rows = [("Call stack", "one function at a time, top runs first"),
             ("Web APIs", "timers, fetch, DOM events wait out here"),
@@ -117,8 +117,8 @@ def loop():
         if i < 3:
             out.append('<line x1="24" y1="%d" x2="24" y2="%d" stroke="#17130F" stroke-width="1.2"/>' % (y + 48, y + 60))
             out.append('<path d="M24 %d l-4 -7 h8 z" fill="#17130F"/>' % (y + 61))
-    out.append('<text x="34" y="196" %s font-size="9" fill="#5C5147">every tick: drain microtasks first</text>' % FONT)
-    out.append('<text x="6" y="258" %s font-size="9.5" fill="#9A3B22">a 5s sync function freezes all four: nothing renders, nothing clicks</text>' % FONT)
+    out.append('<text x="6" y="262" %s font-size="9" fill="#5C5147">every tick: microtasks drain first, then one macrotask, then render</text>' % FONT)
+    out.append('<text x="6" y="284" %s font-size="9.5" fill="#9A3B22">a 5s sync function freezes all four: nothing renders, nothing clicks</text>' % FONT)
     out.append("</svg>")
     return "".join(out)
 
