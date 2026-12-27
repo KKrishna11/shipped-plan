@@ -9,6 +9,11 @@ on:
   # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
+  # Pull the sheet again every 30 minutes, so a rename in the sheet reaches the site
+  # without anyone pushing code.
+  schedule:
+    - cron: "*/30 * * * *"
+
 # Sets permissions of the GITHUB_TOKEN to allow deployment to GitHub Pages
 permissions:
   contents: read
@@ -33,6 +38,12 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+      - name: Pull the sheet
+        continue-on-error: true
+        run: |
+          curl -sSfL --max-time 30 "$SHEET_CSV_URL" -o data/sheet.csv && echo "sheet pulled" || echo "sheet not readable, using the copy built with the site"
+        env:
+          SHEET_CSV_URL: https://docs.google.com/spreadsheets/d/1PKfYvRW-4bolD_HoSIevYzHbvGG2R38v5SUIUdEW2VI/gviz/tq?tqx=out:csv&gid=0
       - name: Build the skill pages
         run: python3 scripts/build_pages.py
       - name: Upload artifact
