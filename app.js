@@ -297,15 +297,197 @@ function viewPortfolio(data) {
   document.getElementById("topbar-meta").textContent = items.length + " shipped";
 }
 
+
+/* ---------- deep learning pages ---------- */
+var KEYWORDS = {
+  js: "const let var function return if else for while of in new class extends async await try catch finally throw typeof instanceof this null undefined true false import export from default switch case break continue delete do yield",
+  py: "def class return if elif else for while in not and or import from as with try except finally raise lambda None True False yield async await pass global",
+  sql: "SELECT FROM WHERE JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER LIMIT INSERT INTO VALUES UPDATE SET DELETE CREATE INDEX TABLE BEGIN COMMIT ROLLBACK ALTER ADD CONSTRAINT PRIMARY KEY FOREIGN RETURNS AS AND OR NOT NULL",
+  bash: "curl docker run build if then fi for do done echo export cd git npm node python3 tools sh",
+  yaml: "true false"
+};
+
+function hl(code, lang) {
+  var kw = (KEYWORDS[lang] || "").split(" ").filter(Boolean);
+  var pattern = /(\/\/[^\n]*|#[^\n]*|--[^\n]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|\b\d+(?:\.\d+)?\b)/g;
+  var parts = String(code).split(pattern);
+  var out = "";
+  for (var i = 0; i < parts.length; i++) {
+    var t = parts[i];
+    if (t === undefined || t === "") continue;
+    if (/^\/\//.test(t) || /^#/.test(t) || /^--/.test(t)) { out += '<span class="c-com">' + esc(t) + "</span>"; continue; }
+    if (/^["'`]/.test(t)) { out += '<span class="c-str">' + esc(t) + "</span>"; continue; }
+    if (/^\d/.test(t)) { out += '<span class="c-num">' + esc(t) + "</span>"; continue; }
+    if (kw.length) {
+      out += t.replace(/[A-Za-z_][A-Za-z0-9_]*/g, function (w) {
+        return kw.indexOf(w) > -1 || kw.indexOf(w.toUpperCase()) > -1
+          ? '<span class="c-kw">' + esc(w) + "</span>" : esc(w);
+      });
+    } else {
+      out += esc(t);
+    }
+  }
+  return out;
+}
+
+function codeBlock(code, lang) {
+  var l = lang || "js";
+  return '<div class="code"><div class="code-bar"><span>' + esc(l) + '</span>' +
+    '<button type="button" class="copy" data-copy>Copy</button></div>' +
+    '<pre><code class="lang-' + l + '">' + hl(code, l) + "</code></pre></div>";
+}
+
+function wordsOf(x) {
+  if (typeof x === "string") return (x.match(/[A-Za-z0-9'’-]+/g) || []).length;
+  if (Array.isArray(x)) return x.reduce(function (n, v) { return n + wordsOf(v); }, 0);
+  if (x && typeof x === "object") return Object.keys(x).reduce(function (n, k) { return n + wordsOf(x[k]); }, 0);
+  return 0;
+}
+
+function deepOrder() {
+  return Object.keys(window.DEEP || {});
+}
+
+function viewDeep(slug) {
+  var p = window.DEEP[slug];
+  if (!p) return false;
+  var order = deepOrder();
+  var idx = order.indexOf(slug);
+  var prev = idx > 0 ? order[idx - 1] : null;
+  var next = idx > -1 && idx < order.length - 1 ? order[idx + 1] : null;
+  var words = wordsOf(p);
+  var minutes = Math.max(1, Math.round(words / 200));
+  var titleOf = function (s) { return (window.DEEP[s] && window.DEEP[s].title) || s; };
+
+  var toc = [
+    ["what", "1. What it is"],
+    ["why", "2. Why it exists"],
+    ["concepts", "3. Core concepts"],
+    ["worked", "4. Worked examples"],
+    ["mistakes", "5. The mistakes everyone makes"],
+    ["company", "6. In a real product"],
+    ["interview", "7. Interview questions"],
+    ["practice", "8. Practice"],
+    ["next", "9. What to read next"]
+  ].filter(function (t) { return t[0] !== "company" || (p.company && p.company.length); });
+
+  var h = "";
+  h += '<div class="crumbs"><a href="#/contents">Every skill</a><span class="sep">/</span><span>' + esc(p.title) + "</span></div>";
+  h += '<header class="deep-head"><h1 class="week-name">' + esc(p.title) + "</h1>" +
+       '<p class="deep-standfirst">' + esc(p.standfirst || "") + "</p>" +
+       '<p class="deep-meta">' + words.toLocaleString() + " words · about " + minutes + " minutes · " + (toc.length) + " sections</p></header>";
+
+  h += '<details class="toc-mobile"><summary>Contents</summary><ol>' +
+       toc.map(function (t) { return '<li><a href="#' + t[0] + '">' + esc(t[1]) + "</a></li>"; }).join("") +
+       "</ol></details>";
+  h += '<nav class="toc" aria-label="Contents"><p class="toc-label">Contents</p><ol>' +
+       toc.map(function (t) { return '<li><a href="#' + t[0] + '">' + esc(t[1]) + "</a></li>"; }).join("") +
+       "</ol></nav>";
+
+  h += '<article class="deep">';
+  h += '<section id="what"><h2>1. What it is</h2><p class="lead-p">' + esc(p.what.plain) + "</p>" +
+       '<p class="picture"><span class="label">Where you meet it</span>' + esc(p.what.picture) + "</p>" +
+       (p.what.aside ? '<p class="aside">' + esc(p.what.aside) + "</p>" : "") + "</section>";
+
+  h += '<section id="why"><h2>2. Why it exists</h2><p class="lead-p">' + esc(p.why.problem) + "</p>" +
+       '<p class="picture"><span class="label">What people did before</span>' + esc(p.why.before) + "</p>" +
+       (p.why.aside ? '<p class="aside">' + esc(p.why.aside) + "</p>" : "") + "</section>";
+
+  h += '<section id="concepts"><h2>3. Core concepts, in order</h2>' +
+       p.concepts.map(function (c, i) {
+         return '<div class="concept" id="c-' + slugify(c.name) + '">' +
+           '<h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.name) + "</h3>" +
+           '<p>' + esc(c.body) + "</p>" + codeBlock(c.code, c.lang || "js") + "</div>";
+       }).join("") + "</section>";
+
+  h += '<section id="worked"><h2>4. Worked examples</h2>' +
+       p.worked.map(function (w, i) {
+         var steps = w.steps.map(function (s, j) {
+           return '<li class="step"><p class="step-text">' + esc(s.text) + "</p>" + codeBlock(s.code, s.lang || "js") + "</li>";
+         }).join("");
+         return '<div class="worked"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(w.title) + "</h3>" +
+           '<p class="worked-problem"><span class="label">The problem</span>' + esc(w.problem) + "</p>" +
+           '<ol class="steps">' + steps + "</ol>" +
+           '<p class="worked-final"><span class="label">What you end up with</span>' + esc(w.final) + "</p></div>";
+       }).join("") + "</section>";
+
+  h += '<section id="mistakes"><h2>5. The mistakes everyone makes</h2>' +
+       p.mistakes.map(function (m) {
+         return '<div class="mistake"><h3>' + esc(m.title) + "</h3>" +
+           '<div class="wrong"><span class="tag">Wrong</span>' + codeBlock(m.wrong, "js") + "</div>" +
+           '<div class="right"><span class="tag">Right</span>' + codeBlock(m.right, "js") + "</div>" +
+           '<p class="why"><span class="label">Why</span>' + esc(m.why) + "</p></div>";
+       }).join("") + "</section>";
+
+  if (p.company && p.company.length) {
+    h += '<section id="company"><h2>6. In a real product</h2>' +
+         '<p class="section-intro">This is the layer a textbook skips: how the thing actually appears in a company that runs it, where it breaks, and the question that follows.</p>' +
+         p.company.map(function (c, i) {
+           var flow = c.flow.map(function (s, j) {
+             return '<li class="flow-step"><span class="flow-no">' + (j + 1) + "</span>" +
+               '<div><p class="flow-text">' + esc(s.step) + "</p>" + codeBlock(s.code, s.lang || "js") + "</div></li>";
+           }).join("");
+           var fails = c.failures.map(function (f) {
+             return '<tr><td class="f-what">' + esc(f.what) + '</td><td class="f-why">' + esc(f.why) + '</td><td class="f-fix">' + esc(f.fix) + "</td></tr>";
+           }).join("");
+           return '<div class="company"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.title) + "</h3>" +
+             '<p class="company-context">' + esc(c.context) + "</p>" +
+             '<p class="label-row">The flow, in order</p><ol class="flow">' + flow + "</ol>" +
+             '<p class="label-row">What breaks in production</p>' +
+             '<div class="table-wrap"><table class="fails"><thead><tr><th>What you see</th><th>Why</th><th>What fixes it</th></tr></thead><tbody>' + fails + "</tbody></table></div>" +
+             '<p class="company-q"><span class="label">The question that follows</span>' + esc(c.question) + "</p></div>";
+         }).join("") + "</section>";
+  }
+
+  h += '<section id="interview"><h2>' + (p.company && p.company.length ? "7" : "6") + ". Interview questions</h2><ol class=\"qa\">" +
+       p.interview.map(function (q) {
+         return '<li><p class="q">' + esc(q.q) + '</p><p class="a">' + esc(q.a) + "</p></li>";
+       }).join("") + "</ol></section>";
+
+  h += '<section id="practice"><h2>' + (p.company && p.company.length ? "8" : "7") + ". Practice</h2>" +
+       p.practice.map(function (t, i) {
+         return '<div class="practice"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(t.task) + "</h3>" +
+           '<details><summary>What a good answer looks like</summary><p>' + esc(t.good) + "</p></details></div>";
+       }).join("") + "</section>";
+
+  h += '<section id="next"><h2>' + (p.company && p.company.length ? "9" : "8") + ". What to read next</h2><ul class=\"reads\">" +
+       (p.next || []).map(function (n) {
+         var host = "";
+         try { host = new URL(n[1]).hostname.replace(/^www\./, ""); } catch (e) {}
+         return '<li><a href="' + esc(n[1]) + '" target="_blank" rel="noopener noreferrer">' + esc(n[0]) + "</a>" +
+           '<span class="read-host">' + esc(host) + "</span></li>";
+       }).join("") + "</ul></section>";
+  h += "</article>";
+
+  h += '<div class="pager deep-pager">' +
+    (prev ? '<a href="#/skill/' + prev + '">← ' + esc(titleOf(prev)) + "</a>" : "<span></span>") +
+    '<span class="spacer"></span>' +
+    (next ? '<a href="#/skill/' + next + '">' + esc(titleOf(next)) + " →</a>" : '<a href="#/contents">Every skill →</a>') +
+    "</div>";
+
+  main.innerHTML = h;
+  main.classList.add("deep-shell");
+  document.title = p.title + " — Shipped";
+  document.getElementById("topbar-meta").textContent = minutes + " min read";
+  return true;
+}
+
 /* ---------- router ---------- */
 function route() {
+  main.classList.remove("deep-shell");
   var seg = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   getData().then(function (data) {
-    if (document.body.dataset.skill) return viewSkill(data, document.body.dataset.skill);
+    if (document.body.dataset.skill) {
+      if (window.DEEP && window.DEEP[document.body.dataset.skill]) return viewDeep(document.body.dataset.skill);
+      return viewSkill(data, document.body.dataset.skill);
+    }
     if (!seg.length) return viewHome(data);
     if (seg[0] === "contents") return viewContents(data);
     if (seg[0] === "stage") return viewStage(data, seg[1]);
-    if (seg[0] === "skill" && seg[1]) return viewSkill(data, seg[1]);
+    if (seg[0] === "skill" && seg[1]) {
+      if (window.DEEP && window.DEEP[seg[1]]) return viewDeep(seg[1]);
+      return viewSkill(data, seg[1]);
+    }
     if (seg[0] === "portfolio") return viewPortfolio(data);
     return viewHome(data);
   });
@@ -313,6 +495,17 @@ function route() {
 }
 
 document.addEventListener("click", function (e) {
+  var copy = e.target.closest ? e.target.closest("[data-copy]") : null;
+  if (copy) {
+    var pre = copy.parentNode.querySelector("code");
+    var text = pre ? pre.textContent : "";
+    var done = function () { copy.textContent = "Copied"; setTimeout(function () { copy.textContent = "Copy"; }, 1400); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () { selectCode(pre); done(); });
+    } else { selectCode(pre); done(); }
+    return;
+  }
+
   var btn = e.target.closest ? e.target.closest("#ship-skill") : null;
   if (btn) {
     var slug = btn.getAttribute("data-slug");
@@ -321,6 +514,15 @@ document.addEventListener("click", function (e) {
     getData().then(function (d) { viewSkill(d, slug); });
   }
 });
+
+function selectCode(node) {
+  if (!node || !window.getSelection) return;
+  var range = document.createRange();
+  range.selectNodeContents(node);
+  var sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
 
 document.addEventListener("input", function (e) {
   if (e.target && e.target.id === "student-name") {
