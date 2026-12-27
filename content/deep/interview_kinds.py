@@ -11,3 +11,6 @@ KINDS = {
 
 KINDS["prompt-engineering"] = ["fundamentals", "system design", "fundamentals", "debugging", "system design",
                                "fundamentals", "system design", "fundamentals", "debugging", "debugging"]
+
+KINDS["transformer-architecture"] = ["fundamentals", "fundamentals", "system design", "fundamentals", "system design",
+                                    "fundamentals", "system design", "fundamentals", "debugging", "debugging"]
