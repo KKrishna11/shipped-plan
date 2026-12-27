@@ -4,9 +4,9 @@
    The page copy for each skill comes from data/skills.js (generated from content/). */
 
 var CONFIG = {
-  // Paste the published-CSV link of the sheet tab here, e.g.
-  // https://docs.google.com/spreadsheets/d/<ID>/gviz/tq?tqx=out:csv&sheet=Sheet1
-  SHEET_CSV_URL: ""
+  // The sheet's own CSV export. Works while the sheet is shared as "anyone with the link can view";
+  // no publishing needed. Change the gid if the tab changes.
+  SHEET_CSV_URL: "https://docs.google.com/spreadsheets/d/1PKfYvRW-4bolD_HoSIevYzHbvGG2R38v5SUIUdEW2VI/gviz/tq?tqx=out:csv&gid=0"
 };
 
 var STORE_KEY = "shipped.progress.v2";
@@ -91,20 +91,32 @@ function counts(cats) {
   return { entries: entries, distinct: Object.keys(seen).length, pages: pages };
 }
 
+function readCSV(url, bundled) {
+  return fetch(url, { cache: "no-store" })
+    .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.text(); })
+    .then(function (txt) {
+      if (!txt || txt.indexOf(",") === -1) throw new Error("not csv");
+      var cats = fromSheet(parseCSV(txt), bundled);
+      if (!cats || !cats.length) throw new Error("empty");
+      return cats;
+    });
+}
+
 function getData() {
   if (cache) return Promise.resolve(cache);
   var bundled = window.SKILLS_DATA;
   var base = { categories: bundled.categories, stages: bundled.stages };
-  var p = CONFIG.SHEET_CSV_URL
-    ? fetch(CONFIG.SHEET_CSV_URL, { cache: "no-store" })
-        .then(function (r) { if (!r.ok) throw new Error("sheet"); return r.text(); })
-        .then(function (txt) {
-          var cats = fromSheet(parseCSV(txt), bundled);
-          return cats ? { categories: cats, stages: base.stages } : base;
-        })
-        .catch(function () { return base; })
-    : Promise.resolve(base);
-  return p.then(function (d) { d.counts = counts(d.categories); cache = d; return d; });
+  // 1. the sheet itself, 2. the copy CI pulled on the last run, 3. the copy built with the site
+  var chain = readCSV(CONFIG.SHEET_CSV_URL, bundled)
+    .catch(function () { return readCSV("data/sheet.csv", bundled); })
+    .catch(function () { return base.categories; });
+  return chain.then(function (cats) {
+    var d = { categories: cats, stages: base.stages };
+    d.counts = counts(cats);
+    d.source = cats === base.categories ? "built in" : "sheet";
+    cache = d;
+    return d;
+  });
 }
 
 function findSkill(data, slug) {
