@@ -529,3 +529,18 @@ html,body{overflow-x:hidden}
 .video-title{display:block;font-weight:600;font-size:14.5px;line-height:1.35}
 .video-meta{display:block;font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;text-transform:uppercase;color:var(--soft);margin:5px 0 7px}
 .video-why{display:block;font-size:13.5px;line-height:1.5;color:#4A4038}
+
+/* interview material: visible, but quiet */
+.itag{display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:9.5px;letter-spacing:.13em;text-transform:uppercase;color:#8A5A22;border:1px solid #D8C3A2;background:#F6EEDF;padding:2px 6px;border-radius:2px;vertical-align:middle;margin-right:8px}
+.itag svg{width:11px;height:11px;flex:none}
+.itag-big{font-size:10.5px;margin:0 0 0 10px;vertical-align:2px}
+.interview-note{font-size:13.5px;color:var(--soft);margin:-6px 0 10px}
+.qa .q .itag{margin-right:7px;transform:translateY(-1px)}
+.ionly-bar{margin:14px 0 0}
+.ionly-toggle,.ionly-back{font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:#3A322A;background:transparent;border:1px solid var(--rule-strong);padding:7px 10px;cursor:pointer}
+.ionly-toggle:hover,.ionly-back:hover{background:var(--paper-2)}
+.ionly-back{display:none}
+body.ionly .ionly-toggle{display:none}
+body.ionly .ionly-back{display:inline-block;position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:30;background:var(--paper);box-shadow:0 2px 10px rgba(0,0,0,.16)}
+body.ionly .deep > *:not(#interview){display:none}
+body.ionly .deep > #interview{padding-top:6px}
