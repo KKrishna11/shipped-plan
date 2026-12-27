@@ -115,6 +115,21 @@ def main():
             with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
                 f.write(page)
             made += 1
+    skill_slugs = set(e["slug"] for c in cats for e in c["entries"])
+    for dslug, dpage in deep.items():
+        if dslug in skill_slugs:
+            continue
+        out = os.path.join(ROOT, "skill", dslug)
+        os.makedirs(out, exist_ok=True)
+        title = "%s: the full page" % dpage.get("title", dslug)
+        desc = (dpage.get("standfirst") or "")[:180]
+        page = SHELL.format(
+            title=html.escape(title), desc=html.escape(desc),
+            slug=html.escape(dslug), name=html.escape(dpage.get("title", dslug)),
+            cat="Deep dive")
+        with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
+            f.write(page)
+        made += 1
     print("entries", total, "distinct", len(seen), "pages", made, "deep", len(deep))
 
 SHELL = """<!doctype html>
