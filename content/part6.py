@@ -15,3 +15,12 @@ s("prompt-engineering",
   "A prompt is an interface: an input contract, an output contract, and a failure mode you have to catch in code. Treating it as a conversation is why most prompts are rewritten every week.",
   "An extraction service that turns messy WhatsApp order messages into a validated JSON order, with a retry path and an eval set of fifty real messages.",
   "The failure is never 'the model is dumb'. It is a schema the model cannot satisfy, a document longer than the window, or an instruction the data can override.")
+
+s("transformer-architecture",
+  "The block, encoder and decoder stacks, residuals and layer norm, heads and width, depth, positional encoding, base versus chat models, and how the architecture sets latency and memory.",
+  "Every model card and every serving bill is explained by this one diagram. Learn the block and the numbers stop being trivia.",
+  [("The Illustrated Transformer", "https://jalammar.github.io/illustrated-transformer/"),
+   ("Attention Is All You Need", "https://arxiv.org/abs/1706.03762")],
+  "Attention made sequences parallel, and parallelism made scale possible. Depth buys reasoning, width buys capacity, and the KV cache is what you pay for both at serving time.",
+  "A script that reads any Hugging Face model card and prints its serving budget: weights, KV cache per request, and the concurrency that fits one GPU.",
+  "The failure is never the architecture. It is a context limit raised without counting the KV cache, a base model served in a chat product, or a head count that does not divide the width.")
