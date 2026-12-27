@@ -409,17 +409,21 @@ function viewDeep(slug) {
   var minutes = Math.max(1, Math.round(words / 200));
   var titleOf = function (s) { return (window.DEEP[s] && window.DEEP[s].title) || s; };
 
-  var toc = [
-    ["what", "1. What it is"],
-    ["why", "2. Why it exists"],
-    ["concepts", "3. Core concepts"],
-    ["worked", "4. Worked examples"],
-    ["mistakes", "5. The mistakes everyone makes"],
-    ["company", "6. In a real product"],
-    ["interview", "7. Interview questions"],
-    ["practice", "8. Practice"],
-    ["next", "9. What to read next"]
-  ].filter(function (t) { return t[0] !== "company" || (p.company && p.company.length); });
+  var secs = [
+    ["what", "What it is"],
+    ["why", "Why it exists"],
+    ["concepts", "Core concepts"],
+    ["worked", "Worked examples"],
+    ["mistakes", "The mistakes everyone makes"],
+  ];
+  if (p.company && p.company.length) secs.push(["company", "In a real product"]);
+  if (p.projects && p.projects.length) secs.push(["projects", "Projects to build"]);
+  secs.push(["interview", "Interview questions"]);
+  secs.push(["practice", "Practice"]);
+  secs.push(["next", "What to read next"]);
+  var NUM = {};
+  secs.forEach(function (x, i) { NUM[x[0]] = i + 1; });
+  var toc = secs.map(function (x) { return [x[0], NUM[x[0]] + ". " + x[1]]; });
 
   var h = "";
   h += '<div class="crumbs"><a href="#/contents">Every skill</a><span class="sep">/</span><span>' + esc(p.title) + "</span></div>";
@@ -474,7 +478,7 @@ function viewDeep(slug) {
        }).join("") + "</section>";
 
   if (p.company && p.company.length) {
-    h += '<section id="company"><h2>6. In a real product</h2>' +
+    h += '<section id="company"><h2>' + NUM.company + '. In a real product</h2>' +
          '<p class="section-intro">This is the layer a textbook skips: how the thing actually appears in a company that runs it, where it breaks, and the question that follows.</p>' +
          p.company.map(function (c, i) {
            var flow = c.flow.map(function (s, j) {
@@ -496,7 +500,25 @@ function viewDeep(slug) {
          }).join("") + "</section>";
   }
 
-  h += '<section id="interview"><h2>' + (p.company && p.company.length ? "7" : "6") + ". Interview questions" +
+  if (p.projects && p.projects.length) {
+    h += '<section id="projects"><h2>' + NUM.projects + '. Projects to build</h2>' +
+      '<p class="lead-p">Each one is sized to finish, and each one is something you can talk about in an interview without inventing anything. The code is a starting point, not the answer.</p>' +
+      p.projects.map(function (pr, i) {
+        var steps = pr.steps.map(function (st, j) {
+          return '<li class="flow-step"><span class="flow-no">' + (j + 1) + "</span>" +
+            '<div><p class="flow-text">' + esc(st.text) + "</p>" + (st.code ? codeBlock(st.code, st.lang || "js") : "") + "</div></li>";
+        }).join("");
+        var done = pr.done.map(function (d) { return "<li>" + esc(d) + "</li>"; }).join("");
+        return '<div class="proj"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(pr.title) + "</h3>" +
+          '<p class="proj-brief">' + esc(pr.brief) + "</p>" +
+          '<p class="proj-meta">' + esc(pr.time) + " · " + esc(pr.stack) + "</p>" +
+          '<p class="label-row">Steps, in order</p><ol class="flow">' + steps + "</ol>" +
+          '<p class="label-row">What finished looks like</p><ul class="proj-done">' + done + "</ul>" +
+          '<p class="proj-learn"><span class="label">What you learn</span>' + esc(pr.learn) + "</p></div>";
+      }).join("") + "</section>";
+  }
+
+  h += '<section id="interview"><h2>' + NUM.interview + ". Interview questions" +
        itag("Interview", true) + "</h2>" +
        '<p class="interview-note">' + p.interview.length + " questions, each tagged by the kind of answer it wants. Nothing here is a trick question.</p>" +
        '<ol class="qa">' +
@@ -504,13 +526,13 @@ function viewDeep(slug) {
          return '<li><p class="q">' + itag(q.kind) + esc(q.q) + '</p><p class="a">' + esc(q.a) + "</p></li>";
        }).join("") + "</ol></section>";
 
-  h += '<section id="practice"><h2>' + (p.company && p.company.length ? "8" : "7") + ". Practice</h2>" +
+  h += '<section id="practice"><h2>' + NUM.practice + ". Practice</h2>" +
        p.practice.map(function (t, i) {
          return '<div class="practice"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(t.task) + "</h3>" +
            '<details><summary>What a good answer looks like</summary><p>' + esc(t.good) + "</p></details></div>";
        }).join("") + "</section>";
 
-  h += '<section id="next"><h2>' + (p.company && p.company.length ? "9" : "8") + ". What to read next</h2><ul class=\"reads\">" +
+  h += '<section id="next"><h2>' + NUM.next + '. What to read next</h2><ul class="reads">' +
        (p.next || []).map(function (n) {
          var host = "";
          try { host = new URL(n[1]).hostname.replace(/^www\./, ""); } catch (e) {}
