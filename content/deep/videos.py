@@ -125,3 +125,16 @@ VIDEOS = {
         },
     },
 }
+
+VIDEOS["prompt-engineering"] = {
+    "A prompt is a specification with five parts": {
+        "id": "_ZvnD73m40o", "title": "Prompt Engineering Tutorial - Master ChatGPT and LLM Responses",
+        "channel": "freeCodeCamp.org", "length": "41:36", "views": "2.6M",
+        "why": "The most-watched real course on this list, and it works through instructions, context and output format in order rather than listing tricks. Watch the first 15 minutes before writing your own prompt.",
+    },
+    "Force a shape, then validate it": {
+        "id": "yj-wSRJwrrc", "title": "Pydantic is all you need",
+        "channel": "AI Engineer", "length": "17:55", "views": "226.7K",
+        "why": "The talk that made schema-first extraction the standard: why you validate model output with a typed schema, and how retries and parsing fit together in production.",
+    },
+}
