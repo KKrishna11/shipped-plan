@@ -3,14 +3,14 @@ PAGE = {
 "title": "JavaScript",
 "standfirst": "The language every browser runs. Learn it properly and the frameworks stop being magic; skip it and every bug looks random.",
 "what": {
-  "plain": "JavaScript is the programming language a web page runs in the browser. It reads the page, waits for things you do (a click, a scroll, a form submit), changes what is on screen, and talks to servers over the network. It is also the language of Node.js, which means the same syntax now runs on servers, build tools and scripts on your laptop.",
-  "picture": "Picture a food delivery app. You tap 'Order'. Nothing about that tap is HTML: a JavaScript event listener fires, reads the cart out of memory, sends a POST request to the restaurant's server, shows a spinner while it waits, then replaces the spinner with a confirmation. Later, a WebSocket pushes the rider's location and the same page redraws a moving dot on a map. All of that is one file of JavaScript, running on a phone, with no page reload.",
-  "aside": "If you have written Python or Java, the syntax will take an afternoon. The parts that will actually cost you weeks are asynchronous code, `this`, and the fact that types are checked while the program runs rather than before it starts."
+  "plain": "JavaScript is the language a web page runs: it reacts to a tap, changes what is on screen and talks to servers. The same syntax runs on a server under Node.js, so one file can validate a form in the browser and charge a card in your backend.",
+  "picture": "In a food delivery app, tapping 'Order' fires an event listener that reads the cart, POSTs to the restaurant's server and swaps a spinner for a confirmation. Later a WebSocket pushes the rider's position and the same page redraws the map, with no reload.",
+  "aside": "If you know Python or Java, the syntax takes an afternoon. The weeks go on async code, `this`, and types that are only checked while the program runs."
 },
 "why": {
-  "problem": "A web page with only HTML and CSS is a document. It cannot remember what you typed, cannot check a form before sending it, cannot update one row of a table without reloading everything. JavaScript exists to make a document into a program, inside a sandbox that is not allowed to read your files or open arbitrary windows.",
-  "before": "In 1995 a form had to be validated by sending it to the server and waiting for a page to come back with an error. Netscape asked Brendan Eich for a small scripting language for the browser; he wrote the first version in ten days. It was named JavaScript for marketing reasons, has nothing to do with Java, and was standardised as ECMAScript so that every browser would behave the same way.",
-  "aside": "The 2005 arrival of AJAX, pages that fetched data in the background, is the moment the language changed what a website could be. Gmail and Google Maps were the proof."
+  "problem": "With only HTML and CSS a page is a document: it cannot remember what you typed or check a form before sending it. JavaScript turns it into a program inside a sandbox that cannot read your files.",
+  "before": "In 1995 validating a form meant posting it and waiting for a page to come back with an error. Netscape had Brendan Eich write a small scripting language in ten days; it was named for marketing, has nothing to do with Java, and was standardised as ECMAScript so browsers would agree.",
+  "aside": "AJAX in 2005, pages fetching data in the background, is when the language changed what a site could be. Gmail and Google Maps were the proof."
 },
 "concepts": [
   {"name": "Values, types and variables",
