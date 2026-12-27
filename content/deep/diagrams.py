@@ -80,7 +80,8 @@ def lanes():
     out = ['<svg viewBox="0 0 %d %d" role="img" aria-label="Three partitions, one key per order, two consumer groups">' % (W, h)]
     out.append('<text x="6" y="14" %s font-size="10" fill="#5C5147">orders topic</text>' % FONT)
     labels = ["P0", "P1", "P2"]
-    keys = ["4471", "4472", "4473", "4474", "4475", "4476"]
+    # each key must live in exactly one partition: 4471 -> P0, 4472 -> P1, ...
+    keys = [[str(4471 + c * 3 + r) for c in range(6)] for r in range(3)]
     for r, lab in enumerate(labels):
         y = 24 + r * 58
         out.append('<rect x="6" y="%d" width="348" height="44" rx="3" fill="#FBF7EE" stroke="#2B241D"/>' % y)
@@ -88,7 +89,7 @@ def lanes():
         for c in range(6):
             x = 40 + c * 52
             out.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="#C9BCA8"/>' % (x, y + 8, x, y + 36))
-            out.append('<text x="%d" y="%d" %s font-size="8" fill="#8A7C6B">%s</text>' % (x + 4, y + 33, FONT, keys[(c + r) % 6]))
+            out.append('<text x="%d" y="%d" %s font-size="8" fill="#8A7C6B">%s</text>' % (x + 4, y + 33, FONT, keys[r][c]))
     out.append('<line x1="180" y1="200" x2="180" y2="214" stroke="#17130F" stroke-width="1.2"/><path d="M180 216 l-4 -7 h8 z" fill="#17130F"/>')
     out.append('<rect x="6" y="222" width="168" height="44" rx="3" fill="#FBF7EE" stroke="#2B241D"/>')
     out.append('<text x="14" y="241" %s font-size="11" font-weight="600">billing group</text>' % FONT)
