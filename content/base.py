@@ -33,6 +33,9 @@ CATS = [
  ("Architecture Patterns", ["Monolith","Microservices","Event-Driven Architecture","CQRS","Pub/Sub","High Availability","Caching","Scalability","Clean Architecture","Hexagonal Architecture"]),
  ("Real-Time Systems", ["Kafka","AWS Kinesis","Google Pub/Sub","WebSockets","Event Streaming"]),
  ("AI Automation", ["Automation Workflows","AI Agents","Agentic RAG Solutions","LLM Applications"]),
+ ("LLM Engineering", ["Transformer architecture","Tokens, embeddings and context windows","Prompt engineering","Function calling and structured outputs","Fine-tuning: LoRA and QLoRA","Multimodal LLMs","Model selection and inference optimization"]),
+ ("Machine Learning & Deep Learning", ["Supervised and unsupervised learning","Regression, classification and clustering","Neural networks and backpropagation","PyTorch","Transformers and attention mechanism","Agent frameworks"]),
+ ("Agentic AI & Google Cloud", ["Vertex AI","Cloud Run","BigQuery"]),
 ]
 
 MDN = "https://developer.mozilla.org/en-US/docs/Web/JavaScript"
