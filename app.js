@@ -345,11 +345,16 @@ function hl(code, lang) {
   return out;
 }
 
+function codeLines(code, lang) {
+  var lines = String(code).replace(/\s+$/, "").split("\n");
+  return lines.map(function (line) { return '<span class="cl">' + hl(line, lang) + "</span>"; }).join("");
+}
+
 function codeBlock(code, lang) {
   var l = lang || "js";
   return '<div class="code"><div class="code-bar"><span>' + esc(l) + '</span>' +
     '<button type="button" class="copy" data-copy>Copy</button></div>' +
-    '<pre><code class="lang-' + l + '">' + hl(code, l) + "</code></pre></div>";
+    '<pre><code class="lang-' + l + '">' + codeLines(code, l) + "</code></pre></div>";
 }
 
 function wordsOf(x) {
