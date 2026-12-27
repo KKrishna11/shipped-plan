@@ -556,3 +556,11 @@ body.ionly .deep > #interview{padding-top:6px}
 .walk-line{font-size:14px;line-height:1.5;color:#3A322A;margin:0 0 6px}
 .walk-line .label{margin-bottom:1px}
 .walk-break{color:#7A3520}
+
+.proj{margin:0 0 30px;padding:0 0 4px;border-bottom:1px solid var(--rule)}
+.proj:last-child{border-bottom:0}
+.proj-brief{font-size:16px;line-height:1.55;margin:0 0 8px}
+.proj-meta{font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft);margin:0 0 10px}
+.proj-done{margin:0 0 14px;padding-left:18px;font-size:14.5px;line-height:1.55}
+.proj-done li{margin:0 0 6px}
+.proj-learn{font-size:14.5px;line-height:1.55;background:var(--paper-2);padding:11px 13px;margin:0 0 16px}
