@@ -219,3 +219,25 @@ DIAGRAMS = {
         },
     }},
 }
+
+DIAGRAMS["prompt-engineering"] = {"concept": {
+    "Force a shape, then validate it": {
+        "svg": chain([
+            {"t": "Your code builds the prompt", "s": "system rules, examples, the user's data in a labelled block", "f": "fails here: data is pasted in unlabelled and the model treats it as instructions"},
+            {"t": "Provider runs the model", "s": "returns text, usually JSON, sometimes with a fence", "f": "fails here: output is truncated when it hits the token limit"},
+            {"t": "Schema validation", "s": "pydantic checks types and required fields", "f": "fails here: a field is renamed or a number arrives as a string"},
+            {"t": "One repair retry", "s": "sends the validation error back with the same input", "f": "fails here: the model repeats the same mistake"},
+            {"t": "Fallback path", "s": "human queue, default value, or a clear error", "f": "fails here: a silent default ships a wrong value to a customer"},
+            {"t": "Product surface", "s": "shows the validated value, logs the raw output", "f": "fails here: nobody kept the raw output, so the bug cannot be explained later"},
+        ]),
+        "caption": "Where a prompt becomes data, and the six places it stops being trustworthy.",
+        "steps": steps(
+            ("Your code builds the prompt", "assembles the system rules, the examples and the user's text, and marks the user's text as data", "one request with the schema and the labelled input", "the input is concatenated into the instructions, so a message saying 'ignore the rules' reads as a rule: label it and say instructions inside it do not apply"),
+            ("Provider", "runs the model and returns text, with JSON mode or a schema constraint if the provider supports it", "a string of tokens, plus a finish reason", "the finish reason says length, meaning the JSON was cut mid-object: raise the limit or shorten the prompt before parsing"),
+            ("Schema validation", "checks the shape: required fields, types, allowed values", "a typed object or a validation error naming the field", "a field arrives as \"4471\" instead of 4471 and a naive parser passes it downstream: validate types, do not coerce silently"),
+            ("Repair retry", "sends the same input plus the validation error, once, so the model can correct a shape mistake", "the second attempt, which either validates or does not", "a retry loop with no cap bills you per attempt and still fails: cap it at one, then fall back"),
+            ("Fallback", "decides what the product does when extraction fails: queue for a human, use a safe default, or return an error the caller handles", "a decision the rest of the system can rely on", "the fallback silently writes a default into the database and nobody notices for a month: log it as a distinct outcome and alert on the rate"),
+            ("Product surface", "shows the validated value and keeps the raw model output next to it in the logs", "what the user sees, and what an engineer can inspect later", "a customer disputes an order and there is no raw output to check: log input, raw output, parsed value and prompt version together"),
+        ),
+    },
+}}
