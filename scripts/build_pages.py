@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Build the data file and one page per skill.
+
+Runs locally before a commit and again in GitHub Pages CI, so /skill/<slug>/
+exists as a real URL whose title and description a link preview can read.
+"""
+import json, os, re, sys, html
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "content"))
+import base            # noqa: E402
+import part1, part2, part3, part4, part5  # noqa: E402,F401  (they fill base.S)
+from edge import EDGE  # noqa: E402
+import spine as SP     # noqa: E402  (content/spine.py)
+
+D_S = base.S
+D_CATS = base.CATS
+
+OVERRIDES = {"c#": "c-sharp", ".net": "dot-net", "google pub/sub": "google-pubsub"}
+
+def slug(name):
+    k = name.strip().lower()
+    if k in OVERRIDES:
+        return OVERRIDES[k]
+    k = k.replace("&", " and ").replace(".", "").replace("/", " ")
+    return re.sub(r"[^a-z0-9]+", "-", k).strip("-")
+
+def content_for(name):
+    key = slug(name)
+    c = D_S.get(key)
+    if not c:
+        return None
+    edge = c.get("edge") or EDGE.get(key, "")
+    return {
+        "learn": c.get("learn", ""),
+        "matters": c.get("matters", ""),
+        "reads": [{"title": t, "url": u} for t, u in c.get("reads", [])],
+        "sd": c.get("sd", ""),
+        "build": c.get("build", ""),
+        "edge": edge,
+    }
+
+def main():
+    cats, seen = [], set()
+    total = 0
+    for name, items in D_CATS:
+        entries = []
+        for it in items:
+            total += 1
+            c = content_for(it)
+            entries.append({"name": it, "slug": slug(it), "hasPage": bool(c), "content": c})
+            seen.add(slug(it))
+        cats.append({"name": name, "entries": entries})
+
+    stages = []
+    for st in SP.SPINE:
+        skills = []
+        for c in cats:
+            if c["name"] in st["covers"]:
+                for e in c["entries"]:
+                    if e["slug"] not in [x["slug"] for x in skills]:
+                        skills.append(e)
+        stages.append({"n": st["n"], "name": st["name"], "why": st["why"], "weeks": st["weeks"],
+                       "skills": [{"name": s["name"], "slug": s["slug"], "hasPage": s["hasPage"]} for s in skills]})
+
+    data = {"categories": cats, "stages": stages, "counts": {"entries": total, "distinct": len(seen)}}
+    os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
+    blob = json.dumps(data, ensure_ascii=False, indent=1)
+    with open(os.path.join(ROOT, "data", "skills.json"), "w", encoding="utf-8") as f:
+        f.write(blob)
+    with open(os.path.join(ROOT, "data", "skills.js"), "w", encoding="utf-8") as f:
+        f.write("window.SKILLS_DATA = " + blob + ";\n")
+
+    made = 0
+    for c in cats:
+        for e in c["entries"]:
+            if not e["hasPage"]:
+                continue
+            out = os.path.join(ROOT, "skill", e["slug"])
+            os.makedirs(out, exist_ok=True)
+            title = "%s: what it is, what still matters, and what to build" % e["name"]
+            desc = (e["content"]["matters"] or e["content"]["learn"])[:180]
+            page = SHELL.format(
+                title=html.escape(title), desc=html.escape(desc),
+                slug=html.escape(e["slug"]), name=html.escape(e["name"]),
+                cat=html.escape(c["name"]))
+            with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
+                f.write(page)
+            made += 1
+    print("entries", total, "distinct", len(seen), "pages", made)
+
+SHELL = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{title}</title>
+<meta name="description" content="{desc}">
+<meta property="og:title" content="{name} — Shipped">
+<meta property="og:description" content="{desc}">
+<meta property="og:type" content="article">
+<meta name="theme-color" content="#F3EEE3">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../../app.css">
+</head>
+<body data-skill="{slug}" data-category="{cat}">
+<a class="skip" href="#main">Skip to content</a>
+<header class="topbar">
+  <a class="brand" href="../../"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">Shipped</span></a>
+  <span class="topbar-meta">{cat}</span>
+</header>
+<main id="main" class="shell" tabindex="-1"><p class="lede">{name}…</p></main>
+<footer class="foot">
+  <p class="foot-line">Every skill in this plan comes from one sheet. The page is the site's own writing.</p>
+  <p class="foot-line foot-small"><a href="../../#/contents" class="textlink">All skills</a> · <a href="../../" class="textlink">The path</a></p>
+</footer>
+<script src="../../data/skills.js"></script>
+<script src="../../app.js"></script>
+</body>
+</html>
+"""
+
+if __name__ == "__main__":
+    main()
