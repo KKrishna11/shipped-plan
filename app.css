@@ -505,3 +505,9 @@ html,body{overflow-x:hidden}
 .fail-line{font-size:14.5px;line-height:1.55;margin:0 0 8px;color:#3A322A}
 .fail-line:last-child{margin-bottom:0}
 .fail-line .label{margin-bottom:2px}
+
+.deep-strip{margin:22px 0 30px;padding:16px 16px 6px;border:1px solid var(--rule);background:var(--paper-2)}
+.deep-cards{display:grid;gap:10px;margin-top:8px}
+.deep-card{display:block;text-decoration:none;color:inherit;border-left:2px solid var(--ink);padding:6px 0 6px 12px}
+.deep-name{display:block;font-family:var(--serif);font-size:20px;line-height:1.15}
+.deep-note{display:block;font-size:13.5px;line-height:1.5;color:#5C5147;margin-top:3px}
