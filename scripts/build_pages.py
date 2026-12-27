@@ -99,6 +99,22 @@ def main():
     with open(os.path.join(ROOT, "data", "deep.js"), "w", encoding="utf-8") as f:
         f.write("window.DEEP = " + deep_blob + ";\n")
 
+    # cache-bust the shell assets whenever they change, so a returning visitor
+    # never runs yesterday's router against today's data
+    import hashlib
+    h = hashlib.sha1()
+    for asset in ("app.js", "app.css"):
+        with open(os.path.join(ROOT, asset), "rb") as f:
+            h.update(f.read())
+    ver = h.hexdigest()[:8]
+    idx = os.path.join(ROOT, "index.html")
+    with open(idx, encoding="utf-8") as f:
+        html_idx = f.read()
+    html_idx = re.sub(r'(app\.(?:js|css))\?v=[0-9a-z]*', r'\1?v=' + ver, html_idx)
+    with open(idx, "w", encoding="utf-8") as f:
+        f.write(html_idx)
+    SHELL_V = SHELL.replace('app.css"', 'app.css?v=' + ver + '"').replace('app.js"', 'app.js?v=' + ver + '"')
+
     made = 0
     for c in cats:
         for e in c["entries"]:
@@ -108,7 +124,7 @@ def main():
             os.makedirs(out, exist_ok=True)
             title = "%s: what it is, what still matters, and what to build" % e["name"]
             desc = (e["content"]["matters"] or e["content"]["learn"])[:180]
-            page = SHELL.format(
+            page = SHELL_V.format(
                 title=html.escape(title), desc=html.escape(desc),
                 slug=html.escape(e["slug"]), name=html.escape(e["name"]),
                 cat=html.escape(c["name"]))
@@ -123,7 +139,7 @@ def main():
         os.makedirs(out, exist_ok=True)
         title = "%s: the full page" % dpage.get("title", dslug)
         desc = (dpage.get("standfirst") or "")[:180]
-        page = SHELL.format(
+        page = SHELL_V.format(
             title=html.escape(title), desc=html.escape(desc),
             slug=html.escape(dslug), name=html.escape(dpage.get("title", dslug)),
             cat="Deep dive")
