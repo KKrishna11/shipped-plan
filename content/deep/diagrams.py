@@ -1,0 +1,220 @@
+# Diagrams are drawn as inline SVG so they stay sharp at any size and cost no
+# image request. Every one carries a numbered walkthrough underneath: what each
+# box is responsible for, what travels to the next, and where it breaks.
+from xml.sax.saxutils import escape as E
+
+W = 360
+BOX_H = 54
+GAP = 44
+FONT = "font-family:'IBM Plex Mono',ui-monospace,monospace"
+
+
+def _wrap(s, n):
+    words, lines, cur = s.split(), [], ""
+    for w in words:
+        if len(cur) + len(w) + 1 > n and cur:
+            lines.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    if cur:
+        lines.append(cur)
+    return lines[:3]
+
+
+def chain(nodes):
+    """Vertical flow: box, arrow, what fails at that hop."""
+    n = len(nodes)
+    h = n * BOX_H + (n - 1) * GAP + 8
+    out = ['<svg viewBox="0 0 %d %d" role="img" aria-label="%s">' % (W, h, E(nodes[0]["t"]))]
+    y = 4
+    for i, nd in enumerate(nodes):
+        out.append('<rect x="6" y="%d" width="%d" height="%d" rx="3" fill="#FBF7EE" stroke="#2B241D" stroke-width="1"/>'
+                   % (y, W - 12, BOX_H, ))
+        out.append('<text x="16" y="%d" %s font-size="12" font-weight="600" fill="#17130F">%s</text>'
+                   % (y + 22, FONT, E(nd["t"])))
+        for j, ln in enumerate(_wrap(nd.get("s", ""), 52)):
+            out.append('<text x="16" y="%d" %s font-size="9.5" fill="#5C5147">%s</text>' % (y + 36 + j * 11, FONT, E(ln)))
+        if i < n - 1:
+            ax = 24
+            out.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="#17130F" stroke-width="1.2"/>' % (ax, y + BOX_H, ax, y + BOX_H + 16))
+            out.append('<path d="M%d %d l-4 -7 h8 z" fill="#17130F"/>' % (ax, y + BOX_H + 17))
+            f = nd.get("f", "")
+            for j, ln in enumerate(_wrap(f, 56)):
+                out.append('<text x="%d" y="%d" %s font-size="9.5" fill="#9A3B22">%s</text>' % (ax + 12, y + BOX_H + 12 + j * 11, FONT, E(ln)))
+        y += BOX_H + GAP
+    out.append("</svg>")
+    return "".join(out)
+
+
+def fanout():
+    h = 330
+    out = ['<svg viewBox="0 0 %d %d" role="img" aria-label="Fan-out from one post to many follower inboxes">' % (W, h)]
+    out.append('<rect x="6" y="4" width="348" height="46" rx="3" fill="#FBF7EE" stroke="#2B241D"/>')
+    out.append('<text x="16" y="24" %s font-size="12" font-weight="600">Post service</text>' % FONT)
+    out.append('<text x="16" y="39" %s font-size="9.5" fill="#5C5147">writes the post once, returns in ~40ms</text>' % FONT)
+    out.append('<line x1="180" y1="50" x2="180" y2="70" stroke="#17130F" stroke-width="1.2"/><path d="M180 72 l-4 -7 h8 z" fill="#17130F"/>')
+    out.append('<text x="192" y="66" %s font-size="9.5" fill="#9A3B22">queue: the request does not wait here</text>' % FONT)
+    out.append('<rect x="6" y="76" width="348" height="46" rx="3" fill="#FBF7EE" stroke="#2B241D"/>')
+    out.append('<text x="16" y="96" %s font-size="12" font-weight="600">Fan-out worker</text>' % FONT)
+    out.append('<text x="16" y="111" %s font-size="9.5" fill="#5C5147">reads followers in pages of 500, writes inbox rows</text>' % FONT)
+    xs = [6, 124, 242]
+    for i, x in enumerate(xs):
+        out.append('<line x1="180" y1="122" x2="%d" y2="150" stroke="#17130F" stroke-width="1.2"/>' % (x + 56))
+        out.append('<rect x="%d" y="152" width="112" height="44" rx="3" fill="#FBF7EE" stroke="#2B241D"/>' % x)
+        out.append('<text x="%d" y="171" %s font-size="11" font-weight="600">inbox shard %d</text>' % (x + 10, FONT, i))
+        out.append('<text x="%d" y="186" %s font-size="9" fill="#5C5147">user_id %% 3</text>' % (x + 10, FONT))
+    out.append('<line x1="180" y1="196" x2="180" y2="216" stroke="#17130F" stroke-width="1.2"/><path d="M180 218 l-4 -7 h8 z" fill="#17130F"/>')
+    out.append('<rect x="6" y="222" width="348" height="46" rx="3" fill="#FBF7EE" stroke="#2B241D"/>')
+    out.append('<text x="16" y="242" %s font-size="12" font-weight="600">Read path</text>' % FONT)
+    out.append('<text x="16" y="257" %s font-size="9.5" fill="#5C5147">one query per reader: their own inbox, newest first</text>' % FONT)
+    out.append('<line x1="180" y1="268" x2="180" y2="286" stroke="#17130F" stroke-width="1.2" stroke-dasharray="3 3"/><path d="M180 288 l-4 -7 h8 z" fill="#17130F"/>')
+    out.append('<rect x="6" y="292" width="348" height="34" rx="3" fill="#F4E7DC" stroke="#9A3B22"/>')
+    out.append('<text x="16" y="313" %s font-size="9.5" fill="#9A3B22">celebrity with 40M followers: skip fan-out, read on demand</text>' % FONT)
+    out.append("</svg>")
+    return "".join(out)
+
+
+def lanes():
+    h = 300
+    out = ['<svg viewBox="0 0 %d %d" role="img" aria-label="Three partitions, one key per order, two consumer groups">' % (W, h)]
+    out.append('<text x="6" y="14" %s font-size="10" fill="#5C5147">orders topic</text>' % FONT)
+    labels = ["P0", "P1", "P2"]
+    keys = ["4471", "4472", "4473", "4474", "4475", "4476"]
+    for r, lab in enumerate(labels):
+        y = 24 + r * 58
+        out.append('<rect x="6" y="%d" width="348" height="44" rx="3" fill="#FBF7EE" stroke="#2B241D"/>' % y)
+        out.append('<text x="14" y="%d" %s font-size="11" font-weight="600">%s</text>' % (y + 27, FONT, lab))
+        for c in range(6):
+            x = 40 + c * 52
+            out.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="#C9BCA8"/>' % (x, y + 8, x, y + 36))
+            out.append('<text x="%d" y="%d" %s font-size="8" fill="#8A7C6B">%s</text>' % (x + 4, y + 33, FONT, keys[(c + r) % 6]))
+    out.append('<line x1="180" y1="200" x2="180" y2="214" stroke="#17130F" stroke-width="1.2"/><path d="M180 216 l-4 -7 h8 z" fill="#17130F"/>')
+    out.append('<rect x="6" y="222" width="168" height="44" rx="3" fill="#FBF7EE" stroke="#2B241D"/>')
+    out.append('<text x="14" y="241" %s font-size="11" font-weight="600">billing group</text>' % FONT)
+    out.append('<text x="14" y="256" %s font-size="9" fill="#5C5147">one consumer per partition</text>' % FONT)
+    out.append('<rect x="186" y="222" width="168" height="44" rx="3" fill="#FBF7EE" stroke="#2B241D"/>')
+    out.append('<text x="194" y="241" %s font-size="11" font-weight="600">analytics group</text>' % FONT)
+    out.append('<text x="194" y="256" %s font-size="9" fill="#5C5147">same partitions, own offsets</text>' % FONT)
+    out.append('<text x="6" y="288" %s font-size="9" fill="#9A3B22">one key never splits across partitions: 4471 is always P0</text>' % FONT)
+    out.append("</svg>")
+    return "".join(out)
+
+
+def loop():
+    h = 268
+    out = ['<svg viewBox="0 0 %d %d" role="img" aria-label="The event loop: stack, Web APIs, queues">' % (W, h)]
+    rows = [("Call stack", "one function at a time, top runs first"),
+            ("Web APIs", "timers, fetch, DOM events wait out here"),
+            ("Microtask queue", "promise callbacks, drained fully"),
+            ("Macrotask queue", "setTimeout, I/O callbacks, one per tick")]
+    for i, (t, s) in enumerate(rows):
+        y = 6 + i * 62
+        out.append('<rect x="6" y="%d" width="348" height="48" rx="3" fill="#FBF7EE" stroke="#2B241D"/>' % y)
+        out.append('<text x="16" y="%d" %s font-size="12" font-weight="600">%s</text>' % (y + 21, FONT, t))
+        out.append('<text x="16" y="%d" %s font-size="9.5" fill="#5C5147">%s</text>' % (y + 36, FONT, s))
+        if i < 3:
+            out.append('<line x1="24" y1="%d" x2="24" y2="%d" stroke="#17130F" stroke-width="1.2"/>' % (y + 48, y + 60))
+            out.append('<path d="M24 %d l-4 -7 h8 z" fill="#17130F"/>' % (y + 61))
+    out.append('<text x="34" y="196" %s font-size="9" fill="#5C5147">every tick: drain microtasks first</text>' % FONT)
+    out.append('<text x="6" y="258" %s font-size="9.5" fill="#9A3B22">a 5s sync function freezes all four: nothing renders, nothing clicks</text>' % FONT)
+    out.append("</svg>")
+    return "".join(out)
+
+
+def steps(*items):
+    return [{"box": b, "does": d, "sends": s, "breaks": f} for b, d, s, f in items]
+
+
+DIAGRAMS = {
+    "system-design": {"company": {
+        "A payment from checkout to settlement": {
+            "svg": chain([
+                {"t": "Checkout page", "s": "collects card or UPI, no money moves", "f": "fails here: the browser crashes after the tap, no order id exists"},
+                {"t": "Your server: order row", "s": "writes status=created before calling anyone", "f": "fails here: gateway times out, order sits created forever"},
+                {"t": "Payment gateway", "s": "authorises, returns a payment id", "f": "fails here: card declines, you must not mark it paid"},
+                {"t": "Webhook to your server", "s": "signed event: captured or failed", "f": "fails here: webhook lost, money taken, order unpaid"},
+                {"t": "Ledger and order update", "s": "one transaction, idempotent by payment id", "f": "fails here: duplicate webhook credits twice"},
+                {"t": "Settlement", "s": "gateway pays out T+1 or T+2, minus fees", "f": "fails here: refund after settlement is a separate flow"},
+            ]),
+            "caption": "Where the money actually moves, and the six places it can stop.",
+            "steps": steps(
+                ("Checkout page", "collects the amount and the customer's details, and does nothing else that matters", "POST /orders with the cart id, never the price", "the tab closes mid-payment: no order id was stored, so nothing can be reconciled later"),
+                ("Your server", "creates the order row first, status=created, with the amount calculated server-side", "the gateway SDK with order id and amount", "a retry creates two orders for one cart: fix with an idempotency key on order creation"),
+                ("Payment gateway", "authorises the card and holds the amount, then captures it", "a payment id back to the browser, and later a webhook to you", "the call times out after the gateway actually charged: only the webhook tells you the truth"),
+                ("Webhook", "is the authoritative signal, verified by signature, retried by the gateway if you fail", "payment_id, order_id, status, amount", "it never arrives: you show 'paid' from the browser callback and the customer is charged twice on retry"),
+                ("Ledger and order", "updates the order and appends a ledger row in one transaction, keyed by payment id", "the new state, and an event for downstream services", "a duplicate webhook credits twice: the unique key on payment_id is the fix, not a flag"),
+                ("Settlement", "is the gateway paying you the captured amount minus fees, T+1 or T+2", "a settlement report you reconcile against your ledger", "a refund issued after settlement moves money back outside that report, so reconciliation must read both"),
+            ),
+        },
+        "An Instagram-style feed": {
+            "svg": fanout(),
+            "caption": "One write, many inboxes: fan-out on write, with the celebrity exception.",
+            "steps": steps(
+                ("Post service", "accepts the post, stores it once, and returns fast so the app feels instant", "an event with post id and author id onto a queue", "the write succeeds but the event is lost: the post exists and no follower ever sees it, so the event must be written in the same transaction as the post (outbox)"),
+                ("Fan-out worker", "reads the author's follower list in pages and writes one inbox row per follower", "rows into the inbox shards, partitioned by reader id", "a user with 40M followers takes hours and blocks the queue: cap fan-out and switch that author to read-on-demand"),
+                ("Inbox shards", "hold pre-computed feed entries per reader, so reading is one indexed query", "the reader's first page of posts", "a shard gets hot because one celebrity's followers land on it: partition by reader id, not by author"),
+                ("Read path", "merges the inbox with recent posts from accounts the reader follows closely", "the rendered feed page", "a reader who follows 2,000 accounts gets a stale inbox if fan-out lagged: show a freshness note or merge live"),
+                ("Celebrity path", "skips fan-out entirely and pulls that author's recent posts at read time", "the same feed, assembled on demand", "every reader of a celebrity hits the same rows at once: cache that author's last 20 posts"),
+            ),
+        },
+        "Notifications to a million phones": {
+            "svg": chain([
+                {"t": "Product service", "s": "decides a user should be told something", "f": "fails here: it calls APNs inline and blocks for 3s"},
+                {"t": "Queue (Kafka or SQS)", "s": "absorbs the spike, keeps order per user", "f": "fails here: a poison message blocks one partition"},
+                {"t": "Worker pool", "s": "dedupes, respects quiet hours, picks the channel", "f": "fails here: a retry sends the same push twice"},
+                {"t": "APNs / FCM", "s": "one call per device token, batched where allowed", "f": "fails here: a stale token returns 410 and must be dropped"},
+                {"t": "Device", "s": "shows the notification, or silently drops it", "f": "fails here: OS throttles or the app is force-stopped"},
+            ]),
+            "caption": "The path from one event to a million devices, and what each hop has to survive.",
+            "steps": steps(
+                ("Product service", "decides the notification matters and hands it off without waiting", "one message per user id, never per device", "it calls the push provider inline: a 3-second provider stall becomes a 3-second checkout"),
+                ("Queue", "absorbs the burst, keeps per-user order so a 'delivered' never overtakes 'out for delivery'", "batches of messages to workers", "one unparseable message blocks its partition: dead-letter it after N attempts"),
+                ("Worker pool", "dedupes by notification key, checks quiet hours and user preferences, chooses push or SMS or email", "device tokens grouped by provider", "a retry after a timeout sends twice: the dedupe key must be written before the send, not after"),
+                ("APNs and FCM", "accept or reject each token, and tell you which tokens are dead", "410 for unregistered tokens, 429 for rate limits", "a million sends in one second gets you throttled: back off and spread the batch"),
+                ("Device", "renders the notification if the OS allows it", "nothing back to you", "silent drops look identical to failures: measure delivery, not sends"),
+            ),
+        },
+        "Validating a session on every request": {
+            "svg": chain([
+                {"t": "Browser", "s": "sends the session cookie on every call", "f": "fails here: cookie missing on a cross-site request"},
+                {"t": "Edge / load balancer", "s": "terminates TLS, adds the request id", "f": "fails here: sticky routing hides a broken shared store"},
+                {"t": "API service", "s": "verifies signature and expiry locally", "f": "fails here: no local verify, so every call hits Redis"},
+                {"t": "Session store", "s": "source of truth for revocation", "f": "fails here: store down, everyone logged out"},
+                {"t": "Downstream services", "s": "trust the verified identity, not the cookie", "f": "fails here: each service re-parses the cookie differently"},
+            ]),
+            "caption": "A session check that costs one signature on the happy path and one lookup when it matters.",
+            "steps": steps(
+                ("Browser", "carries the session cookie, HttpOnly and Secure, on every request", "Cookie: sid=...", "a cross-site POST drops the cookie and the user is logged out mid-checkout: set SameSite deliberately"),
+                ("Edge", "terminates TLS, attaches a request id, and enforces the first coarse checks", "the request plus its id", "sticky sessions make everything look fine until one node dies and half the users are logged out"),
+                ("API service", "verifies the signed token locally: signature, expiry, audience", "a user id in the request context", "if it calls the session store on every request, one Redis blip takes the whole product down"),
+                ("Session store", "holds the revocation list and the refresh state, consulted on refresh or on a revocation-sensitive action", "valid or revoked", "the store is down: fail closed for payments, fail open for reads, and decide this before the incident"),
+                ("Downstream services", "read the identity the gateway verified, never the raw cookie", "user id and scopes in a header or context", "two services parse the cookie differently and one accepts an expired token: verify once, at the edge"),
+            ),
+        },
+    }},
+    "javascript": {"concept": {
+        "The event loop": {
+            "svg": loop(),
+            "caption": "Four boxes that explain every async bug you will write.",
+            "steps": steps(
+                ("Call stack", "runs one function at a time and cannot be interrupted", "a function call, then its return", "a synchronous 5-second loop freezes rendering, clicks and typing, because nothing else can run"),
+                ("Web APIs", "hold timers, network calls and DOM events outside the stack until they are ready", "a callback into a queue when the work finishes", "a fetch that never resolves leaves its .then waiting forever: nothing throws, nothing renders"),
+                ("Microtask queue", "holds promise callbacks and is drained completely before the next macrotask", "the next microtask, until the queue is empty", "a promise chain that schedules another promise starves rendering: the page looks hung"),
+                ("Macrotask queue", "holds setTimeout and I/O callbacks, one per turn of the loop", "the next callback, when the stack is empty", "two setTimeouts with 0 and 1 ms fire in the order written, not the order you assumed"),
+            ),
+        },
+    }},
+    "kafka": {"concept": {
+        "Keys decide the partition": {
+            "svg": lanes(),
+            "caption": "Three partitions, one order id per key, two groups reading the same log.",
+            "steps": steps(
+                ("Partitions", "are the unit of ordering and the unit of parallelism: one partition is read by one consumer in a group at a time", "appended records, each with an offset", "adding partitions later breaks key-to-partition mapping, so existing keys start landing elsewhere and per-key order is lost"),
+                ("The key", "decides the partition by hash, and therefore decides which records are ordered together", "hash(key) % partitions", "a null key round-robins, so two events for the same order land in different partitions and arrive out of order"),
+                ("Billing group", "assigns each partition to exactly one consumer and commits offsets", "committed offsets back to the internal topic", "a rebalance pauses consumption: long per-message work turns into rebalance storms"),
+                ("Analytics group", "reads the same partitions from its own offsets, independently of billing", "its own committed offsets", "one slow group does not slow the other, but both must keep up or lag grows separately"),
+            ),
+        },
+    }},
+}
