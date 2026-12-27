@@ -109,7 +109,7 @@ def main():
     # never runs yesterday's router against today's data
     import hashlib
     h = hashlib.sha1()
-    for asset in ("app.js", "app.css"):
+    for asset in ("app.js", "app.css", "data/deep.js", "data/skills.js"):
         with open(os.path.join(ROOT, asset), "rb") as f:
             h.update(f.read())
     ver = h.hexdigest()[:8]
@@ -117,9 +117,11 @@ def main():
     with open(idx, encoding="utf-8") as f:
         html_idx = f.read()
     html_idx = re.sub(r'(app\.(?:js|css))\?v=[0-9a-z]*', r'\1?v=' + ver, html_idx)
+    html_idx = re.sub(r'(data/(?:deep|skills)\.js)(\?v=[0-9a-z]*)?', r'\1?v=' + ver, html_idx)
     with open(idx, "w", encoding="utf-8") as f:
         f.write(html_idx)
-    SHELL_V = SHELL.replace('app.css"', 'app.css?v=' + ver + '"').replace('app.js"', 'app.js?v=' + ver + '"')
+    SHELL_V = (SHELL.replace('app.css"', 'app.css?v=' + ver + '"').replace('app.js"', 'app.js?v=' + ver + '"')
+               .replace('data/deep.js"', 'data/deep.js?v=' + ver + '"').replace('data/skills.js"', 'data/skills.js?v=' + ver + '"'))
 
     made = 0
     for c in cats:
