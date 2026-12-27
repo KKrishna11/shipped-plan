@@ -8,3 +8,6 @@ KINDS = {
     "system-design": ["behavioural", "system design", "fundamentals", "fundamentals", "system design",
                       "behavioural", "system design", "system design", "debugging", "system design"],
 }
+
+KINDS["prompt-engineering"] = ["fundamentals", "system design", "fundamentals", "debugging", "system design",
+                               "fundamentals", "system design", "fundamentals", "debugging", "debugging"]
