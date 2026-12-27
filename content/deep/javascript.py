@@ -81,19 +81,19 @@ PAGE = {
   {"title": "Using == instead of ===",
    "wrong": "if (id == 0) { ... }   // true for \"0\", false for null? no: true for \"\" too",
    "right": "if (id === 0) { ... }",
-   "why": "`==` converts types before comparing, so \"0\" == 0 and \"\" == 0 are both true. `===` compares value and type. The only accepted use of `==` is `x == null`, which catches both null and undefined."},
+   "why": "`==` converts types before comparing, so \"0\" == 0 and \"\" == 0 are both true. `===` compares value and type. The only accepted use of `==` is `x == null`, which catches both null and undefined. You find it when a filter works for every id except 0: a value read from a URL or `localStorage` is the string \"0\", which passes `== 0`. Turn on eslint's `eqeqeq` rule and it fails in review instead of in support."},
   {"title": "Mutating state you did not mean to",
    "wrong": "const sorted = items.sort(byPrice);   // also reorders items",
    "right": "const sorted = [...items].sort(byPrice);",
-   "why": "`sort` and `reverse` change the array in place. If that array came from React state or a shared module, every other screen changes with it, and the bug appears somewhere else entirely."},
+   "why": "`sort` and `reverse` change the array in place. If that array came from React state or a shared module, every other screen changes with it, and the bug appears somewhere else entirely. You find it when screen B changes after you touched screen A. In development, `Object.freeze(items)` before the call makes the in-place write throw with the line number."},
   {"title": "Awaiting inside a forEach",
    "wrong": "items.forEach(async (i) => { await save(i); });\nconsole.log(\"done\");   // runs before anything is saved",
    "right": "for (const i of items) { await save(i); }\n// or: await Promise.all(items.map(save));",
-   "why": "`forEach` ignores the promise its callback returns, so the loop finishes immediately. Use `for...of` for one at a time, `Promise.all` with `map` for all at once."},
+   "why": "`forEach` ignores the promise its callback returns, so the loop finishes immediately. Use `for...of` for one at a time, `Promise.all` with `map` for all at once. You find it when the success message appears while the network tab is still full of pending requests, or when the last record of a batch is missing from the database."},
   {"title": "Trusting a value that came from outside",
    "wrong": "el.innerHTML = `<b>${comment.text}</b>`;   // runs whatever the commenter typed",
    "right": "el.textContent = comment.text;   // or a sanitiser for real HTML",
-   "why": "`innerHTML` parses and executes. A comment containing `<img src=x onerror=...>` runs code in every reader's browser. Use `textContent` for text and a sanitiser only where formatting is genuinely required."}
+   "why": "`innerHTML` parses and executes. A comment containing `<img src=x onerror=...>` runs code in every reader's browser. Use `textContent` for text and a sanitiser only where formatting is genuinely required. You find it by typing `<img src=x onerror=alert(1)>` into every input in staging, and by a Content-Security-Policy in report-only mode, which logs the blocked script instead of running it."}
 ],
 "interview": [
   {"q": "What is a closure, and give a case where you used one on purpose.",
