@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ---------------- what only real understanding gives you (for the entries written before this field) ----------------
 EDGE = {
-"javascript": "A prompt can produce working syntax; it cannot look at a race between two awaits and tell you why the screen showed the old price.",
+"javascript": "A prompt can produce working syntax; it cannot design the one source of truth that makes the rest of the component obvious.",
 "python": "A prompt can write a script; it cannot notice that the loop is re-reading the file a thousand times and turn a two-hour job into a two-minute one.",
 "java": "A prompt can write a class; it cannot read a stack trace across five layers at 2am and know which one is lying.",
 "php": "A prompt can write a controller; it cannot see that a query is running inside a loop and that the page is slow for exactly that reason.",
