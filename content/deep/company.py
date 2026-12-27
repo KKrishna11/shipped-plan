@@ -1,0 +1,226 @@
+# -*- coding: utf-8 -*-
+"""How these things show up in a live product: the flow, the code at each step,
+the failures that actually happen, and the question that follows."""
+
+COMPANY = {}
+
+COMPANY["javascript"] = [
+ {"title": "A checkout page on a D2C store, from tap to confirmation",
+  "context": "A haircare brand's store, the kind Krishna has worked on. The cart page is HTML and CSS; everything after 'Place order' is JavaScript talking to a payment gateway. This is the most common place a frontend bug costs real money.",
+  "flow": [
+   {"step": "Collect and validate on the client, but treat it as a convenience only. The same rules run again on the server, because the browser can be edited by anyone.",
+    "code": "const rules = {\n  email: v => /^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(v),\n  pincode: v => /^[1-9][0-9]{5}$/.test(v),\n  phone: v => /^[6-9]\\d{9}$/.test(v)\n};\nconst errors = Object.entries(rules)\n  .filter(([field, ok]) => !ok(form[field]))\n  .map(([field]) => field);\nif (errors.length) return showErrors(errors);"},
+   {"step": "Create the order on your server before touching the gateway. You want an order id you control, with status 'created', so a failed payment has something to point at.",
+    "code": "const res = await fetch(\"/api/orders\", {\n  method: \"POST\",\n  headers: { \"Content-Type\": \"application/json\" },\n  body: JSON.stringify({ items, address, idempotencyKey: crypto.randomUUID() })\n});\nconst { orderId, amount } = await res.json();"},
+   {"step": "Hand the amount to the gateway's SDK. The amount comes from the server's response, never from the DOM, or a user edits the price in the console.",
+    "code": "const rzp = new window.Razorpay({\n  key: publicKey,            // publishable, safe in the browser\n  order_id: orderId,         // created server-side with the amount\n  amount,                    // from the server, not from the page\n  handler: (response) => verifyOnServer(response)\n});\nrzp.open();"},
+   {"step": "Verify the signature on the server. The browser's 'success' callback is a hint, not proof: the authoritative signal is the webhook, and both must be idempotent.",
+    "code": "// client: send what the gateway gave you\nawait fetch(\"/api/payments/verify\", {\n  method: \"POST\",\n  body: JSON.stringify({ orderId, paymentId, signature })\n});\n\n// server: verify with the secret, then mark paid once\n// POST /webhook/payment  -> check signature, then\n// UPDATE orders SET status='paid' WHERE id=$1 AND status<>'paid';"},
+   {"step": "Show the truth. If verification has not come back yet, say 'confirming' and poll; never show 'Order placed' on the strength of a client callback.",
+    "code": "async function waitForPaid(orderId, tries = 10) {\n  for (let i = 0; i < tries; i++) {\n    const { status } = await fetch(`/api/orders/${orderId}`).then(r => r.json());\n    if (status === \"paid\") return showSuccess();\n    if (status === \"failed\") return showFailure();\n    await new Promise(r => setTimeout(r, 1500));\n  }\n  showConfirming();   // honest: we do not know yet\n}"}
+  ],
+  "failures": [
+   {"what": "Double order on a slow connection",
+    "why": "The button stays enabled while the request is in flight, so an impatient tap sends two POSTs.",
+    "fix": "Disable on submit, and send an idempotency key from the client so the server can collapse the duplicate."},
+   {"what": "Paid but shown as failed",
+    "why": "The user closed the tab during the redirect, so the success callback never ran; the webhook did, but the page never asked again.",
+    "fix": "Order status is server truth. On load of the order page, poll the status; never rely on the client having seen the callback."},
+   {"what": "Amount tampering",
+    "why": "The amount is read from the page and sent to the gateway.",
+    "fix": "The server creates the gateway order with the amount it calculated. The browser only passes the order id back."},
+   {"what": "Analytics and pixels blocking the page",
+    "why": "A tag manager script or a pixel hangs, and because scripts load in order, the checkout bundle waits behind it.",
+    "fix": "Load third-party scripts async or after interaction, and keep the payment SDK on the critical path alone."}
+  ],
+  "question": "Walk me through what happens between the customer tapping 'Pay' and your database showing a paid order. Where can it go wrong, and which of those places is authoritative?"
+ },
+ {"title": "The dashboard that a support team keeps open all day",
+  "context": "An internal dashboard, the sort of thing built for an operations team: a table of orders, filters, and a detail drawer. It is open on a support agent's screen for eight hours. This is where frontend bugs become memory leaks.",
+  "flow": [
+   {"step": "Fetch once, then update in place. Re-rendering the whole table on every poll loses scroll position and the row the agent was reading.",
+    "code": "async function refresh() {\n  const rows = await getOrders(filters);\n  patchTable(rows);          // update existing nodes, add and remove the diff\n  lastSync.textContent = new Date().toLocaleTimeString();\n}\nsetInterval(() => document.hidden || refresh(), 15000);"},
+   {"step": "Keep the filter state in the URL, so a refresh or a shared link lands on the same view.",
+    "code": "function setFilters(next) {\n  const params = new URLSearchParams(next);\n  history.replaceState(null, \"\", \"?\" + params);\n  refresh();\n}"},
+   {"step": "Open the detail drawer from the row id, and cancel the previous request when the agent clicks quickly down the list.",
+    "code": "let detailController;\nasync function openDetail(id) {\n  detailController?.abort();\n  detailController = new AbortController();\n  const res = await fetch(`/api/orders/${id}`, { signal: detailController.signal });\n  renderDrawer(await res.json());\n}"}
+  ],
+  "failures": [
+   {"what": "The tab slows down by lunchtime",
+    "why": "Every poll adds a listener or an interval and none are removed; eight hours later there are thousands.",
+    "fix": "One interval for the page, cleared on unload, and named handlers so they can be removed. Watch the heap in DevTools over an hour."},
+   {"what": "Stale data shown as live",
+    "why": "A failed refresh leaves the old rows on screen with no indication.",
+    "fix": "Show the last successful sync time and mark the table stale on failure. An agent acting on ten-minute-old data will make the wrong call."},
+   {"what": "Filters that cannot be shared",
+    "why": "Filter state lives only in memory, so a colleague cannot be sent the exact view.",
+    "fix": "Filters in the URL, as above. It also makes the back button work."}
+  ],
+  "question": "Your dashboard has been open for six hours and feels slow. How would you find out whether it is the network, the DOM, or a leak, and what would you look at first?"
+ }
+]
+
+COMPANY["kafka"] = [
+ {"title": "Order events at a food delivery company",
+  "context": "One order touches restaurant, rider, payments, notifications and analytics. Kafka is the spine: the order service writes facts, everyone else reacts. This is the shape most Indian consumer companies actually run.",
+  "flow": [
+   {"step": "The order service writes the order and the event together, in one transaction, into an outbox table.",
+    "code": "BEGIN;\nINSERT INTO orders (id, restaurant_id, total, status) VALUES ($1, $2, $3, 'placed');\nINSERT INTO outbox (id, topic, key, payload)\nVALUES (gen_random_uuid(), 'orders', $1::text, $4);\nCOMMIT;"},
+   {"step": "A relay publishes unsent rows to the topic, keyed by order id so all events for one order stay ordered.",
+    "code": "for row in db.query(\"SELECT * FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 200\"):\n    producer.send(row.topic, key=row.key, value=row.payload)\n    db.execute(\"UPDATE outbox SET sent_at = now() WHERE id = %s\", row.id)"},
+   {"step": "Each consumer group reacts independently: payments captures, the restaurant app gets the order, notifications sends the WhatsApp, analytics aggregates.",
+    "code": "# notifications consumer\nfor msg in consumer:\n    if msg.value[\"status\"] == \"placed\":\n        send_whatsapp(msg.value[\"customer_phone\"], template_order_placed, msg.value)\n    consumer.commit()"},
+   {"step": "Consumers that must not double-send dedupe on the event id, because redelivery is normal.",
+    "code": "with db.transaction():\n    if db.exists(\"SELECT 1 FROM sent WHERE event_id = %s\", msg.key):\n        return\n    send_whatsapp(...)\n    db.execute(\"INSERT INTO sent (event_id) VALUES (%s)\", msg.key)"}
+  ],
+  "failures": [
+   {"what": "Duplicate WhatsApp messages to a customer",
+    "why": "The consumer crashed after sending but before committing the offset, so the message was delivered again.",
+    "fix": "Dedupe table keyed by event id, written in the same transaction as the side effect record."},
+   {"what": "Rider app shows an order that was cancelled",
+    "why": "Events for one order landed on two partitions because some were produced without a key.",
+    "fix": "Key every order event by order id. Ordering is per partition, so the key is the ordering contract."},
+   {"what": "Lag climbs every dinner rush",
+    "why": "The notifications consumer does one HTTP call per message and the SMS provider throttles.",
+    "fix": "Batch and rate-limit inside the consumer, add partitions and consumers, and move slow channels to their own topic."},
+   {"what": "A schema change breaks every consumer at once",
+    "why": "A field was renamed in the payload with no version.",
+    "fix": "Additive changes only, a schema registry, and consumers that ignore unknown fields."}
+  ],
+  "question": "An order is placed and the customer gets two WhatsApp confirmations. Walk me through how you would find the cause and what you would change."
+ },
+ {"title": "A payments ledger fed by events",
+  "context": "Money changes are the events you cannot lose. Here Kafka is not a convenience, it is the audit trail that a finance team reconciles against.",
+  "flow": [
+   {"step": "Every payment event carries the provider's id and your order id, so the two systems can always be matched.",
+    "code": "producer.send(\"payments\", key=order_id, value={\n  \"event_id\": str(uuid4()),\n  \"provider\": \"razorpay\",\n  \"provider_payment_id\": pay_id,\n  \"order_id\": order_id,\n  \"amount_paise\": 129900,\n  \"status\": \"captured\",\n  \"at\": now_iso()\n})"},
+   {"step": "The ledger consumer applies each event exactly once by inserting into an append-only table with a unique constraint on the event id.",
+    "code": "INSERT INTO ledger (event_id, order_id, amount_paise, status, at)\nVALUES (%s, %s, %s, %s, %s)\nON CONFLICT (event_id) DO NOTHING;"},
+   {"step": "A reconciliation job compares the ledger against the provider's settlement file every night, and reports only the differences.",
+    "code": "missing = provider_settlement - ledger_for_the_day\nfor row in missing:\n    alert(\"payment not in ledger\", order_id=row.order_id, amount=row.amount)"}
+  ],
+  "failures": [
+   {"what": "A captured payment missing from the ledger",
+    "why": "The webhook was received but the publish failed, and the webhook was never retried by the provider.",
+    "fix": "Write the webhook to your own table first, then publish from an outbox. Never publish inline and hope."},
+   {"what": "The same payment counted twice in a report",
+    "why": "Two events with different event ids describe the same capture (provider retry, different payload).",
+    "fix": "Unique constraint on the provider payment id as well as the event id."}
+  ],
+  "question": "Finance says the settlement file has one payment your ledger does not. How does that happen, and what would you have built to catch it before they did?"
+ }
+]
+
+COMPANY["system-design"] = [
+ {"title": "A payment from checkout to settlement",
+  "context": "This is the flow Krishna has actually integrated: a store, a payment gateway such as Razorpay or CCAvenue, the customer's bank, and a settlement file. Four systems, four places it can break.",
+  "flow": [
+   {"step": "Checkout creates an order on your server. Your database owns the amount and the order id; the gateway is told, not asked.",
+    "code": "POST /api/orders -> { orderId, amount }\n-- status: created, amount_paise: 129900"},
+   {"step": "The server creates a payment intent with the gateway, using the secret key, and returns only the publishable bits to the browser.",
+    "code": "gateway_order = rzp.orders.create({ amount, currency: \"INR\", receipt: orderId })\nreturn { gatewayOrderId: gateway_order.id, publicKey }"},
+   {"step": "The customer pays on the gateway's page or SDK. The gateway talks to the issuing bank, and the bank answers authorised or declined. Your systems are not involved in this hop, which is why you cannot debug it from your logs.",
+    "code": "browser -> gateway (3DS page) -> bank -> gateway\n// you see only the outcome, and only after the fact"},
+   {"step": "The gateway calls your webhook. Verify the signature, then mark the order paid exactly once. This is the authoritative signal, not the browser callback.",
+    "code": "signature = hmac_sha256(webhook_body, webhook_secret)\nif signature != header[\"X-Razorpay-Signature\"]: return 400\nUPDATE orders SET status = 'paid' WHERE id = $1 AND status = 'created';"},
+   {"step": "Capture, then settle. Capture is when money actually moves; settlement is when the gateway pays out to the merchant, usually T+1 or T+2, minus fees and refunds.",
+    "code": "capture(payment_id, amount)      # once, idempotent on payment_id\n# settlement file next morning: gross, fees, refunds, net\n# reconcile against your ledger, not against your orders"},
+   {"step": "Refunds run the same path backwards, and must be idempotent too, or a retry refunds twice.",
+    "code": "POST /api/refunds { orderId, amount, reason }\n-- unique constraint on (payment_id, refund_request_id)"}
+  ],
+  "failures": [
+   {"what": "Paid but order stuck in 'created'",
+    "why": "The webhook never arrived, or arrived while the server was deploying.",
+    "fix": "Webhook endpoint always up, retries acknowledged with 200 quickly, and a poller that asks the gateway for the status of any order pending for more than two minutes."},
+   {"what": "Double charge",
+    "why": "The customer retried because the page hung, and both attempts were captured.",
+    "fix": "Idempotency key per checkout attempt, and the gateway's own idempotency on order creation."},
+   {"what": "Settlement does not match the dashboard",
+    "why": "Refunds and fees are in the settlement file but not in your order table, so the two numbers can never agree.",
+    "fix": "Reconcile against a ledger that records every gateway event, not against orders. Fees and refunds are events too."},
+   {"what": "Amount mismatch after a coupon",
+    "why": "The coupon was applied on the client after the order was created on the server.",
+    "fix": "All pricing server-side. The browser may preview a total; it may not decide one."}
+  ],
+  "question": "A customer says they paid but the order shows unpaid. List what you would check, in order, and say which system is authoritative at each step."
+ },
+ {"title": "An Instagram-style feed",
+  "context": "The feed is the canonical fan-out problem: 500 people you follow, each posting to their followers. Get it wrong and the timeline query becomes a join across the whole graph on every open.",
+  "flow": [
+   {"step": "Separate write from read. On post, the photo and caption go to object storage and a database; the interesting part is what happens to the feed.",
+    "code": "post = { id, author_id, media_key, caption, created_at }\n// fan-out happens next, asynchronously"},
+   {"step": "Fan-out on write for normal accounts: append the post id to a per-follower feed list in Redis, capped at a few hundred entries.",
+    "code": "for follower_id in followers(author_id)[:5000]:\n    redis.zadd(f\"feed:{follower_id}\", {post_id: created_at})\n    redis.zremrangebyrank(f\"feed:{follower_id}\", 0, -501)   # keep it small"},
+   {"step": "Fan-out on read for celebrities. One post to fifty lakh followers must not mean fifty lakh writes, so their posts are merged in at read time.",
+    "code": "def get_feed(user_id):\n    ids = redis.zrevrange(f\"feed:{user_id}\", 0, 50)\n    for celeb in following_celebrities(user_id):\n        ids += recent_posts(celeb, limit=5)      # read-time merge\n    return hydrate(sorted(set(ids), key=created_at, reverse=True)[:50])"},
+   {"step": "Hydrate in one round trip. The feed holds ids only; the posts, authors and like counts come from a cache keyed by id, in a single batch.",
+    "code": "posts = mget([f\"post:{i}\" for i in ids])          # one call\ncounts = mget([f\"likes:{i}\" for i in ids])          # one call"},
+   {"step": "New posts appear without a refresh: the client asks for 'everything after this id', which is cheap because the feed list is ordered.",
+    "code": "GET /feed?after=<last_post_id>   -> only newer entries"}
+  ],
+  "failures": [
+   {"what": "A celebrity post melts the fan-out workers",
+    "why": "Fan-out on write for an account with millions of followers.",
+    "fix": "A follower-count threshold that switches an account to read-time merge, decided at post time."},
+   {"what": "Feed shows the same post twice",
+    "why": "A retried fan-out job appended the post again to the same feed list.",
+    "fix": "ZADD is naturally idempotent on the member: post id as the member, so a duplicate write updates the score instead of adding a row."},
+   {"what": "Deleted post still visible",
+    "why": "The feed list holds ids and the post is gone from the cache, so hydration silently skips it, or worse, serves a stale cache entry.",
+    "fix": "Hydration drops missing ids, and delete publishes an event that removes the id from follower feeds or tombstones it."}
+  ],
+  "question": "Design the feed for an app with 10 lakh users, one account with 5 lakh followers, and a requirement that a new post shows up within two seconds. Where do you fan out, and what do you do about the celebrity?"
+ },
+ {"title": "Notifications to a million phones",
+  "context": "A broadcast to every user: an offer, a result, a festival message. WhatsApp, push and SMS, each with its own rate limit and cost. This is the flow behind the WhatsApp and broadcast work Krishna has done.",
+  "flow": [
+   {"step": "Accept the broadcast as one job, not a million requests. Store the message and the audience query.",
+    "code": "POST /broadcasts { template, audience: \"users_active_30d\" }\n-- returns a broadcast id, status: queued"},
+   {"step": "A worker pages through the audience and publishes one message per recipient to a queue, with a key on the recipient so retries stay ordered.",
+    "code": "for user in audience_page(cursor, size=1000):\n    queue.publish(\"notify\", key=str(user.id), value={broadcast_id, user_id, template})"},
+   {"step": "Channel workers respect each provider's rate limit and cost. WhatsApp templates must be pre-approved, SMS is expensive, push is nearly free.",
+    "code": "if user.whatsapp_opt_in and template.approved:\n    send_whatsapp(user, template)      # rate-limited to the provider's TPS\nelif user.push_token:\n    send_push(user, template)\nelse:\n    skip(user, reason=\"no channel\")"},
+   {"step": "Track per-recipient state, because 'sent' is not 'delivered' and delivered is not 'read'. The provider's webhook is the truth.",
+    "code": "UPDATE notifications SET status='sent' WHERE id=$1 AND status='queued';\n-- later: webhook -> status='delivered' | 'read' | 'failed'"},
+   {"step": "Report the funnel and stop early if the failure rate spikes, rather than burning credit on a broken template.",
+    "code": "if failure_rate(last_1000) > 0.2:\n    pause(broadcast_id); alert(\"broadcast paused\")"}
+  ],
+  "failures": [
+   {"what": "Provider throttles and the queue stalls",
+    "why": "The worker ignores the provider's per-second limit.",
+    "fix": "Token bucket per channel, sized to the provider's published limit, and a backoff on 429."},
+   {"what": "Some users get the message five times",
+    "why": "The worker retried after a timeout on a request the provider had actually accepted.",
+    "fix": "Idempotency key per (broadcast, user) honoured by the provider where supported, and a sent table checked first."},
+   {"what": "Cost blows past the budget",
+    "why": "SMS fallback fired for everyone who had no push token.",
+    "fix": "Budget per channel per day, a hard stop, and a default of skip rather than fall back to the expensive channel."}
+  ],
+  "question": "You have to send a festival offer to 10 lakh users on WhatsApp and push, tonight, without getting the number blocked. How would you build the sending, and what would you watch in the first ten minutes?"
+ },
+ {"title": "Validating a session on every request",
+  "context": "Every API call behind a login has to answer 'who is this' in a few milliseconds. The choice between a session lookup and a signed token decides what you can revoke and what you can scale.",
+  "flow": [
+   {"step": "Server session: a random id in an HttpOnly cookie, and the session record in Redis. One lookup per request, and revocation is deleting a key.",
+    "code": "sid = cookie[\"sid\"]\nuser = redis.hgetall(f\"sess:{sid}\")\nif not user: return 401"},
+   {"step": "JWT: the token carries the claims and a signature. No lookup, but nothing can be un-signed, so revocation needs a deny-list, which puts the lookup back.",
+    "code": "claims = verify(token, public_key)      # signature + exp\nif redis.exists(f\"revoked:{claims['jti']}\"): return 401"},
+   {"step": "Either way, the check belongs in one place, before the handler, and it must fail closed.",
+    "code": "@app.before_request\ndef require_user():\n    if request.path in PUBLIC: return\n    user = current_user()\n    if not user: abort(401)"},
+   {"step": "Rotate on privilege change, and expire idle sessions. A session that outlives a password change is a security bug, not a convenience.",
+    "code": "def change_password(user, new):\n    update_password(user, new)\n    redis.delete(f\"sess:{user.sid}\")        # force re-login\n    revoke_all_tokens(user.id)"}
+  ],
+  "failures": [
+   {"what": "A stolen laptop stays logged in forever",
+    "why": "Sessions with no idle timeout and no device list.",
+    "fix": "Idle expiry, absolute expiry, and a 'sign out everywhere' that deletes every session key for the user."},
+   {"what": "Redis down means everyone logged out",
+    "why": "Session lookup fails and the code treats an error as 'not authenticated'.",
+    "fix": "Decide deliberately: fail closed on write endpoints, but consider a short-lived signed cookie as a fallback for reads. Either way, say which you chose."},
+   {"what": "The token is valid but the user was deleted",
+    "why": "The JWT carries claims from a month ago and nobody checks the account still exists.",
+    "fix": "Short token lifetimes with refresh, plus a version claim bumped on account changes."}
+  ],
+  "question": "Your app uses JWTs and a user reports their account was accessed after they changed their password. What in your design allowed that, and how would you fix it without breaking every session?"
+ }
+]
