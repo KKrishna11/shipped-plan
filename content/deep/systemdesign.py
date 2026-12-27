@@ -3,14 +3,14 @@ PAGE = {
 "title": "System Design",
 "standfirst": "The skill of choosing what breaks first. Not drawing boxes: naming the trade-off, doing the arithmetic, and saying what you would do at ten times the traffic.",
 "what": {
-  "plain": "System design is deciding how the parts of a product fit together so it survives real users: where the data lives, what is cached, what is queued, what happens when one piece dies, and what it costs. The output is not a diagram. It is a set of decisions with reasons and numbers attached.",
-  "picture": "A college fest ticket page. At 9am the link goes out to 40,000 students. In the naive design, every one of them hits the database, the connection pool saturates, and the page times out for everyone. The designed version puts a static page behind a CDN, a queue in front of ticket allocation, and a Redis lock per ticket so two people cannot buy seat 12A. Same product, two very different mornings.",
-  "aside": "You will be asked about it in interviews, but the reason to learn it is that you will be the person in the room when a launch breaks. This page is the vocabulary and the arithmetic, not a list of technologies."
+  "plain": "System design is deciding where data lives, what is cached, what is queued, what happens when a piece dies, and what it costs. The output is a set of decisions with reasons and numbers, not a diagram.",
+  "picture": "A college fest ticket page at 9am: 40,000 students hit the database at once, the connection pool saturates and everyone times out. Put a static page behind a CDN, a queue in front of allocation and a Redis lock per seat, and the same product has a boring morning.",
+  "aside": "You will be asked about it in interviews, but the real reason is that you will be the person in the room when a launch breaks. This page is the vocabulary and the arithmetic, not a list of technologies."
 },
 "why": {
-  "problem": "Software that works for ten users fails at ten thousand for reasons that have nothing to do with code quality: one database, no cache, synchronous everything, no limit on who can call what. Without design work you discover each of those limits in production, at the worst moment, one at a time.",
-  "before": "Before this discipline, scaling was a hardware conversation: buy a bigger machine. When that ran out, teams invented their own patterns in isolation and repeated each other's outages. The public postmortems of the 2000s, and the write-ups from Google, Amazon and LinkedIn, turned those lessons into shared patterns: caching layers, sharding, queues, idempotency, circuit breakers. Today it is a standard interview loop because the patterns are common knowledge and expensive to learn by accident.",
-  "aside": "The interview version is a compressed test of whether you can reason about trade-offs out loud. The job version is a Tuesday afternoon."
+  "problem": "Software that works for ten users fails at ten thousand for reasons unrelated to code quality: one database, no cache, everything synchronous, no limits. Without design work you meet each limit in production, one at a time, at the worst moment.",
+  "before": "Scaling used to be a hardware conversation: buy a bigger machine. Postmortems from the 2000s and write-ups from Google, Amazon and LinkedIn turned the workarounds into shared patterns: caching layers, sharding, queues, idempotency, circuit breakers.",
+  "aside": "The interview version is a compressed test of whether you can reason about tradeoffs out loud. The job version is a Tuesday afternoon."
 },
 "concepts": [
   {"name": "Back-of-envelope numbers first",
