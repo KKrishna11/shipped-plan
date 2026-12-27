@@ -118,7 +118,7 @@ s("signalfx",
   "Splunk Observability: metrics, detectors, dashboards and the OpenTelemetry path in.",
   "SignalFX is now part of Splunk Observability. If a company uses it, they care about real-time infrastructure metrics.",
   [("Splunk Observability docs", "https://docs.splunk.com/observability")],
-  "Detectors are statistical, not threshold-only. Tune them or they cry wolf.",
+  "Metrics, traces and logs answer different questions. Pick the signal that would have caught last month's incident.",
   "A detector on a real metric with a threshold you can defend.")
 s("honeycomb",
   "Event-based tracing, high-cardinality queries, SLOs and sampling.",
