@@ -9,7 +9,7 @@ import json, os, re, sys, html
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "content"))
 import base            # noqa: E402
-import part1, part2, part3, part4, part5  # noqa: E402,F401  (they fill base.S)
+import part1, part2, part3, part4, part5, part6  # noqa: E402,F401  (they fill base.S)
 from edge import EDGE  # noqa: E402
 from why import WHY    # noqa: E402
 import spine as SP     # noqa: E402  (content/spine.py)
@@ -53,7 +53,7 @@ def load_deep():
         if not f.endswith(".py") or f in ("company.py", "videos.py", "interview_kinds.py", "diagrams.py", "projects.py"):
             continue
         mod = __import__(f[:-3])
-        slug = DEEP_SLUGS.get(f[:-3], f[:-3])
+        slug = DEEP_SLUGS.get(f[:-3], f[:-3].replace("_", "-"))
         pages[slug] = mod.PAGE
     return pages
 
