@@ -171,6 +171,20 @@ function viewHome(data) {
   document.getElementById("topbar-meta").textContent = data.counts.distinct + " skills";
 }
 
+
+function deepStrip() {
+  if (!window.DEEP) return "";
+  var order = ["javascript", "kafka", "system-design"];
+  var keys = order.filter(function (k) { return window.DEEP[k]; });
+  if (!keys.length) return "";
+  var cards = keys.map(function (k) {
+    var d = window.DEEP[k];
+    return '<a class="deep-card" href="#/skill/' + k + '"><span class="deep-name">' + esc(d.title) + "</span>" +
+      '<span class="deep-note">' + esc((d.standfirst || "").slice(0, 120)) + "…</span></a>";
+  }).join("");
+  return '<section class="deep-strip"><p class="label">Written in full so far</p><div class="deep-cards">' + cards + "</div></section>";
+}
+
 function viewContents(data) {
   var sections = data.categories.map(function (c) {
     var items = c.entries.map(function (e) {
@@ -192,6 +206,7 @@ function viewContents(data) {
     '<h1 class="plan-title">The sheet, column by column</h1>' +
     '<p class="lede">Same order as your sheet, so you can open them side by side and check every column lines up.</p>' +
     coverageLine(data.counts) +
+    deepStrip() +
     '<div class="cats">' + sections + "</div>";
   document.title = "Every skill on the sheet — Shipped";
   document.getElementById("topbar-meta").textContent = data.counts.entries + " entries";
