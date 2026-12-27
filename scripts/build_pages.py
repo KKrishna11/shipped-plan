@@ -41,6 +41,22 @@ def content_for(name):
         "edge": edge,
     }
 
+DEEP_SLUGS = {"systemdesign": "system-design"}
+
+def load_deep():
+    d = os.path.join(ROOT, "content", "deep")
+    if not os.path.isdir(d):
+        return {}
+    sys.path.insert(0, d)
+    pages = {}
+    for f in sorted(os.listdir(d)):
+        if not f.endswith(".py") or f == "company.py":
+            continue
+        mod = __import__(f[:-3])
+        slug = DEEP_SLUGS.get(f[:-3], f[:-3])
+        pages[slug] = mod.PAGE
+    return pages
+
 def main():
     cats, seen = [], set()
     total = 0
@@ -66,11 +82,22 @@ def main():
 
     data = {"categories": cats, "stages": stages, "counts": {"entries": total, "distinct": len(seen)}}
     os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
+    deep = load_deep()
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "content", "deep"))
+        import company as COMPANY_MOD
+        for dslug, page in deep.items():
+            page["company"] = COMPANY_MOD.COMPANY.get(dslug, [])
+    except Exception as e:  # noqa: BLE001
+        print("company layer skipped:", e)
     blob = json.dumps(data, ensure_ascii=False, indent=1)
     with open(os.path.join(ROOT, "data", "skills.json"), "w", encoding="utf-8") as f:
         f.write(blob)
     with open(os.path.join(ROOT, "data", "skills.js"), "w", encoding="utf-8") as f:
         f.write("window.SKILLS_DATA = " + blob + ";\n")
+    deep_blob = json.dumps(deep, ensure_ascii=False)
+    with open(os.path.join(ROOT, "data", "deep.js"), "w", encoding="utf-8") as f:
+        f.write("window.DEEP = " + deep_blob + ";\n")
 
     made = 0
     for c in cats:
@@ -88,7 +115,7 @@ def main():
             with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
                 f.write(page)
             made += 1
-    print("entries", total, "distinct", len(seen), "pages", made)
+    print("entries", total, "distinct", len(seen), "pages", made, "deep", len(deep))
 
 SHELL = """<!doctype html>
 <html lang="en">
@@ -118,6 +145,7 @@ SHELL = """<!doctype html>
   <p class="foot-line foot-small"><a href="../../#/contents" class="textlink">All skills</a> · <a href="../../" class="textlink">The path</a></p>
 </footer>
 <script src="../../data/skills.js"></script>
+<script src="../../data/deep.js"></script>
 <script src="../../app.js"></script>
 </body>
 </html>
