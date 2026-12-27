@@ -260,3 +260,43 @@ DIAGRAMS["prompt-engineering"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["transformer-architecture"] = {"concept": {
+    "One block, two halves": {
+        "svg": chain([
+            {"t": "Tokens", "s": "text cut into pieces, each mapped to an id", "f": "fails here: a tokenizer mismatch between training and serving changes every id"},
+            {"t": "Embedding + position", "s": "ids become vectors, order injected by RoPE", "f": "fails here: context pushed past the trained length, so the angles are unfamiliar"},
+            {"t": "Attention", "s": "each position looks at the others and mixes information", "f": "fails here: the causal mask is wrong and the model sees the token it is predicting"},
+            {"t": "Add + norm", "s": "residual keeps the old state, norm keeps the scale usable", "f": "fails here: post-norm at depth without warm-up, and the loss spikes"},
+            {"t": "Feed-forward", "s": "expands to 4x the width, transforms each position alone", "f": "fails here: this is most of the parameters, so quantising it hurts quality first"},
+            {"t": "Add + norm, then the next block", "s": "the same six steps, N times over", "f": "fails here: depth without a final norm leaves the output unscaled"},
+            {"t": "Final norm and head", "s": "projects to the vocabulary and picks the next token", "f": "fails here: the head is left in training precision and the logits drift"},
+        ]),
+        "caption": "One block, and the seven places a serving bug hides in it.",
+        "steps": steps(
+            ("Tokens", "cut text into the pieces the model was trained on and map each to an id", "a list of integers", "you switch tokenizer version and every id shifts: pin the tokenizer with the model revision and assert a known string's ids in a test"),
+            ("Embedding and position", "turn ids into vectors and inject order with rotary angles", "a tensor of shape (sequence, width)", "context beyond the trained length gives angles the model never saw: quality drops before the hard limit, which is why long-context models are retrained"),
+            ("Attention", "computes queries, keys and values, scores every pair, and mixes the values", "the mixed representation, same shape as the input", "a missing or mis-shaped causal mask lets a position see the future: training loss looks great and generation is nonsense"),
+            ("Add and norm", "adds the attention output to the input and normalises the scale", "the same tensor, with the residual path intact", "post-norm at 48 layers without warm-up diverges: watch the first thousand steps, and use pre-norm if you are not sure"),
+            ("Feed-forward", "expands each position to about four times the width and back", "the transformed representation", "this layer holds most of the weights, so a 4-bit quantisation of everything hits it hardest: measure quality per layer group, not on average"),
+            ("Next block", "repeats the same six steps, each block learning a smaller correction", "the representation one block deeper", "stacking without a final norm before the head leaves logits at the wrong scale, and sampling becomes erratic"),
+            ("Final norm and head", "normalises once more and projects to the vocabulary to score the next token", "one score per vocabulary item", "serving the head in a different precision from training changes the distribution: keep the output layer in the precision the checkpoint expects"),
+        ),
+    },
+    "Where the architecture shows up in latency and cost": {
+        "svg": chain([
+            {"t": "Weights on the GPU", "s": "parameters times bytes per value", "f": "fails here: fp16 8B is 16GB before anything else is loaded"},
+            {"t": "KV cache per request", "s": "2 x layers x kv heads x head dim x context x 2 bytes", "f": "fails here: it grows with concurrency, so one user fits and twenty do not"},
+            {"t": "Activations and workspace", "s": "the transient memory the kernels need", "f": "fails here: long sequences make it spike exactly when the cache is largest"},
+            {"t": "Headroom", "s": "the 10 percent you keep so a spike does not kill the process", "f": "fails here: no headroom means an out-of-memory crash instead of a slow request"},
+            {"t": "Concurrency limit", "s": "the number you can promise, derived from the four boxes above", "f": "fails here: the limit is set by a load test that measured latency and not memory"},
+        ]),
+        "caption": "A GPU's memory, in the order it fills up, and what each part is for.",
+        "steps": steps(
+            ("Weights", "hold the parameters in the precision you serve, and never move", "the model itself, ready for a forward pass", "you serve a quantised model whose activations still run in fp16 and the saving is smaller than the quote: measure resident memory, not file size"),
+            ("KV cache", "stores the keys and values of every token already processed, per request", "one cache per concurrent sequence, growing token by token", "context length and concurrency multiply: at 8k and 32 users an 8B model needs several GB of cache alone, which is why grouped-query attention exists"),
+            ("Activations", "the transient tensors each forward pass allocates", "nothing durable; it is freed after the step", "a 32k-token prefill allocates far more than a decode step, so the crash arrives on the longest prompt, not the busiest hour"),
+            ("Headroom", "absorbs fragmentation and spikes so the process survives", "the margin between used and total memory", "no headroom turns a traffic spike into a dead worker, and the retry storm makes it worse: cap concurrency below the arithmetic maximum"),
+            ("Concurrency limit", "is the promise you make to the product about how many users at once", "a number in the config, with the arithmetic behind it in the README", "the limit came from a latency test that never watched memory, so it works in staging and OOMs in production under real context lengths"),
+        ),
+    },
+}}
