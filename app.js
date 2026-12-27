@@ -350,6 +350,12 @@ function codeLines(code, lang) {
   return lines.map(function (line) { return '<span class="cl">' + hl(line, lang) + "</span>"; }).join("");
 }
 
+function itag(label, big) {
+  return '<span class="itag' + (big ? " itag-big" : "") + '">' +
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 5.5h11v8h-11z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6 5.5V3.8h4v1.7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>' +
+    esc(label) + "</span>";
+}
+
 function videoCard(v) {
   if (!v || !v.id) return "";
   return '<figure class="video">' +
@@ -416,6 +422,8 @@ function viewDeep(slug) {
        "</ol></nav>";
 
   h += '<article class="deep">';
+  h += '<div class="ionly-bar"><button type="button" class="ionly-toggle" data-ionly>Show interview only</button>' +
+       '<button type="button" class="ionly-back" data-ionly>Back to the full page</button></div>';
   h += '<section id="what"><h2>1. What it is</h2><p class="lead-p">' + esc(p.what.plain) + "</p>" +
        '<p class="picture"><span class="label">Where you meet it</span>' + esc(p.what.picture) + "</p>" +
        (p.what.aside ? '<p class="aside">' + esc(p.what.aside) + "</p>" : "") + "</section>";
@@ -473,9 +481,12 @@ function viewDeep(slug) {
          }).join("") + "</section>";
   }
 
-  h += '<section id="interview"><h2>' + (p.company && p.company.length ? "7" : "6") + ". Interview questions</h2><ol class=\"qa\">" +
+  h += '<section id="interview"><h2>' + (p.company && p.company.length ? "7" : "6") + ". Interview questions" +
+       itag("Interview", true) + "</h2>" +
+       '<p class="interview-note">' + p.interview.length + " questions, each tagged by the kind of answer it wants. Nothing here is a trick question.</p>" +
+       '<ol class="qa">' +
        p.interview.map(function (q) {
-         return '<li><p class="q">' + esc(q.q) + '</p><p class="a">' + esc(q.a) + "</p></li>";
+         return '<li><p class="q">' + itag(q.kind) + esc(q.q) + '</p><p class="a">' + esc(q.a) + "</p></li>";
        }).join("") + "</ol></section>";
 
   h += '<section id="practice"><h2>' + (p.company && p.company.length ? "8" : "7") + ". Practice</h2>" +
@@ -529,6 +540,17 @@ function route() {
 }
 
 document.addEventListener("click", function (e) {
+  var ionly = e.target.closest ? e.target.closest("[data-ionly]") : null;
+  if (ionly) {
+    document.body.classList.toggle("ionly");
+    if (document.body.classList.contains("ionly")) {
+      var iv = document.getElementById("interview");
+      if (iv) iv.scrollIntoView();
+    } else {
+      window.scrollTo(0, 0);
+    }
+    return;
+  }
   var play = e.target.closest ? e.target.closest("[data-embed]") : null;
   if (play) {
     var vid = play.getAttribute("data-embed");
