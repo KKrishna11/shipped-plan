@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+PAGE = {
+"title": "System Design",
+"standfirst": "The skill of choosing what breaks first. Not drawing boxes: naming the trade-off, doing the arithmetic, and saying what you would do at ten times the traffic.",
+"what": {
+  "plain": "System design is deciding how the parts of a product fit together so it survives real users: where the data lives, what is cached, what is queued, what happens when one piece dies, and what it costs. The output is not a diagram. It is a set of decisions with reasons and numbers attached.",
+  "picture": "A college fest ticket page. At 9am the link goes out to 40,000 students. In the naive design, every one of them hits the database, the connection pool saturates, and the page times out for everyone. The designed version puts a static page behind a CDN, a queue in front of ticket allocation, and a Redis lock per ticket so two people cannot buy seat 12A. Same product, two very different mornings.",
+  "aside": "You will be asked about it in interviews, but the reason to learn it is that you will be the person in the room when a launch breaks. This page is the vocabulary and the arithmetic, not a list of technologies."
+},
+"why": {
+  "problem": "Software that works for ten users fails at ten thousand for reasons that have nothing to do with code quality: one database, no cache, synchronous everything, no limit on who can call what. Without design work you discover each of those limits in production, at the worst moment, one at a time.",
+  "before": "Before this discipline, scaling was a hardware conversation: buy a bigger machine. When that ran out, teams invented their own patterns in isolation and repeated each other's outages. The public postmortems of the 2000s, and the write-ups from Google, Amazon and LinkedIn, turned those lessons into shared patterns: caching layers, sharding, queues, idempotency, circuit breakers. Today it is a standard interview loop because the patterns are common knowledge and expensive to learn by accident.",
+  "aside": "The interview version is a compressed test of whether you can reason about trade-offs out loud. The job version is a Tuesday afternoon."
+},
+"concepts": [
+  {"name": "Back-of-envelope numbers first",
+   "body": "Every design starts with arithmetic: users, requests per second, payload size, storage per year. Round hard. The point is to know whether you need one server or a hundred, and whether the data fits in memory.",
+   "code": "10 lakh students, 5% online at peak   = 50,000 concurrent\n1 page view per user per minute       = ~830 requests/second\npage + API payload ~200KB            = ~166 MB/second egress\none year of orders at 2KB each, 5k/day = ~3.6 GB/year\n\n# conclusion: egress needs a CDN, the database does not need sharding yet"},
+  {"name": "Caching, and its only real problem",
+   "body": "A cache is a copy with a lifetime. Cache the expensive read, not the cheap one. Decide the staleness you can tolerate before you pick a TTL, and remember that the hard part is invalidation, not the cache.",
+   "code": "def get_product(id):\n    hit = redis.get(f\"product:{id}\")\n    if hit:\n        return json.loads(hit)\n    row = db.one(\"SELECT * FROM products WHERE id = %s\", id)\n    redis.set(f\"product:{id}\", json.dumps(row), ex=300)   # 5 min staleness\n    return row\n\n# on write: delete the key, do not try to update it\ndef update_product(id, data):\n    db.execute(\"UPDATE products SET ... WHERE id = %s\", id)\n    redis.delete(f\"product:{id}\")"},
+  {"name": "Load balancing and stateless services",
+   "body": "If a request can be served by any instance, you can add instances. That means no session state in memory, no local files, no in-process caches that must be consistent. Sticky sessions are a workaround that hides the problem until a machine dies.",
+   "code": "# stateful: the cart lives in one server's memory, and dies with it\ncart = memory[\"cart\"]\n\n# stateless: the cart lives in Redis or a signed cookie\ncart = redis.hgetall(f\"cart:{user_id}\")\n\n# then a plain round-robin balancer with a health check works\nupstream api { server api1:8080; server api2:8080; }"},
+  {"name": "Databases: index, replicate, then shard",
+   "body": "In that order, because it is also the order of cost. An index fixes most slow queries. A read replica takes read load off the primary. Sharding splits data across machines and brings cross-shard joins, distributed transactions and rebalancing with it, so it is the last resort, not the first.",
+   "code": "-- step 1: the index that fixes the slow query\nCREATE INDEX idx_orders_user_created ON orders (user_id, created_at DESC);\n\n-- step 2: reads go to a replica\n-- app: primary for writes, replica for the product list and reports\n\n-- step 3: only now, shard by user_id\n-- orders for user 4471 always live on shard hash(4471) % 8"},
+  {"name": "Queues and asynchronous work",
+   "body": "Anything slow that the user does not need to wait for belongs behind a queue: email, PDFs, image processing, third-party calls. The design consequence is that the work now needs a status the user can see, and every consumer must be safe to run twice.",
+   "code": "// the request stays fast\napp.post(\"/orders\", async (req, res) => {\n  const order = await db.createOrder(req.body);\n  await queue.publish(\"orders.created\", { id: order.id });\n  res.status(201).json({ id: order.id, status: \"processing\" });\n});\n\n// the slow part happens elsewhere, with retries\nqueue.consume(\"orders.created\", async (msg) => {\n  await sendConfirmation(msg.id);        // idempotent by order id\n});"},
+  {"name": "Consistency, availability and the CAP conversation",
+   "body": "When the network splits, you choose: refuse writes (consistent) or accept them and reconcile later (available). Most products choose availability for reads and consistency for money. Say which one you picked and what the user sees, because 'we chose CP' is not an answer.",
+   "code": "# money: refuse the write rather than risk a double charge\nif not quorum_available():\n    raise ServiceUnavailable(\"try again in a moment\")\n\n# a like counter: accept the write, reconcile later\nredis.incr(f\"likes:{post_id}\")   # flushed to the database every 10s"},
+  {"name": "Failure is the design",
+   "body": "Every remote call can hang. Timeouts, retries with backoff and jitter, circuit breakers, and a fallback the user can live with. A system without timeouts is a system where one slow dependency takes everything down with it.",
+   "code": "res = requests.get(url, timeout=(1, 3))          # connect, read\nfor attempt in range(3):\n    try:\n        return call()\n    except Timeout:\n        sleep(2 ** attempt + random.random())      # backoff with jitter\n\n# breaker: after 5 failures in 30s, fail fast for 60s\nbreaker = CircuitBreaker(fail_max=5, reset_timeout=60)"},
+  {"name": "Observability as part of the design",
+   "body": "You cannot operate what you cannot see. Three signals per service: is it up, how slow is it, is it correct. Metrics for the first two, structured logs and traces for the third, and one alert that reaches a human.",
+   "code": "# every log line carries the request id that the trace also carries\nlog.info(\"order.created\", extra={\"request_id\": rid, \"order_id\": oid, \"ms\": 42})\n\n# one alert that matters\nalert: http_5xx_rate > 1% for 5m"}
+],
+"worked": [
+  {"title": "Design a URL shortener",
+   "problem": "Turn a long link into a short one, redirect fast, and survive a celebrity posting a link to ten lakh people at once.",
+   "steps": [
+     {"text": "Do the arithmetic. 5,000 new links a day is nothing; 100:1 read ratio is the interesting number, so the redirect path must not touch a slow database if you can avoid it.",
+      "code": "writes: 5,000/day  = ~0.06/second\nreads:  500,000/day = ~6/second average, 2,000/second at peak\nstorage: 5,000 * 365 * 100 bytes = ~180 MB/year"},
+     {"text": "Pick the key. Base62 of a counter is short and collision-free but leaks volume; a random 7-character key needs a uniqueness check. Either way the key is the primary key.",
+      "code": "ALPHABET = \"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\"\ndef encode(n):\n    s = \"\"\n    while n:\n        n, r = divmod(n, 62)\n        s = ALPHABET[r] + s\n    return s.rjust(7, \"0\")"},
+     {"text": "Serve the redirect from a cache first, then the database. The mapping never changes, so the cache can be long-lived and invalidated only on delete.",
+      "code": "def resolve(key):\n    url = redis.get(f\"u:{key}\")\n    if url: return url\n    row = db.one(\"SELECT url FROM links WHERE key = %s\", key)\n    if not row: return None\n    redis.set(f\"u:{key}\", row.url, ex=86400)\n    return row.url"},
+     {"text": "Add analytics without slowing the redirect: publish an event, let a consumer aggregate. And rate-limit creation so one script cannot fill the table.",
+      "code": "@app.get(\"/{key}\")\ndef redirect(key):\n    url = resolve(key)\n    if not url: abort(404)\n    queue.publish(\"link.hit\", {\"key\": key, \"ts\": now()})\n    return redirect(url, 302)"}
+   ],
+   "final": "Cache-first reads, a key that fits in a URL, analytics behind a queue, and a rate limit on writes. The interview answer is the arithmetic plus the choice of key, not the diagram."},
+  {"title": "Design ticket booking for a college fest",
+   "problem": "4,000 seats, a link that goes out at 9am to 40,000 students, and a rule that nobody may be charged twice or get the same seat.",
+   "steps": [
+     {"text": "Separate browsing from buying. The seat map is read-heavy and cacheable; the purchase is a small number of writes that must be exactly right.",
+      "code": "GET  /events/42/seats    -> cached 5s, 40k readers\nPOST /events/42/hold      -> 4k writes, must be atomic\nPOST /orders/confirm      -> payment webhook, idempotent"},
+     {"text": "Hold a seat with an atomic conditional write, not a read-then-write. The database decides the race, not your code.",
+      "code": "UPDATE seats SET held_by = %s, held_until = now() + interval '10 min'\n WHERE id = %s AND (held_by IS NULL OR held_until < now())\n RETURNING id;\n-- zero rows returned means someone else got it"},
+     {"text": "Put the queue in front of the hold endpoint so 40,000 people do not open 40,000 database connections at once. The queue is also where you shed load honestly.",
+      "code": "if queue.depth() > 5000:\n    return jsonify({\"error\": \"queue is long, try again in a minute\"}), 429"},
+     {"text": "Make payment confirmation idempotent on the payment provider's id, and expire unpaid holds with a job so seats come back.",
+      "code": "@app.post(\"/webhook/payment\")\ndef payment(evt):\n    if db.exists(\"SELECT 1 FROM payments WHERE provider_id = %s\", evt.id):\n        return \"ok\"\n    db.transaction(lambda: confirm_order(evt.order_id, evt.id))\n    return \"ok\""}
+   ],
+   "final": "Cache the map, serialise the hold with a conditional update, queue the burst, make payment idempotent, and let a job release expired holds. Every one of those is a decision you can defend in a sentence."},
+  {"title": "Design a rate limiter",
+   "problem": "One script is hammering your login endpoint. You need a limit that is fair, survives multiple servers, and does not itself become the bottleneck.",
+   "steps": [
+     {"text": "Pick the algorithm by what you are protecting. A token bucket allows bursts and a steady rate; a fixed window is simple and lets a double burst through at the boundary.",
+      "code": "# token bucket, atomic in Redis\nscript = \"\"\"\nlocal tokens = redis.call('hget', KEYS[1], 'tokens')\nlocal last = redis.call('hget', KEYS[1], 'ts')\n-- refill by elapsed time, cap at burst, then take one\n\"\"\""},
+     {"text": "Key the limit by what you are protecting: user id for fairness, IP for abuse, endpoint for blast radius. Often two limits at once.",
+      "code": "allow = bucket(f\"rl:login:ip:{ip}\", rate=10, burst=20) \\\n    and bucket(f\"rl:login:user:{uid}\", rate=5, burst=10)\nif not allow:\n    return 429, {\"Retry-After\": \"30\"}"},
+     {"text": "Fail open on limiter errors, and say so. A limiter that takes down your API when Redis blips is worse than no limiter.",
+      "code": "try:\n    allowed = redis_limiter.check(key)\nexcept RedisError:\n    allowed = True        # log it and alert, but do not lock everyone out"},
+     {"text": "Return the headers clients need, and never let a 429 look like a 500.",
+      "code": "X-RateLimit-Limit: 10\nX-RateLimit-Remaining: 0\nRetry-After: 30\nstatus: 429 Too Many Requests"}
+   ],
+   "final": "A token bucket in Redis, keyed by the thing you are protecting, failing open, with headers that tell an honest client when to come back."}
+],
+"mistakes": [
+  {"title": "Designing for a scale you do not have",
+   "wrong": "Let's shard Postgres across 16 nodes and add Kafka for the audit log.",
+   "right": "One database, one index, one cache, and a written note on what breaks at 100x.",
+   "why": "Every component you add is something to operate, monitor and debug at 3am. Sharding before you need it buys complexity and distributed transactions, and buys no users. Design for the next order of magnitude, not the next three."},
+  {"title": "No timeouts anywhere",
+   "wrong": "res = requests.get(inventory_url)      # waits forever",
+   "right": "res = requests.get(inventory_url, timeout=(1, 3))",
+   "why": "One slow dependency with no timeout consumes your threads until the whole service is unresponsive. A timeout is not an optimisation; it is the difference between a slow page and an outage."},
+  {"title": "Caching without deciding staleness",
+   "wrong": "redis.set(key, value)                   # never expires",
+   "right": "redis.set(key, value, ex=300)           # 5 minutes, deleted on write",
+   "why": "A cache with no expiry is a second database with none of the guarantees. Someone will see a price that changed last month. Decide the staleness window out loud and delete the key on write."},
+  {"title": "Retries without idempotency",
+   "wrong": "for i in range(5):\n    charge_card(order)                  # five charges",
+   "right": "charge_card(order, idempotency_key=order.id)   # one charge, five attempts",
+   "why": "Any retry can duplicate the effect. The only defence is an idempotency key the downstream honours, or a dedupe record of your own. Retrying a non-idempotent operation is how customers get charged twice."}
+],
+"interview": [
+  {"q": "How do you start a system design interview?",
+   "a": "Clarify the product, the scale and the read/write ratio, then do the arithmetic out loud: requests per second, storage per year, payload size. Then propose the simplest design that meets it, and name what breaks first at ten times the load. Interviewers score the reasoning, not the box count."},
+  {"q": "When do you add a cache, and what do you have to decide with it?",
+   "a": "When a read is expensive and repeated and slightly stale data is acceptable. With it you decide the TTL, the invalidation on write, what happens on a cold cache (thundering herd), and whether the cache can serve data the user should not see. Cache the expensive read, not everything."},
+  {"q": "SQL versus NoSQL, in one answer.",
+   "a": "SQL when relationships matter, queries are not known in advance, and you need transactions. NoSQL when the access pattern is fixed and the volume or shape does not fit rows: documents for a flexible payload, key-value for lookups at scale, wide-column for heavy writes. Most Indian product companies should start with Postgres and move only when a specific limit appears."},
+  {"q": "What does CAP actually constrain?",
+   "a": "During a network partition you must choose between consistency and availability. It says nothing about normal operation. The useful version is PACELC: even without a partition you trade latency against consistency. Say which choice your product makes for which data: money is consistent, feeds are available."},
+  {"q": "How would you scale reads versus writes?",
+   "a": "Reads: cache, replicas, denormalised read models, CDN for static content. Writes: batch, queue, partition by key, and keep transactions short. They are different problems with different tools, which is why the first question about a slow system is 'is it slow on reads or writes'."},
+  {"q": "What is idempotency and where did you need it?",
+   "a": "An operation that can be applied twice with the same result. Needed on payment capture, on queue consumers, on webhook handlers and on any retried POST. The usual implementation is a unique key per attempt, stored with the result, checked before doing the work."},
+  {"q": "Explain sharding and one problem it creates.",
+   "a": "Splitting data across machines by a key, usually a hash of user id, so each machine holds a slice. It creates cross-shard queries, distributed transactions and rebalancing pain, and it makes a hot key a single-machine problem. That is why it comes after indexes, replicas and caching."},
+  {"q": "How do you handle a hot partition or a celebrity problem?",
+   "a": "Split the hot key: shard one popular entity across N sub-keys with a random suffix and merge on read, or cache that entity aggressively at the edge. Detect it with per-key metrics rather than averages, because an average hides the one key taking 80% of the traffic."},
+  {"q": "What would you monitor for a service you just designed?",
+   "a": "Request rate, error rate and latency percentiles (p50, p95, p99) per endpoint; saturation of the database and queue depth; consumer lag; and one business metric that would tell you the system is wrong even when it is up, such as orders per minute dropping to zero."},
+  {"q": "How do you decide between a monolith and microservices here?",
+   "a": "Start with a modular monolith: one deploy, one database, clear module boundaries. Split when a module needs a different scaling profile, a different release cadence, or a different team owns it. Splitting for elegance buys network calls, distributed tracing and partial failure, and no users."}
+],
+"practice": [
+  {"task": "Write a one-page design for a college attendance app used by 5,000 students, with the arithmetic, the data model, and what breaks at 10x.",
+   "good": "Numbers for daily writes and peak concurrency, a small schema, and a clear statement of the first bottleneck (probably the morning rush writing 5,000 rows in ten minutes) with the fix (a queue or batched insert). A good answer names one thing it deliberately did not build."},
+  {"task": "Take an app you have built and write down what happens when the database is down for 30 seconds. Then fix the worst of it.",
+   "good": "A list of endpoints and their behaviour: which fail fast with a clear error, which hang, which corrupt state. The fix is usually a timeout, a cached read for the read-only pages, and a queue for writes that can wait. A good answer includes what the user sees."},
+  {"task": "Design the rate limiting and retry policy for a login endpoint that is being brute-forced.",
+   "good": "Two limits (per IP and per account), a token bucket with a burst allowance, exponential backoff with jitter on the client side, a 429 with Retry-After, and fail-open behaviour if the limiter itself breaks. A good answer also mentions what to log so you can tell a bot from a person who forgot their password."}
+],
+"next": [
+  ("The System Design Primer", "https://github.com/donnemartin/system-design-primer"),
+  ("Martin Fowler, patterns of enterprise application architecture", "https://martinfowler.com/eaaCatalog/"),
+  ("Google SRE book", "https://sre.google/sre-book/table-of-contents/"),
+  ("AWS, caching best practices", "https://aws.amazon.com/caching/best-practices/")
+]
+}
