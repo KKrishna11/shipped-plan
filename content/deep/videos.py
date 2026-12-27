@@ -1,0 +1,127 @@
+# One video per concept, chosen for views *and* for whether it teaches.
+# Every entry was checked on YouTube search: id, channel, runtime and view count
+# are as shown there. Prefer a video that walks the concept in order over a
+# shorter one with more views, and never the first search result by default.
+VIDEOS = {
+    "javascript": {
+        "Values, types and variables": {
+            "id": "nbX0MIV7-Ek", "title": "JavaScript VARIABLES are easy!",
+            "channel": "Bro Code", "length": "12:49", "views": "272K",
+            "why": "Most-watched walkthrough that actually types every type into a console, so you see 0.1 + 0.2 and typeof null instead of being told about them.",
+        },
+        "Functions, scope and closures": {
+            "id": "3a0I8ICR1Vg", "title": "Learn Closures In 7 Minutes",
+            "channel": "Web Dev Simplified", "length": "6:56", "views": "372K",
+            "why": "Seven minutes, three closures built live, and it ends on the private-counter pattern you will actually write. The 4-minute alternatives skip why the variable survives.",
+        },
+        "Objects, arrays and the methods that matter": {
+            "id": "PojpwEbOQJg", "title": "How to use map() filter() reduce()",
+            "channel": "Coding2GO", "length": "11:47", "views": "76K",
+            "why": "Covers all three on the same array so you see the difference in shape, which is the part people get wrong. Higher-viewed videos here cover only map.",
+        },
+        "The event loop": {
+            "id": "8aGhZQkoFbQ", "title": "What the heck is the event loop anyway?",
+            "channel": "JSConf / Philip Roberts", "length": "26:53", "views": "3.8M",
+            "why": "The talk that taught the industry. He draws the call stack, the queue and the browser's Web APIs on stage, so the ordering finally makes sense. Still the most-watched explanation by millions.",
+        },
+        "Promises and async/await": {
+            "id": "PoRJizFvM7s", "title": "Async JS Crash Course - Callbacks, Promises, Async Await",
+            "channel": "Traversy Media", "length": "24:31", "views": "1.5M",
+            "why": "Builds the three in the order this page does, converting the same fetch from callbacks to async/await, so you feel what each step fixed.",
+        },
+        "The DOM and events": {
+            "id": "y17RuWkWdn8", "title": "Learn DOM Manipulation In 18 Minutes",
+            "channel": "Web Dev Simplified", "length": "18:37", "views": "1.2M",
+            "why": "Selecting, creating and removing nodes plus event listeners, all in the browser, at the pace of someone writing real code.",
+        },
+        "this, and why it bites": {
+            "id": "gvicrj31JOM", "title": "JavaScript this Keyword",
+            "channel": "Programming with Mosh", "length": "8:21", "views": "512K",
+            "why": "Goes through all four binding rules with runnable snippets and shows the lost-this bug in a callback, which is where it actually bites.",
+        },
+        "Modules and the browser's storage": {
+            "id": "s9kNndJLOjg", "title": "JavaScript Modules with Import/Export Syntax (ES6)",
+            "channel": "dcode", "length": "12:38", "views": "133K",
+            "why": "Named and default exports, the type=module requirement, and what breaks when you forget it, demonstrated rather than listed.",
+        },
+    },
+    "kafka": {
+        "Topics and partitions": {
+            "id": "_q1IjK5jjyU", "title": "Kafka Topics, Partitions and Offsets Explained",
+            "channel": "Stephane Maarek", "length": "7:03", "views": "180K",
+            "why": "The clearest seven minutes on the three words everyone mixes up, with the offset drawn on the log rather than described.",
+        },
+        "Keys decide the partition": {
+            "id": "y9BStKvVzSs", "title": "Apache Kafka 101: Partitioning",
+            "channel": "Confluent", "length": "4:23", "views": "181K",
+            "why": "From the company that wrote Kafka: how a key maps to a partition and why that is what gives you ordering per order id.",
+        },
+        "Consumer groups and offsets": {
+            "id": "lAdG16KaHLs", "title": "Kafka Consumer and Consumer Groups Explained",
+            "channel": "Stephane Maarek", "length": "4:57", "views": "137K",
+            "why": "Shows the group coordinator handing partitions to members and the committed offset moving, which is the whole model in five minutes.",
+        },
+        "Retention, not deletion": {
+            "id": "VAkhYxu1qII", "title": "Apache Kafka Topic Compaction",
+            "channel": "Confluent", "length": "10:56", "views": "20K",
+            "why": "Retention and compaction side by side with the tombstones drawn. Low views, but it is the vendor's own engineer and nothing better exists on the topic.",
+        },
+        "Delivery guarantees": {
+            "id": "iRhDCIzhm4A", "title": "How Kafka Actually Achieves Exactly-Once Semantics",
+            "channel": "Arpit Bhayani", "length": "18:00", "views": "73K",
+            "why": "Explains what exactly-once really costs (idempotent producer, transactions, read-committed) instead of promising magic. The interview answer comes from here.",
+        },
+        "Replication and the ISR": {
+            "id": "sX28i9WMhhM", "title": "Replication in Apache Kafka Explained",
+            "channel": "Confluent", "length": "15:22", "views": "3.4K",
+            "why": "The only careful explanation of leader, followers and the in-sync replica set that decides whether a write survives a broker dying. Few views, correct content.",
+        },
+        "Consumer lag is the metric": {
+            "id": "-Dwb6RhNDNU", "title": "Apache Kafka Consumer Lag Analysis in-depth",
+            "channel": "Knowledge Amplifier", "length": "14:57", "views": "15K",
+            "why": "Lag as log-end offset minus committed offset, then what makes it grow: a slow consumer, a hot partition, a rebalance. This is the alert you will be paged for.",
+        },
+    },
+    "system-design": {
+        "Back-of-envelope numbers first": {
+            "id": "UC5xf8FbdJc", "title": "Back-Of-The-Envelope Estimation / Capacity Planning",
+            "channel": "ByteByteGo", "length": "8:32", "views": "139K",
+            "why": "Does the arithmetic on screen: QPS, storage, bandwidth, and the numbers worth memorising. This is the first five minutes of every design interview.",
+        },
+        "Caching, and its only real problem": {
+            "id": "1NngTUYPdpI", "title": "Caching in System Design Interviews",
+            "channel": "Hello Interview (Meta staff engineer)", "length": "30:14", "views": "299K",
+            "why": "Long, and worth it: cache-aside versus write-through, what to key on, and invalidation shown as the hard part rather than an afterthought.",
+        },
+        "Load balancing and stateless services": {
+            "id": "LQuuoHTyYz8", "title": "What is a LOAD BALANCER really about?",
+            "channel": "ByteByteGo", "length": "6:45", "views": "106K",
+            "why": "L4 versus L7, health checks and why a stateless service is what makes any of it work, in under seven minutes.",
+        },
+        "Databases: index, replicate, then shard": {
+            "id": "L521gizea4s", "title": "Sharding in System Design Interviews",
+            "channel": "Hello Interview (Meta staff engineer)", "length": "30:34", "views": "220K",
+            "why": "The order matters and he keeps it: index first, then read replicas, then shard by a key, with the resharding pain spelled out.",
+        },
+        "Queues and asynchronous work": {
+            "id": "1ISRd0bS714", "title": "Message Queues in System Design Interviews",
+            "channel": "Hello Interview (Meta staff engineer)", "length": "26:46", "views": "300K",
+            "why": "When a queue helps, when it just moves the problem, and what delivery semantics you must pick. Matches the section it sits under.",
+        },
+        "Consistency, availability and the CAP conversation": {
+            "id": "VdrEq0cODu4", "title": "CAP Theorem in System Design Interviews",
+            "channel": "Hello Interview (Meta staff engineer)", "length": "13:56", "views": "282K",
+            "why": "Treats CAP as a decision under partition, with real systems placed on it, instead of the triangle diagram everyone memorises and misuses.",
+        },
+        "Failure is the design": {
+            "id": "rvKKj7JU92g", "title": "Circuit Breaker Pattern Explained: Timeouts, Retries and Fallbacks",
+            "channel": "System Design Lab", "length": "36:21", "views": "25K",
+            "why": "Timeouts, retries with jitter, then the breaker, in the order they fail. Long, but it is the only one that shows the cascade rather than the pattern alone.",
+        },
+        "Observability as part of the design": {
+            "id": "umm-MyCl3Q4", "title": "Observability Crash Course: Logs, Metrics, Traces",
+            "channel": "System Design Lab", "length": "35:50", "views": "29K",
+            "why": "The three signals and what each one answers, which is exactly the distinction an interview answer needs and most videos blur.",
+        },
+    },
+}
