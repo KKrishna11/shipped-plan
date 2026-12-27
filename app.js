@@ -350,6 +350,17 @@ function codeLines(code, lang) {
   return lines.map(function (line) { return '<span class="cl">' + hl(line, lang) + "</span>"; }).join("");
 }
 
+function videoCard(v) {
+  if (!v || !v.id) return "";
+  return '<figure class="video">' +
+    '<button class="video-play" type="button" data-embed="' + esc(v.id) + '" aria-label="Play video: ' + esc(v.title) + '">' +
+    '<img loading="lazy" decoding="async" src="https://i.ytimg.com/vi/' + esc(v.id) + '/hqdefault.jpg" alt="" width="480" height="360">' +
+    '<span class="video-btn" aria-hidden="true"></span></button>' +
+    '<figcaption><span class="video-title">' + esc(v.title) + "</span>" +
+    '<span class="video-meta">' + esc(v.channel) + " · " + esc(v.length) + " · " + esc(v.views) + " views on YouTube</span>" +
+    '<span class="video-why">Why this one: ' + esc(v.why) + "</span></figcaption></figure>";
+}
+
 function codeBlock(code, lang) {
   var l = lang || "js";
   return '<div class="code"><div class="code-bar"><span>' + esc(l) + '</span>' +
@@ -417,7 +428,8 @@ function viewDeep(slug) {
        p.concepts.map(function (c, i) {
          return '<div class="concept" id="c-' + slugify(c.name) + '">' +
            '<h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.name) + "</h3>" +
-           '<p>' + esc(c.body) + "</p>" + codeBlock(c.code, c.lang || "js") + "</div>";
+           '<p>' + esc(c.body) + "</p>" + codeBlock(c.code, c.lang || "js") +
+           videoCard(p.videos && p.videos[c.name]) + "</div>";
        }).join("") + "</section>";
 
   h += '<section id="worked"><h2>4. Worked examples</h2>' +
@@ -517,6 +529,18 @@ function route() {
 }
 
 document.addEventListener("click", function (e) {
+  var play = e.target.closest ? e.target.closest("[data-embed]") : null;
+  if (play) {
+    var vid = play.getAttribute("data-embed");
+    var frame = document.createElement("iframe");
+    frame.src = "https://www.youtube-nocookie.com/embed/" + vid + "?autoplay=1&rel=0&modestbranding=1";
+    frame.title = "YouTube video player";
+    frame.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+    frame.setAttribute("allowfullscreen", "");
+    frame.className = "video-frame";
+    play.parentNode.replaceChild(frame, play);
+    return;
+  }
   var copy = e.target.closest ? e.target.closest("[data-copy]") : null;
   if (copy) {
     var pre = copy.parentNode.querySelector("code");
