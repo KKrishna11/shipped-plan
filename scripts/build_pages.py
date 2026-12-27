@@ -130,10 +130,18 @@ def main():
     made = 0
     for c in cats:
         for e in c["entries"]:
-            if not e["hasPage"]:
-                continue
             out = os.path.join(ROOT, "skill", e["slug"])
             os.makedirs(out, exist_ok=True)
+            if not e["hasPage"]:
+                # a stub so the sheet's link resolves; the app shows "Not written yet"
+                page = SHELL_V.format(
+                    title=html.escape("%s: page still to be written" % e["name"]),
+                    desc=html.escape("On the sheet, page still to be written."),
+                    slug=html.escape(e["slug"]), name=html.escape(e["name"]),
+                    cat=html.escape(c["name"]))
+                with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
+                    f.write(page)
+                continue
             title = "%s: what it is, what still matters, and what to build" % e["name"]
             desc = (e["content"]["matters"] or e["content"]["learn"])[:180]
             page = SHELL_V.format(
