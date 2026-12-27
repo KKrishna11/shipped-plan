@@ -350,6 +350,19 @@ function codeLines(code, lang) {
   return lines.map(function (line) { return '<span class="cl">' + hl(line, lang) + "</span>"; }).join("");
 }
 
+function figureBlock(d) {
+  if (!d || !d.svg) return "";
+  var walk = (d.steps || []).map(function (s, i) {
+    return '<li><p class="walk-box"><span class="walk-no">' + (i + 1) + "</span>" + esc(s.box) + "</p>" +
+      '<p class="walk-line"><span class="label">Responsible for</span>' + esc(s.does) + "</p>" +
+      '<p class="walk-line"><span class="label">What travels to the next box</span>' + esc(s.sends) + "</p>" +
+      '<p class="walk-line walk-break"><span class="label">Where it breaks, and what you see</span>' + esc(s.breaks) + "</p></li>";
+  }).join("");
+  return '<figure class="diagram"><div class="diagram-svg">' + d.svg + "</div>" +
+    '<figcaption>' + esc(d.caption) + "</figcaption></figure>" +
+    (walk ? '<p class="label-row">Reading the diagram</p><ol class="walk">' + walk + "</ol>" : "");
+}
+
 function itag(label, big) {
   return '<span class="itag' + (big ? " itag-big" : "") + '">' +
     '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 5.5h11v8h-11z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6 5.5V3.8h4v1.7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>' +
@@ -437,7 +450,8 @@ function viewDeep(slug) {
          return '<div class="concept" id="c-' + slugify(c.name) + '">' +
            '<h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.name) + "</h3>" +
            '<p>' + esc(c.body) + "</p>" + codeBlock(c.code, c.lang || "js") +
-           videoCard(p.videos && p.videos[c.name]) + "</div>";
+           videoCard(p.videos && p.videos[c.name]) +
+           figureBlock(p.diagrams && p.diagrams.concept && p.diagrams.concept[c.name]) + "</div>";
        }).join("") + "</section>";
 
   h += '<section id="worked"><h2>4. Worked examples</h2>' +
@@ -475,6 +489,7 @@ function viewDeep(slug) {
            return '<div class="company"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.title) + "</h3>" +
              '<p class="company-context">' + esc(c.context) + "</p>" +
              '<p class="label-row">The flow, in order</p><ol class="flow">' + flow + "</ol>" +
+             figureBlock(p.diagrams && p.diagrams.company && p.diagrams.company[c.title]) +
              '<p class="label-row">What breaks in production</p>' +
              '<ul class="fails-list">' + fails + "</ul>" +
              '<p class="company-q"><span class="label">The question that follows</span>' + esc(c.question) + "</p></div>";
