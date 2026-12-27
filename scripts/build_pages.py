@@ -50,7 +50,7 @@ def load_deep():
     sys.path.insert(0, d)
     pages = {}
     for f in sorted(os.listdir(d)):
-        if not f.endswith(".py") or f in ("company.py", "videos.py"):
+        if not f.endswith(".py") or f in ("company.py", "videos.py", "interview_kinds.py"):
             continue
         mod = __import__(f[:-3])
         slug = DEEP_SLUGS.get(f[:-3], f[:-3])
@@ -87,9 +87,13 @@ def main():
         sys.path.insert(0, os.path.join(ROOT, "content", "deep"))
         import company as COMPANY_MOD
         import videos as VIDEOS_MOD
+        import interview_kinds as KINDS_MOD
         for dslug, page in deep.items():
             page["company"] = COMPANY_MOD.COMPANY.get(dslug, [])
             page["videos"] = VIDEOS_MOD.VIDEOS.get(dslug, {})
+            kinds = KINDS_MOD.KINDS.get(dslug, [])
+            for qi, q in enumerate(page.get("interview", [])):
+                q["kind"] = kinds[qi] if qi < len(kinds) else "fundamentals"
     except Exception as e:  # noqa: BLE001
         print("company layer skipped:", e)
     blob = json.dumps(data, ensure_ascii=False, indent=1)
