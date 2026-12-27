@@ -6,7 +6,7 @@
 var CONFIG = {
   // The sheet's own CSV export. Works while the sheet is shared as "anyone with the link can view";
   // no publishing needed. Change the gid if the tab changes.
-  SHEET_CSV_URL: "https://docs.google.com/spreadsheets/d/1PKfYvRW-4bolD_HoSIevYzHbvGG2R38v5SUIUdEW2VI/gviz/tq?tqx=out:csv&gid=0"
+  SHEET_CSV_URL: "https://docs.google.com/spreadsheets/d/1FJjH0niWtZz5KO19Unowjd-U4kVKjZDL1uDJmkS4D_4/gviz/tq?tqx=out:csv&gid=0"
 };
 
 var STORE_KEY = "shipped.progress.v2";
@@ -92,7 +92,9 @@ function counts(cats) {
 }
 
 function readCSV(url, bundled) {
-  return fetch(url, { cache: "no-store" })
+  // a cache buster keeps a cell he just edited from being served from Google's cache
+  var bust = url.indexOf("docs.google.com") > -1 ? (url + "&_=" + Date.now()) : url;
+  return fetch(bust, { cache: "no-store" })
     .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.text(); })
     .then(function (txt) {
       if (!txt || txt.indexOf(",") === -1) throw new Error("not csv");
