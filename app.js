@@ -218,8 +218,8 @@ function viewSkill(data, slug) {
   var e = found.entry, c = e.content;
   var shipped = !!store.shipped[slug];
   var parts = "";
-  if (c.matters) parts += part("01", "Why it still matters when AI writes the boilerplate", '<p class="part-text lead">' + esc(c.matters) + "</p>");
-  if (c.edge) parts += part("02", "What only understanding gives you", '<p class="part-text">' + esc(c.edge) + "</p>");
+  if (c.matters) parts += part("01", "Why it still matters", '<p class="part-text lead">' + esc(c.matters) + "</p>");
+  if (c.edge) parts += part("02", "What a prompt cannot do for you", '<p class="part-text">' + esc(c.edge) + "</p>");
   if (c.learn) parts += part("03", "What to learn", '<p class="part-text">' + esc(c.learn) + "</p>");
   if (c.reads && c.reads.length) {
     var reads = c.reads.map(function (r) {
