@@ -83,19 +83,19 @@ PAGE = {
   {"title": "Designing for a scale you do not have",
    "wrong": "Let's shard Postgres across 16 nodes and add Kafka for the audit log.",
    "right": "One database, one index, one cache, and a written note on what breaks at 100x.",
-   "why": "Every component you add is something to operate, monitor and debug at 3am. Sharding before you need it buys complexity and distributed transactions, and buys no users. Design for the next order of magnitude, not the next three."},
+   "why": "Every component you add is something to operate, monitor and debug at 3am. Sharding before you need it buys complexity and distributed transactions, and buys no users. Design for the next order of magnitude, not the next three. You find it in the on-call rota: count how many components one incident touches. A service with no traffic graph and no owner is one you added too early."},
   {"title": "No timeouts anywhere",
    "wrong": "res = requests.get(inventory_url)      # waits forever",
    "right": "res = requests.get(inventory_url, timeout=(1, 3))",
-   "why": "One slow dependency with no timeout consumes your threads until the whole service is unresponsive. A timeout is not an optimisation; it is the difference between a slow page and an outage."},
+   "why": "One slow dependency with no timeout consumes your threads until the whole service is unresponsive. A timeout is not an optimisation; it is the difference between a slow page and an outage. You find it when p99 latency is flat, then falls off a cliff while CPU is idle: every thread is parked on one dependency. Alert on in-flight requests per dependency, not only on response time."},
   {"title": "Caching without deciding staleness",
    "wrong": "redis.set(key, value)                   # never expires",
    "right": "redis.set(key, value, ex=300)           # 5 minutes, deleted on write",
-   "why": "A cache with no expiry is a second database with none of the guarantees. Someone will see a price that changed last month. Decide the staleness window out loud and delete the key on write."},
+   "why": "A cache with no expiry is a second database with none of the guarantees. Someone will see a price that changed last month. Decide the staleness window out loud and delete the key on write. You find it as a support ticket about a price that changed. `redis-cli TTL key` returning -1 means it never expires, which answers \"why is this old?\"."},
   {"title": "Retries without idempotency",
    "wrong": "for i in range(5):\n    charge_card(order)                  # five charges",
    "right": "charge_card(order, idempotency_key=order.id)   # one charge, five attempts",
-   "why": "Any retry can duplicate the effect. The only defence is an idempotency key the downstream honours, or a dedupe record of your own. Retrying a non-idempotent operation is how customers get charged twice."}
+   "why": "Any retry can duplicate the effect. The only defence is an idempotency key the downstream honours, or a dedupe record of your own. Retrying a non-idempotent operation is how customers get charged twice. You find it by reconciling your order count against the payment gateway's settlement file for the same day: duplicates show as a count mismatch, and no error appears anywhere in your logs."}
 ],
 "interview": [
   {"q": "How do you start a system design interview?",
