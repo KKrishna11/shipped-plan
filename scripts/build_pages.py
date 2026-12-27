@@ -9,7 +9,7 @@ import json, os, re, sys, html
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "content"))
 import base            # noqa: E402
-import part1, part2, part3, part4, part5, part6  # noqa: E402,F401  (they fill base.S)
+import part1, part2, part3, part4, part5  # noqa: E402,F401  (they fill base.S)
 from edge import EDGE  # noqa: E402
 from why import WHY    # noqa: E402
 import spine as SP     # noqa: E402  (content/spine.py)
