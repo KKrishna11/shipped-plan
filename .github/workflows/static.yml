@@ -43,7 +43,7 @@ jobs:
         run: |
           curl -sSfL --max-time 30 "$SHEET_CSV_URL" -o data/sheet.csv && echo "sheet pulled" || echo "sheet not readable, using the copy built with the site"
         env:
-          SHEET_CSV_URL: https://docs.google.com/spreadsheets/d/1PKfYvRW-4bolD_HoSIevYzHbvGG2R38v5SUIUdEW2VI/gviz/tq?tqx=out:csv&gid=0
+          SHEET_CSV_URL: https://docs.google.com/spreadsheets/d/1FJjH0niWtZz5KO19Unowjd-U4kVKjZDL1uDJmkS4D_4/gviz/tq?tqx=out:csv&gid=0
       - name: Build the skill pages
         run: python3 scripts/build_pages.py
       - name: Upload artifact
