@@ -545,3 +545,58 @@ VIDEOS = {
   "why": "Twelve minutes instrumenting with OpenTelemetry and reading the result in Honeycomb, which is the setup path this page describes. The biggest video here at 97.7K, and the AI framing is mostly the wrapper around a real instrumentation walkthrough.",
  },
 }
+
+PAGE["worked"].extend([
+ {"title": "The SLO that says 100 percent while users complain",
+  "problem": "The checkout SLO has been at 100 percent for a month. Support has a queue of slow checkout complaints. Nobody can explain the gap, and the SLO is close to being deleted as useless.",
+  "steps": [
+   {"text": "Read the definition before the number, because an SLO is only as good as its definition of good.",
+    "code": r"""# good = service.name = checkout AND name = POST /internal/charge
+#        AND http.status_code < 500 AND duration_ms < 800""",
+    "lang": "bash"},
+   {"text": "Check whether the user's request passes through that span at all.",
+    "code": r"""# VISUALIZE P99(duration_ms) WHERE http.route = /checkout GROUP BY name
+# POST /checkout          1840.2     <- the user's request
+# POST /internal/charge    240.1     <- the span the SLO measures""",
+    "lang": "bash"},
+   {"text": "Measure what the user actually experienced, which is the request, not the internal call.",
+    "code": r"""# good = http.route = /checkout AND status < 500 AND duration_ms < 500
+# the same month: 97.1 percent, not 100""",
+    "lang": "bash"},
+   {"text": "Rewrite the SLO on the user facing route, and write the definition next to the target so it can be argued about.",
+    "code": r"""# "99.5 percent of POST /checkout requests in 30 days
+#  return in under 500ms without a 5xx\""""},
+   {"text": "Add the burn alerts and check they fire on the traffic that was previously invisible.",
+    "code": r"""# fast burn 14.4x over 1h: fired twice in the first week, both real
+# slow burn 6x over 6h: opened once, for a slow drift in the payment client""",
+    "lang": "bash"}],
+  "final": "An SLO that measured an internal call while users waited on the route above it, rewritten on the user facing route with the definition written down."},
+ {"title": "Ingest tripled in one release and nobody knew which service",
+  "problem": "The monthly ingest number jumps by a factor of three after a normal release train. Traffic is flat. The bill is the first signal, and by then a month of data has been paid for.",
+  "steps": [
+   {"text": "Find the service, not the cause, first: event volume by service over the last 30 days.",
+    "code": r"""# VISUALIZE COUNT GROUP BY service.name, over 30 days, daily
+# checkout: 12M/day -> 38M/day on the 12th, every other service flat""",
+    "lang": "bash"},
+   {"text": "Find the span that grew, within that service.",
+    "code": r"""# VISUALIZE COUNT WHERE service.name = checkout GROUP BY name
+# GET /cart          2.1M -> 2.1M
+# POST /orders       1.4M -> 1.4M
+# span events: retry.attempt  0 -> 24M     <- events, not spans""",
+    "lang": "bash"},
+   {"text": "Confirm the cause in the release that landed on that day.",
+    "code": r"""# the diff: span.addEvent("retry.attempt", {attempt}) inside the retry loop
+# every retry produced an event, and the payment client retries on every timeout""",
+    "lang": "bash"},
+   {"text": "Fix it at the source, and add the tail sampler rule that would have contained it.",
+    "code": r"""// one attribute on the span instead of an event per attempt
+span.setAttribute("retry.count", attempts);
+// and a sampler rule so retry noise cannot dominate again
+# - Name: sample_retries  SampleRate: 20  Conditions: {field: retry.count, operator: ">", value: 0}""",
+    "lang": "js"},
+   {"text": "Put the guard in place: a weekly volume chart by service with a threshold, so the next one is days not a month.",
+    "code": r"""# alert: any service whose daily event count is 1.5x its 7 day median
+# and a review step for anything that adds span events rather than attributes""",
+    "lang": "bash"}],
+  "final": "A cost incident traced to span events on a retry loop, fixed with an attribute and a sampler rule, and a weekly volume check so the next one is caught in days."},
+])
