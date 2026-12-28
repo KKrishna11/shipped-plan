@@ -648,6 +648,8 @@ function viewDeep(slug) {
 
 /* ---------- router ---------- */
 function route() {
+  // an in-page anchor such as #company must scroll, not re-route to the home page
+  if (location.hash && location.hash.charAt(1) !== "/" && document.body.dataset.skill) return;
   main.classList.remove("deep-shell");
   var seg = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   function paint(data) {
