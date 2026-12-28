@@ -766,3 +766,101 @@ DIAGRAMS = {
   }
  }
 }
+
+# the three standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "Origin shield and cache hierarchy",
+  "body": "A CloudFront edge location is not the only layer: behind it there is a regional cache and, when you enable it, an origin shield, which is a single additional caching layer that every edge in a region goes through. Without it, ten edges missing the same object send ten requests to the origin at the same moment, which is the stampede the cache existed to prevent. With it, the shield collapses them into one request and the origin sees one. The shield helps most when the hit rate is low, the origin is slow or expensive, and the same objects are requested from many locations, which is the normal shape of a product catalogue with a global audience. It costs an extra hop on a miss and nothing on a hit. Two details: choose the shield region close to the origin rather than to the users, and expect the hit rate to rise in the metrics rather than assume it, because a shield in front of an origin that sets no-store does nothing at all.",
+  "code": r'''# origin shield plus the cache behaviour that makes it worth having
+import boto3
+
+cf = boto3.client("cloudfront", region_name="us-east-1")
+
+dist = cf.create_distribution(DistributionConfig={
+    "CallerReference": "catalogue-2026-12-28",
+    "Comment": "catalogue",
+    "Enabled": True,
+    "Origins": {
+        "Quantity": 1,
+        "Items": [{
+            "Id": "app-origin",
+            "DomainName": "origin.example.com",
+            "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443,
+                                   "OriginProtocolPolicy": "https-only"},
+            "OriginShield": {"Enabled": True, "OriginShieldRegion": "ap-south-1"},
+        }],
+    },
+    "DefaultCacheBehavior": {
+        "TargetOriginId": "app-origin",
+        "ViewerProtocolPolicy": "redirect-to-https",
+        "CachePolicyId": "658327ea-f89d-4fab-a63d-7e88639e58f6",   # managed: caching optimised
+        "OriginRequestPolicyId": "216adef6-5c7f-47e4-b989-5492eafa07d3",
+        "AllowedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]},
+    },
+})
+print(dist["Distribution"]["DomainName"])''',
+  "lang": "python"},
+ {"name": "WAF, Shield and geo restriction",
+  "body": "Three protections attach to a distribution and they work at different layers. Shield Standard is always on and absorbs network-layer floods without configuration; Shield Advanced adds layer-seven protection, a response team and cost protection for the scaling an attack causes. WAF is the rules layer: managed groups for the common injection and bot signatures, rate-based rules for one IP sending too much, IP reputation, and geo matching. Geo restriction is the blunt version of the same idea, a country allowlist or blocklist on the distribution itself, and it is right for licensing and wrong as a security control, because a determined attacker uses a proxy in an allowed country. Two operational rules. Put every new WAF rule in count mode and read the sampled requests before blocking, because a rule that blocks a partner's integration produces a ticket before it produces a metric. And log the WAF to a bucket you keep, since a blocked request nobody can inspect is indistinguishable from a bug.",
+  "code": r'''# a rate-based rule and geo restriction, with the rule in count mode first
+from aws_cdk import Stack, aws_wafv2 as waf, aws_cloudfront as cf
+
+class Edge(Stack):
+    def __init__(self, scope, id):
+        super().__init__(scope, id)
+
+        acl = waf.CfnWebACL(self, "Acl", scope="CLOUDFRONT",
+            default_action=waf.CfnWebACL.DefaultActionProperty(allow={}),
+            visibility_config=waf.CfnWebACL.VisibilityConfigProperty(
+                cloud_watch_metrics_enabled=True, metric_name="cf-acl", sampled_requests_enabled=True),
+            rules=[waf.CfnWebACL.RuleProperty(
+                name="rate-per-ip", priority=1,
+                action=waf.CfnWebACL.RuleActionProperty(count={}),      # count first, block later
+                statement=waf.CfnWebACL.StatementProperty(
+                    rate_based_statement=waf.CfnWebACL.RateBasedStatementProperty(
+                        limit=2000, aggregate_key_type="IP")),
+                visibility_config=waf.CfnWebACL.VisibilityConfigProperty(
+                    cloud_watch_metrics_enabled=True, metric_name="rate", sampled_requests_enabled=True))])
+
+        cf.CfnDistribution(self, "Dist", distribution_config=cf.CfnDistribution.DistributionConfigProperty(
+            enabled=True, web_acl_id=acl.attr_arn,
+            restrictions=cf.CfnDistribution.RestrictionsProperty(
+                geo_restriction=cf.CfnDistribution.GeoRestrictionProperty(
+                    restriction_type="whitelist", locations=["IN", "AE", "SG"]))))''',
+  "lang": "python"},
+ {"name": "Dynamic content and websockets",
+  "body": "CloudFront caches what it can and proxies what it cannot, so a distribution can sit in front of an API, not only in front of a static site. Three settings decide whether that works. Forward only what the origin needs, through an origin request policy, because a cache key that includes every header caches nothing. Disable caching for the paths that must not be shared, an account page or a cart, with a cache policy of zero TTL and a cache-control of no-store, so the distribution is a proxy and nothing more. And raise the origin timeout for anything slow, since the default read timeout is short enough to fail a report that takes thirty seconds. For real-time traffic, CloudFront supports WebSocket upgrades on the distribution, and the connection then stays open to the origin with no caching involved, which is a different mode from the request-and-response path and has its own idle timeout to be aware of.",
+  "code": r'''# one distribution, two behaviours: cached static assets, uncached API and websockets
+import boto3
+
+cf = boto3.client("cloudfront", region_name="us-east-1")
+
+config = cf.create_distribution(DistributionConfig={
+    "CallerReference": "app-2026-12-28",
+    "Enabled": True,
+    "Origins": {"Quantity": 1, "Items": [{
+        "Id": "api", "DomainName": "api.example.com",
+        "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443,
+                               "OriginProtocolPolicy": "https-only",
+                               "OriginReadTimeout": 60,        # the default is too short for reports
+                               "OriginKeepaliveTimeout": 5}}]},
+    "DefaultCacheBehavior": {                              # static: cached
+        "TargetOriginId": "api", "ViewerProtocolPolicy": "redirect-to-https",
+        "CachePolicyId": "658327ea-f89d-4fab-a63d-7e88639e58f6",
+        "AllowedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}},
+    "CacheBehaviors": {"Quantity": 2, "Items": [
+        {"PathPattern": "/api/*", "TargetOriginId": "api",       # dynamic: proxy only
+         "ViewerProtocolPolicy": "https-only",
+         "CachePolicyId": "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",  # managed: caching disabled
+         "OriginRequestPolicyId": "b689b0a8-53d0-40ab-baf2-68738e2966ac",
+         "AllowedMethods": {"Quantity": 7,
+                            "Items": ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]}},
+        {"PathPattern": "/ws/*", "TargetOriginId": "api",        # websockets: upgrade, no cache
+         "ViewerProtocolPolicy": "https-only",
+         "CachePolicyId": "4135ea2d-6df8-44a3-9df3-4b5a84be39ad",
+         "AllowedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}},
+    ]},
+})
+print(config["Distribution"]["DomainName"])''',
+  "lang": "python"},
+]
