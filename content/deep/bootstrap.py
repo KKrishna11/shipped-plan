@@ -622,3 +622,84 @@ VIDEOS = {
   "why": "Fourteen minutes on the CSS custom properties Bootstrap 5.2 added, including theming a subtree and a dark mode. 10K views, and it is the only video that treats runtime theming as separate from Sass customisation.",
  },
 }
+
+# the three standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "RTL and localisation",
+  "body": "Bootstrap ships a separate stylesheet for right-to-left layouts, and it works because the framework's own utilities are written in logical properties: ms-3 is margin-inline-start, which becomes margin-right in a left-to-right page and margin-left in a right-to-left one. The rule that keeps a localised site from breaking is to use the logical utilities everywhere, so a margin that was on the left of an icon moves with the text instead of staying put. The markup carries the direction: dir=rtl on the html element and lang set to the actual language, which also fixes hyphenation, font selection and the screen reader's pronunciation. Three things still need attention by hand. Icons with a direction, arrows, chevrons and progress indicators, need flipping, and a logo usually does not. Numbers, prices and dates need their own formatting through Intl rather than string concatenation. And a font stack that has no glyphs for the language falls back to something the designer never saw, so the font has to be chosen per script rather than globally.",
+  "code": r'''<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <link rel="stylesheet" href="/css/bootstrap.rtl.min.css">
+  <link rel="stylesheet" href="/css/app.css">
+</head>
+<body>
+  <!-- logical utilities: the same class works in both directions -->
+  <div class="d-flex align-items-center gap-2">
+    <span class="ms-2">إجمالي الطلب</span>
+    <span class="badge bg-success" id="total">١٢٩٩٫٠٠</span>
+  </div>
+
+  <!-- a directional icon flips, a logo does not -->
+  <svg class="icon-chevron" aria-hidden="true"><!-- chevron --></svg>
+  <img src="/logo.svg" alt="Acme" class="no-flip">
+
+  <script>
+    // numbers, dates and currency formatted for the page's locale, not concatenated
+    const fmt = new Intl.NumberFormat(document.documentElement.lang, {
+      style: 'currency', currency: 'AED',
+    });
+    document.getElementById('total').textContent = fmt.format(1299);
+  </script>
+</body>
+</html>''',
+  "lang": "html"},
+ {"name": "Version migration (4 to 5)",
+  "body": "The move from Bootstrap 4 to 5 removed jQuery, replaced the card and form internals, and renamed a set of utilities, so it is a migration rather than an upgrade. The sequence that works is mechanical before it is manual. Take the dependency off a CDN and compile from source, so the version is in the lockfile and the diff is reviewable. Run the official migration tooling or a codemod for the renames it knows, which covers the utilities and the data attributes but not the layout decisions. Then grep for the classes that changed shape: the input group and form row markup, the media object, the custom form controls, and the spacing utilities that gained a new scale. The parts that bite hardest are the ones with no compiler: a component that renders and looks subtly wrong, which is why a visual diff of the main templates is worth more than a green test suite. Plan it as a branch with a deadline rather than a long-lived fork, because two Bootstrap versions in one app is a stylesheet war.",
+  "code": r'''# the mechanical part of a 4 to 5 migration, in the order that keeps it reviewable
+npm uninstall bootstrap jquery popper.js
+npm install bootstrap@5 sass --save-dev          # compile from source, version in the lockfile
+
+npx bootstrap-migrate src/ --write               # renames it knows: utilities, data attributes
+
+# then the renames a codemod misses, checked by hand in one pass
+grep -rn --include='*.html' --include='*.jsx' -E \
+  'form-group|form-row|input-group-append|input-group-prepend|ml-|mr-|pl-|pr-|custom-(select|checkbox|radio|file)' src/
+
+# the mapping applied in one commit, so the diff is a table
+# ml-2 -> ms-2      mr-2 -> me-2      pl-3 -> ps-3      pr-3 -> pe-3
+# form-group -> mb-3              form-row -> row g-3
+# input-group-append -> input-group (children unwrapped)
+# custom-select -> form-select    custom-checkbox -> form-check
+
+npm run build && npx playwright test --grep @visual   # a visual diff, not only unit tests''',
+  "lang": "bash"},
+ {"name": "Browser support",
+  "body": "Bootstrap 5 targets current versions of evergreen browsers and drops Internet Explorer entirely, which is the reason it could remove jQuery and use CSS custom properties. What that means in practice is a short list of things to check before promising support for an older browser: CSS variables, flexbox gap, the :is and :where selectors, and the dialog and popover elements are the features whose absence changes the layout rather than the polish. Two habits keep the support question honest. Decide the matrix from analytics rather than from habit, since supporting a browser two percent of visitors use costs more than the two percent, and state it in the project's readme so it is a decision rather than an assumption. And test the matrix automatically with a Playwright project per browser, because a polyfill that was added for a browser nobody uses is dead weight that still ships to everyone.",
+  "code": r'''// playwright.config.js: the support matrix, tested rather than assumed
+import { defineConfig, devices } from '@playwright/test';
+
+export default defineConfig({
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    { name: 'firefox',  use: { ...devices['Desktop Firefox'] } },
+    { name: 'webkit',   use: { ...devices['Desktop Safari'] } },
+    { name: 'mobile',   use: { ...devices['Pixel 7'] } },
+  ],
+  webServer: { command: 'npm run serve', url: 'http://localhost:3000', reuseExistingServer: true },
+});
+
+// tests/support.spec.js: the features whose absence changes the layout
+import { test, expect } from '@playwright/test';
+
+test('layout features the design depends on', async ({ page }) => {
+  await page.goto('/');
+  const ok = await page.evaluate(() => ({
+    cssVars: CSS.supports('color', 'var(--bs-primary)'),
+    flexGap: CSS.supports('gap', '1rem'),
+    isSelector: CSS.supports('selector(:is(a, b))'),
+  }));
+  expect(ok).toEqual({ cssVars: true, flexGap: true, isSelector: true });
+});''',
+  "lang": "javascript"},
+]
