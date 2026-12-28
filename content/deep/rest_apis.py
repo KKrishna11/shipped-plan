@@ -471,6 +471,23 @@ DIAGRAMS = {"concept": {
    ("Stored response", "answers every later retry with the original body, and a 409 while the first is still running", "the same 201 the first caller received", "the body is stored after the charge, so a crash leaves a running key with no result and the retry is stuck at 409"),
   ),
  },
+ 'Versioning and deprecation without breaking clients': {
+  'svg': chain([
+   {"t": "Partner client", "s": "pins one version in its config", "f": "fails here: it sends no version at all, so it silently gets the newest shape"},
+   {"t": "Version router", "s": "maps /v1 and /v2 to the same handler", "f": "fails here: an unknown version defaults to the newest, so old callers are silently upgraded"},
+   {"t": "Versioned serialiser", "s": "shapes the body for that contract", "f": "fails here: a new field leaks into both versions and a strict client rejects the response"},
+   {"t": "Usage log per client", "s": "records who still reads the old field", "f": "fails here: nobody logs field reads, so removal is a guess"},
+   {"t": "Sunset and removal", "s": "headers, a migration doc, then deletion in the next major", "f": "fails here: the old version is deleted on a date, not on evidence, and one cron job fails at 2am"},
+  ]),
+  'caption': "How a rename travels: two versions, one handler, and a deletion gated on evidence.",
+  'steps': steps(
+   ("Partner client", "pins the version once in its own config and sends it on every call", "a path prefix or a version header on each request", "the client sends nothing and gets the default version, which changes when you change it"),
+   ("Version router", "keeps each released version routable and maps it to a handler that is written once", "the handler plus the version identifier", "an unknown or missing version is defaulted to the newest, so an old caller is silently upgraded"),
+   ("Versioned serialiser", "shapes one internal object into the contract that account expects", "a response body in the agreed shape", "a new field leaks into the old version, and a client that rejects unknown fields starts returning 400s"),
+   ("Usage log per client", "records which client read which field, so removal is a decision with numbers behind it", "per-client field usage counts over a window", "no field-level logging exists, so the team removes a field because nobody uses that, and finds out otherwise"),
+   ("Sunset and removal", "announces the date, links the migration doc, and deletes only after the usage log is empty", "a 410 or a 404 for the retired version, plus a changelog entry", "removal happens on the announced date regardless of traffic, and a partner cron job breaks at 2am"),
+  ),
+ },
 }, "company": {
  'A payments API with forty partner integrations': {
   'svg': chain([
