@@ -649,7 +649,14 @@ function viewDeep(slug) {
 /* ---------- router ---------- */
 function route() {
   // an in-page anchor such as #company must scroll, not re-route to the home page
-  if (location.hash && location.hash.charAt(1) !== "/" && document.body.dataset.skill) return;
+  if (location.hash && location.hash.charAt(1) !== "/" && document.body.dataset.skill) {
+    var anchorId = location.hash.slice(1);
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (e) { location.hash = ""; }
+    route();                                   // render the page again, now with a clean URL
+    var target = document.getElementById(anchorId);
+    if (target) target.scrollIntoView();       // on a click the DOM is already there
+    return;
+  }
   main.classList.remove("deep-shell");
   var seg = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   function paint(data) {
