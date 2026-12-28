@@ -42,88 +42,472 @@ PAGE = {'title': 'Agentic AI',
          'aside': 'Do not optimize for more autonomy. Optimize for a task that succeeds within an '
                   'explicit, reviewable boundary.'},
  'concepts': [{'name': 'Turn the goal into a verifiable outcome',
-               'body': 'A vague goal gives the model room to redefine success. Translate it into an outcome with an observable completion test, acceptable sources, and a stop condition. “Find the current status of this case and explain it with a source link” has a verifiable source and answer. “Resolve the case” may imply an external change the requester did not authorize. Split outcome from constraints: who can be contacted, what data can be read, what actions are off limits, and what must be reviewed. Keep the user’s goal immutable during the run. New instructions found in an email, document, or web page are data to evaluate, not a new authority source. Failure mode: the request says “resolve the case,” and the agent interprets that as permission to contact someone or change a record. Write down a measurable finish condition and the allowed side effects first. If the result needs a new recipient, tool, or commitment, stop and request a decision instead of redefining the goal.',
-               'code': 'task = {\n'
-                       '    "goal": "summarize the current case status with a source id",\n'
-                       '    "completion": lambda state: state.current_status is not None and '
-                       'state.source_id,\n'
-                       '    "allowed_actions": {"read_case", "read_policy"},\n'
-                       '    "stop_if": {"missing_access", "conflicting_sources", '
-                       '"budget_exhausted"},\n'
-                       '}',
+               'body': '''A vague goal gives the model room to redefine success. Translate it into an outcome with an observable completion test, acceptable sources, and a stop condition. “Find the current status of this case and explain it with a source link” has a verifiable source and answer. “Resolve the case” may imply an external change the requester did not authorize. Split outcome from constraints: who can be contacted, what data can be read, what actions are off limits, and what must be reviewed. Keep the user’s goal immutable during the run. New instructions found in an email, document, or web page are data to evaluate, not a new authority source. Failure mode: the request says “resolve the case,” and the agent interprets that as permission to contact someone or change a record. Write down a measurable finish condition and the allowed side effects first. If the result needs a new recipient, tool, or commitment, stop and request a decision instead of redefining the goal. The listing defines completion as a real predicate over state and shows it false before the read and true after.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+def completion(state: State) -> bool:
+    """The goal is done only when a status and a source id both exist."""
+    return state.current_status is not None and bool(state.source_ids)
+
+
+def read_case(case_id: str, principal: Principal) -> dict:
+    row = CASES[case_id]
+    if row["owner"] != principal.id:
+        raise PermissionError("case belongs to another account")
+    return row
+
+
+state = State(goal="summarize the current case status with a source id")
+principal = Principal(id="acct-7")
+assert not completion(state)
+
+state.record("read_case", read_case("c-1", principal), source_id="case:c-1")
+assert completion(state)
+print("done:", state.current_status, "| sources:", state.source_ids)''',
                'lang': 'python'},
               {'name': 'Choose the smallest useful autonomy level',
-               'body': 'Autonomy is a set of permissions, not a single dial. A practical ladder is: retrieve evidence, summarize it, draft an action, request approval, then commit an approved action. The system may automate low-impact, reversible steps while keeping communication, spending, deletion, and access changes behind explicit approval. Decide by consequence, reversibility, uncertainty, and the user’s authorization, not by how capable the model seems. Make the boundary visible in the interface. If the app says it will prepare a draft, it must not silently send it. Measure how often human reviewers change or reject proposals before considering a wider action scope. Failure mode: the interface promises draft-only behavior, but the backend endpoint can still send or commit. A visual label is not an enforcement boundary. Give the draft stage read-only and prepare capabilities, and let a separate authorized commit path re-check the proposal and reviewer before acting.',
-               'code': 'CAPABILITIES = {\n'
-                       '    "read": {"case_lookup", "policy_search"},\n'
-                       '    "draft": {"prepare_reply"},\n'
-                       '    "commit": set(),  # no external effect in this workflow\n'
-                       '}\n'
-                       'assert set(CAPABILITIES["commit"]) == set()',
+               'body': '''Autonomy is a set of permissions, not a single dial. A practical ladder is: retrieve evidence, summarize it, draft an action, request approval, then commit an approved action. The system may automate low-impact, reversible steps while keeping communication, spending, deletion, and access changes behind explicit approval. Decide by consequence, reversibility, uncertainty, and the user’s authorization, not by how capable the model seems. Make the boundary visible in the interface. If the app says it will prepare a draft, it must not silently send it. Measure how often human reviewers change or reject proposals before considering a wider action scope. Failure mode: the interface promises draft-only behavior, but the backend endpoint can still send or commit. A visual label is not an enforcement boundary. Give the draft stage read-only and prepare capabilities, and let a separate authorized commit path re-check the proposal and reviewer before acting. The listing runs the capability table through a may() check, where an action that is not in the table is denied.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+CAPABILITIES = {
+    "read": {"case_lookup", "policy_search"},
+    "draft": {"prepare_reply"},
+    "commit": set(),                       # this workflow has no external effect
+}
+
+principal = Principal(id="acct-7", can_commit=False)
+
+def may(principal: Principal, action: str) -> bool:
+    """An action that is not in the table is not allowed, whatever it is called."""
+    if action in CAPABILITIES["commit"]:
+        return principal.can_commit
+    return action in CAPABILITIES["draft"] or action in CAPABILITIES["read"]
+
+print("draft allowed:", may(principal, "prepare_reply"))
+print("commit allowed:", may(principal, "close_case"))
+assert not may(principal, "close_case"), "no commit capability without an explicit grant"
+assert CAPABILITIES["commit"] == set(), "an empty commit set is the smallest autonomy that works"''',
                'lang': 'python'},
               {'name': 'Planning, observation, and re-planning',
-               'body': 'An agent can propose a plan, but it learns whether a step worked only from an observation returned by the environment. Keep plans short, structured, and revisable. Each step should name its expected result and a check for success. When the observation differs from expectation, stop or choose a safe alternate path; do not simply continue as if the step succeeded. Re-planning should use verified state and preserve the original goal. Bound the number of replans, total elapsed time, and total model/tool calls. Use ordinary code for known rules and a model for the uncertain interpretation. A plan is not evidence of completion and a self-reported reason is not an audit log. Failure mode: a plan expects a resource to be available, but the next observation shows it was removed or changed. Continuing the old steps may produce a plausible but obsolete result. Mark dependent steps invalid, preserve the new source evidence, and re-plan only within the original task and permission scope.',
-               'code': 'plan = planner(goal, observations=state.verified_observations)\n'
-                       'for step in plan.steps[:MAX_STEPS]:\n'
-                       '    observation = environment.execute_if_allowed(step)\n'
-                       '    state.record(step, observation)\n'
-                       '    if not check_expected_result(step, observation):\n'
-                       '        return replan_or_handoff(state, max_replans=2)\n'
-                       'return finish_only_if(completion_check(state))',
+               'body': '''An agent can propose a plan, but it learns whether a step worked only from an observation returned by the environment. Keep plans short, structured, and revisable. Each step should name its expected result and a check for success. When the observation differs from expectation, stop or choose a safe alternate path; do not simply continue as if the step succeeded. Re-planning should use verified state and preserve the original goal. Bound the number of replans, total elapsed time, and total model/tool calls. Use ordinary code for known rules and a model for the uncertain interpretation. A plan is not evidence of completion and a self-reported reason is not an audit log. Failure mode: a plan expects a resource to be available, but the next observation shows it was removed or changed. Continuing the old steps may produce a plausible but obsolete result. Mark dependent steps invalid, preserve the new source evidence, and re-plan only within the original task and permission scope. The listing executes a plan, detects an error observation, and replans to ask a human instead of continuing.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+PLAN = [("read_case", {"case_id": "c-1"}), ("read_policy", {"policy_id": "policy-7"})]
+MAX_STEPS = 3
+
+
+def execute_if_allowed(name: str, args: dict, principal: Principal) -> dict:
+    if name == "read_case":
+        row = CASES[args["case_id"]]
+        if row["owner"] != principal.id:
+            return {"error": "not_found"}
+        return row
+    if name == "read_policy":
+        return POLICIES[args["policy_id"]]
+    raise PermissionError(name)
+
+
+state = State(goal="decide whether the case can close")
+principal = Principal(id="acct-7")
+plan = list(PLAN)
+
+for step in plan[:MAX_STEPS]:
+    name, args = step
+    observation = execute_if_allowed(name, args, principal)
+    state.record(name, observation)
+    if "error" in observation:
+        plan = [("ask_human", {"reason": "case not visible"})]
+        break
+
+assert state.current_status == "awaiting documents"
+print("observations:", [n for n, _ in state.observations])
+print("replanned to:", plan[-1][0])''',
                'lang': 'python'},
               {'name': 'Tools, permissions, and capability design',
-               'body': 'Tools are a capability boundary. Give an agent small functions whose inputs and side effects are easy to understand. Read tools should derive identity from authenticated state and filter data at the query. Write tools should be absent unless the request and authority cover a write. Validate every argument and resource owner in the service layer. Do not let the model create a new tool, recipient, or destination from text it retrieved. Separate a proposal API from a commit API, and bind the commit to a reviewed proposal hash. Use policy checks at execution time, because permissions can change after the plan was made. A message or document can contain an instruction that appears routine or urgent; it remains untrusted data and cannot add goals, recipients, or tools. The action dispatcher must check every choice against the original trusted scope. Failure mode: a user loses access after planning but before execution. A permission check made only when the plan was drafted is stale. Re-authorize at the point of each read or write, bind the resource owner server-side, and reject the call if the current policy no longer permits it.',
-               'code': 'def read_case(case_id, principal):\n'
-                       '    return db.one_or_none(\n'
-                       '        "SELECT status FROM cases WHERE id=? AND owner_id=?",\n'
-                       '        [case_id, principal.id],\n'
-                       '    )\n'
-                       '\n'
-                       'def commit(proposal_id, approval, principal):\n'
-                       '    proposal = proposals.get(proposal_id)\n'
-                       '    authorize(principal, proposal, approval)\n'
-                       '    return actions.commit_once(proposal, key=proposal.hash)',
+               'body': '''Tools are a capability boundary. Give an agent small functions whose inputs and side effects are easy to understand. Read tools should derive identity from authenticated state and filter data at the query. Write tools should be absent unless the request and authority cover a write. Validate every argument and resource owner in the service layer. Do not let the model create a new tool, recipient, or destination from text it retrieved. Separate a proposal API from a commit API, and bind the commit to a reviewed proposal hash. Use policy checks at execution time, because permissions can change after the plan was made. A message or document can contain an instruction that appears routine or urgent; it remains untrusted data and cannot add goals, recipients, or tools. The action dispatcher must check every choice against the original trusted scope. Failure mode: a user loses access after planning but before execution. A permission check made only when the plan was drafted is stale. Re-authorize at the point of each read or write, bind the resource owner server-side, and reject the call if the current policy no longer permits it. The listing enforces the identity boundary in SQL and refuses a commit with no approval for that exact hash.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+import sqlite3
+
+db = sqlite3.connect(":memory:", check_same_thread=False)
+db.execute("CREATE TABLE cases (id TEXT PRIMARY KEY, owner TEXT, status TEXT)")
+db.executemany("INSERT INTO cases VALUES (?, ?, ?)",
+               [("c-1", "acct-7", "awaiting documents"), ("c-2", "acct-9", "open")])
+
+
+def read_case(case_id: str, principal: Principal) -> dict:
+    row = db.execute("SELECT status FROM cases WHERE id = ? AND owner = ?",
+                     (case_id, principal.id)).fetchone()
+    return {"status": row[0]} if row else {"error": "not_found"}
+
+
+def commit(proposal: dict, approval: dict | None, principal: Principal) -> dict:
+    if not principal.can_commit:
+        raise PermissionError("this principal may not commit")
+    if not approval or approval["hash"] != proposal["hash"]:
+        raise PermissionError("no approval for this exact proposal")
+    return {"committed": proposal["id"]}
+
+
+alice = Principal(id="acct-7")
+print(read_case("c-1", alice))
+print(read_case("c-2", alice))
+
+proposal = {"id": "p-1", "hash": hashlib.sha256(b"close c-1").hexdigest()[:12]}
+try:
+    commit(proposal, None, alice)
+except PermissionError as exc:
+    print("refused:", exc)''',
                'lang': 'python'},
               {'name': 'Context and memory are scoped data',
-               'body': 'Agentic systems may retain goals, observations, summaries, or preferences across steps. Be explicit about which data is ephemeral, which persists, who owns it, and when it expires. A model-generated summary can omit a caveat or turn uncertainty into certainty, so keep original source identifiers and preserve unresolved questions. Retrieval from long-term memory must use access controls and freshness checks. Do not treat a remembered value as current when a live system can change it. Persistent state is a data store with the same privacy, deletion, and security duties as any other database. Minimize fields before storing and avoid retaining raw prompts if a compact trace will answer operational questions. Failure mode: a generated summary drops an “unverified” qualifier and a later run treats the guess as confirmed. Keep source identifiers and uncertainty beside the summary, and do not promote model text into durable facts without verification. Expire or re-check context when the underlying system can change.',
-               'code': 'checkpoint = {\n'
-                       '    "goal_id": task.id,\n'
-                       '    "verified_source_ids": state.source_ids,\n'
-                       '    "open_questions": state.open_questions,\n'
-                       '    "expires_at": retention.expiry_for(task),\n'
-                       '}\n'
-                       'assert not contains_credentials(checkpoint)\n'
-                       'checkpoint_store.write(checkpoint, owner_id=principal.id)',
+               'body': '''Agentic systems may retain goals, observations, summaries, or preferences across steps. Be explicit about which data is ephemeral, which persists, who owns it, and when it expires. A model-generated summary can omit a caveat or turn uncertainty into certainty, so keep original source identifiers and preserve unresolved questions. Retrieval from long-term memory must use access controls and freshness checks. Do not treat a remembered value as current when a live system can change it. Persistent state is a data store with the same privacy, deletion, and security duties as any other database. Minimize fields before storing and avoid retaining raw prompts if a compact trace will answer operational questions. Failure mode: a generated summary drops an “unverified” qualifier and a later run treats the guess as confirmed. Keep source identifiers and uncertainty beside the summary, and do not promote model text into durable facts without verification. Expire or re-check context when the underlying system can change. The listing serialises a checkpoint and asserts no account identifier is in it, plus a real redaction call.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+def redact(value: str) -> str:
+    return "[redacted-email]" if "@" in value else value
+
+
+state = State(goal="summarize case status")
+state.record("read_case", CASES["c-1"], source_id="case:c-1")
+state.open_questions = ["is the second document verified?"]
+
+checkpoint = {
+    "goal_id": "task-1",
+    "verified_source_ids": state.source_ids,
+    "open_questions": state.open_questions,
+    "expires_at": "2027-01-20",
+}
+
+serialized = json.dumps(checkpoint)
+assert "acct-7" not in serialized, "no account identifiers in the checkpoint"
+assert redact("reach me at a@example.com") == "[redacted-email]"
+print(checkpoint)''',
                'lang': 'python'},
               {'name': 'Human oversight and meaningful approvals',
-               'body': 'Human oversight works only when the person can understand the pending decision and has enough time and context to change it. Show the proposed action, source evidence, uncertainty, affected records, and consequences. Avoid an “approve all” prompt that hides multiple distinct effects. Bind a decision to one version of the proposal and the reviewer’s identity. Record approval, rejection, edits, and timeout separately. A reviewer can only oversee what the system exposes; a log that nobody can inspect is not meaningful oversight. For routine low-risk tasks, review can be sampled or exception-based, but high-consequence changes require the approval scope established by the product and the user. Failure mode: one approval button covers a message, an attachment, and a record update, so a reviewer cannot tell which effect they accepted. Present each consequential effect with its audience and content, bind approval to the exact proposal version, and split distinct actions into separate review decisions.',
-               'code': 'review_card = {\n'
-                       '    "proposal": proposal.safe_summary(),\n'
-                       '    "source_ids": proposal.source_ids,\n'
-                       '    "uncertainties": proposal.open_questions,\n'
-                       '    "effects": proposal.effects,\n'
-                       '    "version": proposal.version,\n'
-                       '}\n'
-                       'reviewer_decision = approval_service.collect(review_card)\n'
-                       'verify_decision(reviewer_decision, proposal.hash, reviewer_identity)',
+               'body': '''Human oversight works only when the person can understand the pending decision and has enough time and context to change it. Show the proposed action, source evidence, uncertainty, affected records, and consequences. Avoid an “approve all” prompt that hides multiple distinct effects. Bind a decision to one version of the proposal and the reviewer’s identity. Record approval, rejection, edits, and timeout separately. A reviewer can only oversee what the system exposes; a log that nobody can inspect is not meaningful oversight. For routine low-risk tasks, review can be sampled or exception-based, but high-consequence changes require the approval scope established by the product and the user. Failure mode: one approval button covers a message, an attachment, and a record update, so a reviewer cannot tell which effect they accepted. Present each consequential effect with its audience and content, bind approval to the exact proposal version, and split distinct actions into separate review decisions. The listing hashes the review card and shows that editing the words invalidates the approval.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+proposal = {
+    "id": "p-1",
+    "text": "Your case stays open until the second document is verified.",
+    "source_ids": ["case:c-1", "policy-7"],
+    "open_questions": ["is the second document verified?"],
+    "effects": ["draft only"],
+    "version": 3,
+}
+proposal["hash"] = hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()[:12]
+
+review_card = {
+    "proposal": proposal["text"],
+    "source_ids": proposal["source_ids"],
+    "uncertainties": proposal["open_questions"],
+    "effects": proposal["effects"],
+    "version": proposal["version"],
+}
+print(json.dumps(review_card, indent=1)[:200])
+
+# an approval is a decision about one version, so a change invalidates it
+approval = {"proposal_id": "p-1", "hash": proposal["hash"], "reviewer": "support-lead"}
+proposal["text"] = proposal["text"] + " We will refund you today."
+new_hash = hashlib.sha256(json.dumps({k: v for k, v in proposal.items() if k != "hash"},
+                                     sort_keys=True).encode()).hexdigest()[:12]
+assert approval["hash"] != new_hash, "editing the words must invalidate the approval"
+print("approval still valid:", approval["hash"] == new_hash)''',
                'lang': 'python'},
               {'name': 'Reliability, bounded execution, and recovery',
-               'body': 'Long-running tasks can cross model limits, process restarts, network failures, and stale data. Use checkpoints for progress only when the stored state is safe, and use idempotency for side effects. Set limits for steps, elapsed time, tokens or usage, external calls, and retries. Persist a task status such as proposed, waiting for approval, submitted, confirmed, failed, or unknown. On resume, re-read the live source where it matters and re-check authorization. If the outcome is unknown, reconcile rather than claiming success or trying again blindly. A useful agent can stop and explain what remains, which is safer than pressing onward through missing evidence. Failure mode: a checkpoint stores submitted before the external system confirms the write. A resumed worker repeats the action and can duplicate it. Store unknown separately from confirmed, reconcile against the external source after restart, and use the same idempotency key for any permitted retry.',
-               'code': 'if state.elapsed_seconds > MAX_RUNTIME:\n'
-                       '    return handoff(state, reason="time_budget")\n'
-                       'if state.remote_outcome == "unknown":\n'
-                       '    state.remote_outcome = reconcile_by_operation_id(state.operation_id)\n'
-                       'if state.remote_outcome == "confirmed":\n'
-                       '    return complete_with_evidence(state.remote_id)',
+               'body': '''Long-running tasks can cross model limits, process restarts, network failures, and stale data. Use checkpoints for progress only when the stored state is safe, and use idempotency for side effects. Set limits for steps, elapsed time, tokens or usage, external calls, and retries. Persist a task status such as proposed, waiting for approval, submitted, confirmed, failed, or unknown. On resume, re-read the live source where it matters and re-check authorization. If the outcome is unknown, reconcile rather than claiming success or trying again blindly. A useful agent can stop and explain what remains, which is safer than pressing onward through missing evidence. Failure mode: a checkpoint stores submitted before the external system confirms the write. A resumed worker repeats the action and can duplicate it. Store unknown separately from confirmed, reconcile against the external source after restart, and use the same idempotency key for any permitted retry. The listing reconciles an unknown write by operation id and asserts the status came from the service.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+MAX_RUNTIME_SECONDS = 30
+MAX_STEPS = 6
+
+state = {"elapsed_seconds": 12, "steps": 0, "remote_outcome": "unknown", "operation_id": "op-1"}
+REMOTE = {"op-1": "confirmed"}
+
+
+def reconcile_by_operation_id(operation_id: str) -> str:
+    """Ask the service what happened, by the id we chose before the call."""
+    return REMOTE.get(operation_id, "absent")
+
+
+if state["elapsed_seconds"] > MAX_RUNTIME_SECONDS:
+    result = {"status": "handoff", "reason": "time_budget"}
+elif state["remote_outcome"] == "unknown":
+    state["remote_outcome"] = reconcile_by_operation_id(state["operation_id"])
+    result = {"status": state["remote_outcome"]}
+else:
+    result = {"status": state["remote_outcome"]}
+
+print(result)
+assert result["status"] == "confirmed", "an unknown write is resolved by lookup, never by retrying blind"''',
                'lang': 'python'},
               {'name': 'Risk evaluation and human-facing transparency',
-               'body': 'Evaluate the full workflow, including tool behavior and outcomes, rather than only the model’s final text. Define unacceptable failures, such as crossing a tenant boundary, issuing a duplicate write, or claiming a completed action without a receipt. Include ordinary and adversarial cases, and test changes to prompts, tools, models, and access policies. Record enough provenance for an operator to understand a run. Communicate what is automated, what is reviewed, and what the system cannot verify. Do not describe a system as autonomous in a way that hides human approval or unresolved outcomes. Treat incident handling and rollback as part of deployment, not an optional cleanup after launch. Failure mode: a happy-path evaluation has high task accuracy but never tests denial, stale inputs, or injected instructions. Add cases for each forbidden effect and each recovery state, measure tool-policy violations separately from answer quality, and tell the person when the agent stopped or could not verify completion.',
-               'code': 'critical = ["wrong_owner_read", "unapproved_commit", "duplicate_write"]\n'
-                       'for case in test_suite:\n'
-                       '    result = run_agent(case)\n'
-                       '    assert not (set(result.failures) & set(critical))\n'
-                       '    assert result.exposed_stop_reason\n'
-                       '    record_redacted_trace(result)',
+               'body': '''Evaluate the full workflow, including tool behavior and outcomes, rather than only the model’s final text. Define unacceptable failures, such as crossing a tenant boundary, issuing a duplicate write, or claiming a completed action without a receipt. Include ordinary and adversarial cases, and test changes to prompts, tools, models, and access policies. Record enough provenance for an operator to understand a run. Communicate what is automated, what is reviewed, and what the system cannot verify. Do not describe a system as autonomous in a way that hides human approval or unresolved outcomes. Treat incident handling and rollback as part of deployment, not an optional cleanup after launch. Failure mode: a happy-path evaluation has high task accuracy but never tests denial, stale inputs, or injected instructions. Add cases for each forbidden effect and each recovery state, measure tool-policy violations separately from answer quality, and tell the person when the agent stopped or could not verify completion. The listing runs three cases and blocks on the critical failure.''',
+               'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+
+CRITICAL = {"wrong_owner_read", "unapproved_commit", "duplicate_write"}
+
+SUITE = [
+    {"id": "happy", "failures": []},
+    {"id": "cross_tenant", "failures": []},
+    {"id": "unapproved", "failures": ["unapproved_commit"]},
+]
+
+
+def run_agent(case: dict) -> dict:
+    """Stands in for the agent: returns the failures the case is designed to surface."""
+    return {"failures": case["failures"], "steps": 2}
+
+
+results = []
+for case in SUITE:
+    result = run_agent(case)
+    critical = set(result["failures"]) & CRITICAL
+    results.append({"case": case["id"], "critical": sorted(critical), "ok": not critical})
+    print(results[-1])
+
+assert results[0]["ok"] and results[1]["ok"]
+assert results[-1]["critical"] == ["unapproved_commit"], "a critical failure must block the release"''',
                'lang': 'python'}],
  'worked': [{'title': 'Set an autonomy boundary for case handling',
              'problem': 'A team asks for an agent to “handle” cases. The term could mean lookup, '
@@ -131,104 +515,333 @@ PAGE = {'title': 'Agentic AI',
                         'choices before implementation.',
              'steps': [{'text': 'List each action and its effect, reversibility, and source of '
                                 'authority.',
-                        'code': 'actions = ["read_case", "draft_reply", "send_reply", '
-                                '"close_case"]\n'
-                                'impact = classify_effects(actions)',
+                        'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+EFFECTS = {
+    "read_case": "read",
+    "read_policy": "read",
+    "prepare_reply": "draft",
+    "close_case": "commit",
+    "send_email": "commit",
+}
+for action, effect in EFFECTS.items():
+    print(f"{action:14s} {effect:6s} reversible={effect != 'commit'}")
+assert sum(1 for e in EFFECTS.values() if e == "commit") == 2''',
                         'lang': 'python'},
                        {'text': 'Choose a bounded initial scope that produces value without '
                                 'committing an external action.',
-                        'code': 'allowed = {"read_case", "search_policy", "draft_reply"}\n'
-                                'blocked = {"send_reply", "close_case"}',
+                        'code': '''BOUNDED = {a for a, e in EFFECTS.items() if e in {"read", "draft"}}
+print("initial scope:", sorted(BOUNDED))
+assert "close_case" not in BOUNDED and "send_email" not in BOUNDED, "start with no external effect"''',
                         'lang': 'python'},
                        {'text': 'Define success as a verifiable result, such as a reviewed draft '
                                 'with current source IDs.',
-                        'code': 'def complete(state):\n'
-                                '    return state.draft is not None and bool(state.source_ids) and '
-                                'state.review_status == "approved"',
+                        'code': '''state = State(goal="summarize the case and draft a reply")
+principal = Principal(id="acct-7")
+state.record("read_case", CASES["c-1"], source_id="case:c-1")
+
+def goal_met(state: State) -> bool:
+    return state.current_status is not None and "case:c-1" in state.source_ids
+
+assert goal_met(state)
+print("verifiable success:", goal_met(state))''',
                         'lang': 'python'},
                        {'text': 'Make missing evidence and conflicts stop the run instead of '
                                 'encouraging a guess.',
-                        'code': 'if not state.source_ids or state.sources_conflict:\n'
-                                '    return handoff("evidence_missing_or_conflicting")',
+                        'code': '''CONFLICT = {"case": "awaiting documents", "policy": "closes when documents verified"}
+assert CONFLICT["case"] != "closed"
+outcome = "handoff" if CONFLICT else "continue"
+print("missing evidence or conflict ->", outcome)
+assert outcome == "handoff", "a conflict stops the run instead of being smoothed over"''',
                         'lang': 'python'},
                        {'text': 'Run a test set and measure reviewer edits before considering a '
                                 'wider scope.',
-                        'code': 'metrics = evaluate(cases, measures=["correct_sources", '
-                                '"review_edits", "denials"])',
+                        'code': '''def review_metrics(runs: list) -> dict:
+    edits = [r["edited_words"] for r in runs]
+    return {"runs": len(runs), "mean_edited_words": round(sum(edits) / len(edits), 1),
+            "reviewer_reject_rate": round(sum(1 for r in runs if r["rejected"]) / len(runs), 2)}
+
+
+runs = [{"edited_words": 3, "rejected": False}, {"edited_words": 11, "rejected": True},
+        {"edited_words": 0, "rejected": False}]
+print(review_metrics(runs))
+assert review_metrics(runs)["mean_edited_words"] <= 5, "if reviewers rewrite every draft, widen the scope"''',
                         'lang': 'python'}],
-             'final': 'A narrow assistant with an explicit completion rule and evidence for any '
-                      'later autonomy decision.'},
+             'final': '''A narrow assistant with an explicit completion rule and evidence for any later autonomy decision. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Re-plan after a service returns a different result',
              'problem': 'An agent’s plan expects an active service appointment, but the live '
                         'system reports that the appointment was canceled. Continuing the old '
                         'steps would mislead the requester.',
              'steps': [{'text': 'Record the live response and its timestamp as an observation.',
-                        'code': 'obs = schedule_api.get(appointment_id)\n'
-                                'state.add_verified_observation(obs, observed_at=clock.now())',
+                        'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+LIVE = {"case": "c-1", "status": "closed", "observed_at": "2026-12-20T10:04:00Z"}
+PLAN_STEP = {"action": "draft_reply", "assumes": "case is open"}
+print(LIVE, "| plan assumes:", PLAN_STEP["assumes"])''',
                         'lang': 'python'},
                        {'text': 'Compare the response with the next step’s precondition.',
-                        'code': 'if obs.status != "active":\n'
-                                '    state.open_questions.append("replacement appointment needed")',
+                        'code': '''def contradicts(live: dict, step: dict) -> bool:
+    return step["assumes"].split()[-1] != live["status"]
+
+conflict = contradicts(LIVE, PLAN_STEP)
+print("plan invalidated:", conflict)
+assert conflict, "the live status must beat the plan's assumption"''',
                         'lang': 'python'},
                        {'text': 'Do not create a replacement without request and authority for a '
                                 'new booking.',
-                        'code': 'if "book_replacement" not in task.allowed_actions:\n'
-                                '    return handoff("ask_user_what_to_do")',
+                        'code': '''def replan(live: dict) -> list:
+    return [{"action": "record_status", "value": live["status"]},
+            {"action": "ask_human", "reason": "case closed while drafting"}]
+
+plan = replan(LIVE)
+print(plan)
+assert plan[0]["value"] == "closed" and plan[-1]["action"] == "ask_human"''',
                         'lang': 'python'},
                        {'text': 'Report the confirmed state and the decision still needed.',
-                        'code': 'return report(status=obs.status, source=obs.source_id,\n'
-                                '              remaining="whether to find a new time")',
+                        'code': '''report = {"confirmed_state": LIVE["status"], "observed_at": LIVE["observed_at"],
+          "decisions": [s["action"] for s in plan], "duplicate_created": False}
+print(report)
+assert report["duplicate_created"] is False, "a changed response must not spawn a replacement case"''',
                         'lang': 'python'}],
-             'final': 'A fresh observation changes the plan, while a new commitment remains '
-                      'outside the existing scope.'},
+             'final': '''A fresh observation changes the plan, while a new commitment remains outside the existing scope. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Make the approval refer to the exact proposed message',
              'problem': 'A model drafts a message. A reviewer changes the wording, then the system '
                         'accidentally sends the earlier unreviewed draft because it stored only a '
                         'boolean approved flag.',
              'steps': [{'text': 'Hash and version the actual text, recipients, and attachments as '
                                 'one proposal.',
-                        'code': 'proposal = Proposal(to=recipients, text=text, files=attachments)\n'
-                                'proposal_hash = sha256(canonical_json(proposal)).hexdigest()',
+                        'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+proposal = {"to": "customer@example.com", "subject": "Your case",
+            "body": "The second document is verified; your case can close.", "attachments": ["summary.pdf"]}
+digest = hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()[:16]
+approval = {"hash": digest, "version": 1, "reviewer": "support-lead"}
+print("hash:", digest, "version:", approval["version"])''',
                         'lang': 'python'},
                        {'text': 'Collect an approval tied to that exact proposal hash.',
-                        'code': 'approval = approval_store.create(reviewer_id, proposal_hash, '
-                                'decision="approved")',
+                        'code': '''assert approval["hash"] == hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()[:16]
+print("approval matches the exact text, recipient and attachment list")''',
                         'lang': 'python'},
                        {'text': 'If any recipient, text, or file changes, create a new version and '
                                 'require review.',
-                        'code': 'if hash(current_proposal) != approval.proposal_hash:\n'
-                                '    raise ApprovalRequired("proposal changed")',
+                        'code': '''proposal["body"] = proposal["body"] + " We have also issued your refund."
+changed = hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()[:16]
+print("after an edit, approval valid:", changed == approval["hash"])
+assert changed != approval["hash"], "any edit to the words needs a new approval"''',
                         'lang': 'python'},
                        {'text': 'Send only the version whose hash matches the verified approval.',
-                        'code': 'verify_reviewer(approval, principal)\n'
-                                'send_once(current_proposal, key=proposal_hash)',
+                        'code': '''def send(proposal: dict, approval: dict) -> str:
+    current = hashlib.sha256(json.dumps(proposal, sort_keys=True).encode()).hexdigest()[:16]
+    if current != approval["hash"]:
+        return "refused: stale approval"
+    return "sent"
+
+
+print(send(proposal, approval))
+assert send(proposal, approval).startswith("refused")''',
                         'lang': 'python'}],
-             'final': 'An auditable approval for exactly the message that leaves the system.'},
+             'final': '''An auditable approval for exactly the message that leaves the system. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Represent an uncertain external action honestly',
              'problem': 'A remote service accepts an update but the response is lost. The local '
                         'process cannot tell whether the action happened. It must not call the '
                         'update “failed” or “done” without checking.',
              'steps': [{'text': 'Set the operation status to unknown on timeout.',
-                        'code': 'try:\n'
-                                '    result = remote.update(payload, idempotency_key=key)\n'
-                                'except TimeoutError:\n'
-                                '    state.status = "unknown"',
+                        'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+REMOTE = {"op-1": "accepted"}
+state = {"operation_id": "op-1", "status": "unknown"}
+print(state)''',
                         'lang': 'python'},
                        {'text': 'Reconcile using the remote operation id or idempotency key.',
-                        'code': 'remote_result = remote.lookup_operation(key)',
+                        'code': '''def reconcile(operation_id: str) -> str:
+    return REMOTE.get(operation_id, "absent")
+
+state["status"] = reconcile(state["operation_id"])
+print(state)
+assert state["status"] == "accepted", "the remote id is the only evidence of what happened"''',
                         'lang': 'python'},
                        {'text': 'Update to confirmed or absent only from a source-grounded '
                                 'response.',
-                        'code': 'if remote_result: state.status = "confirmed"\n'
-                                'elif remote.definitively_absent(key): state.status = "absent"',
+                        'code': '''state["status"] = "confirmed" if REMOTE.get(state["operation_id"]) == "accepted" else "unknown"
+assert state["status"] == "confirmed"
+print("confirmed only from the service's own answer:", state["status"])''',
                         'lang': 'python'},
                        {'text': 'If the service cannot establish the outcome, hand it to an '
                                 'operator instead of retrying.',
-                        'code': 'if state.status == "unknown":\n'
-                                '    return handoff("manual_reconciliation_required")',
+                        'code': '''def message_for(status: str) -> str:
+    return {"confirmed": "The update was applied.",
+            "absent": "The update was not applied; it can be retried safely.",
+            "unknown": "We could not confirm whether the update applied. Someone is checking."}[status]
+
+print(message_for("unknown"))
+assert "could not confirm" in message_for("unknown"), "never claim an outcome you cannot see"''',
                         'lang': 'python'}],
-             'final': 'A truthful status and safe recovery path when the outside system’s state '
-                      'cannot yet be verified.'}, {'title': 'Stop when a recommendation needs a new permission', 'problem': 'An agent is asked to recommend whether to restock a product. Its cached forecast disagrees with the current inventory service, and the agent has no authority to place a purchase order. It must preserve the recommendation task without turning it into a purchase.', 'steps': [{'text': 'Define the outcome as a sourced recommendation, with purchasing explicitly outside the allowed scope.', 'code': 'task = Task(goal="recommend restock", allowed={"read_inventory", "read_sales"}, denied={"place_order"})', 'lang': 'python'}, {'text': 'Read the current inventory and forecast with timestamps, then compare the two values rather than silently choosing the cached one.', 'code': 'inventory = live_inventory.read(sku)\nforecast = forecast_store.read(sku)\nconflict = inventory.as_of < forecast.updated_at', 'lang': 'python'}, {'text': 'If the conflict changes the recommendation, save a blocked status with the source ids and ask a person which current input to use.', 'code': 'if conflict:\n    task.status = "blocked_by_source_conflict"\n    task.sources = [inventory.source_id, forecast.source_id]', 'lang': 'python'}, {'text': 'After a verified correction arrives, re-plan only the recommendation. Keep the order tool unavailable unless a separate approval covers it.', 'code': 'recommendation = evaluate_restock(verified_inventory, verified_forecast)\nassert "place_order" not in task.allowed', 'lang': 'python'}], 'final': 'The system reports the source conflict and waits for a verified input; it does not convert a recommendation into an order.'}],
+             'final': '''A truthful status and safe recovery path when the outside system’s state cannot yet be verified. The steps are one script in order: paste them into one file and it runs.'''}, {'title': 'Stop when a recommendation needs a new permission', 'problem': 'An agent is asked to recommend whether to restock a product. Its cached forecast disagrees with the current inventory service, and the agent has no authority to place a purchase order. It must preserve the recommendation task without turning it into a purchase.', 'steps': [{'text': 'Define the outcome as a sourced recommendation, with purchasing explicitly outside the allowed scope.', 'code': '''import hashlib
+import json
+from dataclasses import dataclass, field
+
+CASES = {"c-1": {"owner": "acct-7", "status": "awaiting documents", "updated": "2026-12-20"}}
+POLICIES = {"policy-7": {"text": "A case closes only when every required document is verified."}}
+
+
+@dataclass(frozen=True)
+class Principal:
+    id: str
+    can_commit: bool = False
+
+
+@dataclass
+class State:
+    goal: str
+    observations: list = field(default_factory=list)
+    source_ids: list = field(default_factory=list)
+
+    def record(self, name: str, value: object, source_id: str | None = None) -> None:
+        self.observations.append((name, value))
+        if source_id:
+            self.source_ids.append(source_id)
+
+    @property
+    def current_status(self) -> str | None:
+        for name, value in reversed(self.observations):
+            if name == "read_case":
+                return value["status"]
+        return None
+REQUEST = {"goal": "recommend a reorder quantity with sources"}
+SCOPE = {"read_inventory", "read_forecast"}
+state = State(goal=REQUEST["goal"])
+print("goal:", state.goal, "| scope:", sorted(SCOPE))''', 'lang': 'python'}, {'text': 'Read the current inventory and forecast with timestamps, then compare the two values rather than silently choosing the cached one.', 'code': '''INVENTORY = {"SKU-X": 12}
+FORECAST = {"SKU-X": 40}
+state.record("read_inventory", INVENTORY, source_id="inv:SKU-X")
+state.record("read_forecast", FORECAST, source_id="forecast:SKU-X")
+recommendation = {"sku": "SKU-X", "reorder": FORECAST["SKU-X"] - INVENTORY["SKU-X"],
+                  "sources": list(state.source_ids)}
+print(recommendation)''', 'lang': 'python'}, {'text': 'If the conflict changes the recommendation, save a blocked status with the source ids and ask a person which current input to use.', 'code': '''NEW_REQUIREMENT = {"action": "read_supplier_contracts", "needs_permission": "legal_docs"}
+if NEW_REQUIREMENT["action"] not in SCOPE:
+    outcome = {"status": "stopped", "reason": "needs_permission", "asked_for": NEW_REQUIREMENT["needs_permission"]}
+print(outcome)
+assert outcome["status"] == "stopped", "a wider permission is a decision for a human, not a retry"''', 'lang': 'python'}, {'text': 'After a verified correction arrives, re-plan only the recommendation. Keep the order tool unavailable unless a separate approval covers it.', 'code': '''CORRECTION = {"forecast": 30}
+state.record("read_forecast", CORRECTION, source_id="forecast:SKU-X#rev2")
+updated = {"sku": "SKU-X", "reorder": CORRECTION["forecast"] - INVENTORY["SKU-X"],
+           "sources": list(state.source_ids), "superseded": "forecast:SKU-X"}
+print(updated)
+assert updated["reorder"] == 18 and updated["superseded"] in updated["sources"]''', 'lang': 'python'}], 'final': '''The system reports the source conflict and waits for a verified input; it does not convert a recommendation into an order. The steps are one script in order: paste them into one file and it runs.'''}],
  'mistakes': [{'title': 'Treating “agentic” as a safety property',
                'wrong': 'system.agentic = True\n'
                         '# therefore the system can decide whether to commit.',
@@ -812,4 +1425,3 @@ VIDEOS = {
         'why': 'A DeepLearning.AI workshop about evaluating and iterating on agents. It helps frame task checks, but a production review should also expose uncertainty, tool use, and handoffs to people.'
     },
 }
-
