@@ -196,7 +196,7 @@ oasdiff changelog --base origin/main --revision HEAD > CHANGELOG-API.md""",
       'steps': [
         {
           'text': 'Add a contract test that calls the running service and validates the body against the schema in the document.',
-          'code': 'const schema = doc.paths["/v1/orders/{id}"].get.responses["200"]...;\najv.validate(schema, body) || throw',
+          'code': 'const schema = doc.paths["/v1/orders/{id}"].get.responses["200"].content["application/json"].schema;\najv.validate(schema, body) || throw new Error("contract violation")',
           'lang': 'js',
         },
         {
@@ -265,7 +265,7 @@ oasdiff changelog --base origin/main --revision HEAD > CHANGELOG-API.md""",
         },
         {
           'text': 'Add the diff to CI with a rule that a breaking change needs a version bump and a changelog entry in the same pull request.',
-          'code': 'oasdiff breaking ... || require_version_bump',
+          'code': 'oasdiff breaking base.yaml head.yaml || exit 1   # a breaking change fails the build',
           'lang': 'bash',
         },
       ],
@@ -686,3 +686,140 @@ VIDEOS = {
     'why': 'Lays out both workflows and their costs, which is the decision you actually have to make. Watch it before promising design-first to a team that annotates.',
   },
 }
+C = []
+
+C.append({
+ "name": "Documentation UI: Swagger UI and Redoc",
+ "lang": "yaml",
+ "body": "The document is the contract, and the UI is a rendering of it, which is why the choice of renderer matters less than what the document contains. Swagger UI is the interactive one: it lists the operations, builds a form from the schema, and lets a reader send a real request with a real token, which makes it the right tool for an internal team trying an endpoint. Redoc is the reading one: it renders the whole document as a single navigable page with the schemas inline and a three panel layout, which makes it the right tool for a partner who needs to understand the API rather than poke it. Both read the same OpenAPI file, so the decision is about audience rather than about capability, and serving both is cheap. The details that decide whether the UI is useful: a server entry per environment so the try it out button does not point at production, an authentication scheme declared so the authorize button appears, examples on the schemas so the form is prefilled with something realistic, and tags with descriptions so the operation list is grouped rather than alphabetical. Then the access question, because a UI with a try it out button is a live client, so it belongs behind the same authentication as the API or it should be restricted to a network. The mistake people make is publishing the UI with no server entry and no security scheme, so every reader gets a form that cannot authenticate and a try it out that fails, which teaches them the document is unreliable.",
+ "code": """# one document, two renderers, and a server entry per environment
+openapi: 3.1.0
+info:
+  title: Orders API
+  version: 2.3.0
+servers:
+  - url: https://api.example.com
+    description: production
+  - url: https://api.staging.example.com
+    description: staging
+security:
+  - bearerAuth: []
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+paths:
+  /orders:
+    get:
+      tags: [Orders]
+      summary: List orders for the caller
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string, enum: [placed, paid, shipped] }
+          example: paid
+      responses:
+        "200":
+          description: a page of orders
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrderPage" }
+              example:
+                data: [{ id: "o-1041", status: "paid", totalCents: 4200 }]
+                nextCursor: null
+
+# Swagger UI: interactive, good for the team trying an endpoint
+# docker run -p 8080:8080 -e SWAGGER_JSON=/spec/openapi.yaml \\
+#   -v "$PWD:/spec" swaggerapi/swagger-ui
+
+# Redoc: a single navigable page, good for a partner reading the API
+# npx @redocly/cli preview-docs openapi.yaml
+# npx @redocly/cli build-docs openapi.yaml -o public/api.html""",
+})
+
+C.append({
+ "name": "Callbacks and webhooks in the contract",
+ "lang": "yaml",
+ "body": "A webhook is part of your API contract even though the direction is reversed, and OpenAPI describes it with callbacks: an operation declares that after a request, the server will call a URL the client supplied, and the callback describes the request the server will send. The shape is a path expression keyed by a runtime expression that points at where the callback URL lives, usually in the request body, and under it a normal path item with methods, bodies and responses. That is what makes a webhook reviewable, because the payload the partner will receive is in the same document as the endpoint that registers it, and a change to the event shape shows up in the same diff. The details that make it usable: the event envelope with an id, a type and a created timestamp, a signature header declared as a parameter, and a documented retry and delivery policy, since a receiver needs to know whether to expect a retry and how to deduplicate. Then the operational half, which the document cannot enforce: an idempotency key in the envelope, a test event the partner can trigger, and a delivery log the partner can read. The mistake people make is documenting the registration endpoint and leaving the event payload to a wiki page, so the payload drifts from the contract and the partner discovers the change in production.",
+ "code": """openapi: 3.1.0
+info:
+  title: Orders API
+  version: 2.3.0
+paths:
+  /webhooks:
+    post:
+      summary: Register a webhook endpoint
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url, events]
+              properties:
+                url: { type: string, format: uri }
+                events:
+                  type: array
+                  items: { type: string, enum: [order.paid, order.shipped, order.refunded] }
+      responses:
+        "201": { description: registered }
+      callbacks:
+        orderEvent:
+          "{$request.body#/url}":
+            post:
+              summary: an order event delivered to the registered URL
+              parameters:
+                - name: X-Signature
+                  in: header
+                  required: true
+                  schema: { type: string }
+                  description: HMAC-SHA256 of the timestamp and the raw body
+                - name: X-Event-Id
+                  in: header
+                  required: true
+                  schema: { type: string }
+                  description: stable id, use it to deduplicate a redelivery
+              requestBody:
+                required: true
+                content:
+                  application/json:
+                    schema:
+                      type: object
+                      required: [id, type, created, data]
+                      properties:
+                        id: { type: string }
+                        type: { type: string, enum: [order.paid, order.shipped, order.refunded] }
+                        created: { type: integer, description: unix seconds }
+                        data:
+                          type: object
+                          properties:
+                            orderId: { type: string }
+                            amountCents: { type: integer }
+              responses:
+                "2XX":
+                  description: received, the sender stops retrying
+                "410":
+                  description: the endpoint is gone, the sender disables it""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "A published UI with no server entry and no security scheme",
+  "wrong": "The documentation site is published with the spec as generated, so every reader gets a try it out form that points at localhost and cannot authenticate.",
+  "right": "A servers list with one entry per environment, a declared security scheme so the authorize button appears, and examples on the schemas so the form is prefilled.",
+  "why": "The UI is a live client, and an unusable one teaches readers that the document is unreliable. They then stop reading it and ask a person instead, which is the cost the document was meant to remove.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "Swagger UI or Redoc, and how do you decide?",
+  "a": "By the audience. Swagger UI is interactive, so it suits an internal team that wants to send a request and see a response. Redoc renders the whole document as one navigable page with schemas inline, which suits a partner reading the API. Both read the same OpenAPI file, so serving both costs almost nothing."},
+ {"q": "How do you document a webhook in OpenAPI?",
+  "a": "With a callback on the operation that registers it: the callback key is a runtime expression pointing at the URL in the request body, and under it a normal path item describes the request the server will send, with the signature header, the event envelope and the responses. That keeps the event payload in the same document and the same diff as the endpoint that registers it."},
+])
+
+INTERVIEW_KINDS.extend(["practical", "practical"])
