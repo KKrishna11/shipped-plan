@@ -727,3 +727,94 @@ DIAGRAMS = {
   }
  }
 }
+
+# the three standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "WAF and DDoS protection",
+  "body": "The gateway is the first thing on the internet, so it is also the first thing attacked, and the two defences in front of it do different jobs. A WAF inspects requests and blocks the ones that match a rule: managed groups for the common injection and bot signatures, a rate-based rule for one IP sending too many requests, IP reputation lists, and a geo rule when a market is genuinely not served. The DDoS service absorbs volume attacks at the network layer without configuration, and the paid tier adds layer-seven protection, a response team and cost protection for the scaling a flood causes. Three operational rules. Start every new rule in count mode and read the sampled requests, because a strict rule on day one blocks a customer's integration and the ticket arrives before the metric does. Put the WAF on the stage or the distribution, not on each backend, so one place owns the policy. And keep the logs, because a blocked request that nobody can inspect is indistinguishable from a bug.",
+  "code": r'''# a rate-based rule plus the managed groups, attached at the edge
+from aws_cdk import Stack, aws_wafv2 as waf, aws_apigateway as apigw
+
+class Edge(Stack):
+    def __init__(self, scope, id):
+        super().__init__(scope, id)
+
+        acl = waf.CfnWebACL(self, "Acl",
+            default_action=waf.CfnWebACL.DefaultActionProperty(allow={}),
+            scope="REGIONAL",
+            visibility_config=waf.CfnWebACL.VisibilityConfigProperty(
+                cloud_watch_metrics_enabled=True, metric_name="api-acl", sampled_requests_enabled=True),
+            rules=[
+                # count mode first: watch it for a week before you block on it
+                waf.CfnWebACL.RuleProperty(
+                    name="per-ip-rate", priority=1,
+                    action=waf.CfnWebACL.RuleActionProperty(count={}),
+                    statement=waf.CfnWebACL.StatementProperty(
+                        rate_based_statement=waf.CfnWebACL.RateBasedStatementProperty(
+                            limit=2000, aggregate_key_type="IP")),
+                    visibility_config=waf.CfnWebACL.VisibilityConfigProperty(
+                        cloud_watch_metrics_enabled=True, metric_name="rate", sampled_requests_enabled=True)),
+            ])
+
+        stage = apigw.CfnStage(self, "Stage", rest_api_id="abc123", stage_name="prod",
+                               web_acl_arn=acl.attr_arn)      # the stage owns the policy''',
+  "lang": "python"},
+ {"name": "Private endpoints and VPC link",
+  "body": "A public API endpoint is reachable by anyone who learns the URL, which is wrong for an internal service even when it has auth. The private form of the endpoint is only resolvable and reachable inside your VPC, through an interface endpoint, and the resource policy decides which VPCs and which source addresses may call it. That is the correct shape for service-to-service traffic that should never traverse the internet, and it removes the whole class of problems that come from a WAF rule being the only thing between an attacker and an internal API. The other direction is the gateway reaching a backend that is itself private: a load balancer in a private subnet is not addressable from the internet, so the integration goes through a VPC link, which is a managed set of network interfaces in your subnets that the gateway connects through. Two details decide whether it works. Security groups on the link have to allow the gateway, and DNS resolution inside the VPC has to point at the private endpoint, which is a private hosted zone entry rather than a public record.",
+  "code": r'''# private REST API plus a VPC link to a private network load balancer
+from aws_cdk import Stack, aws_ec2 as ec2, aws_apigateway as apigw, aws_elasticloadbalancingv2 as elbv2
+
+class InternalApi(Stack):
+    def __init__(self, scope, id, vpc):
+        super().__init__(scope, id)
+        vpc = ec2.Vpc.from_lookup(self, "Vpc", vpc_id=vpc)
+
+        api = apigw.RestApi(self, "Internal",
+            endpoint_configuration=apigw.EndpointConfiguration(
+                types=[apigw.EndpointType.PRIVATE]),     # no public DNS, no internet route
+            policy=apigw.PolicyDocument(statements=[
+                apigw.IamPolicyStatement(
+                    effect=apigw.Effect.ALLOW, actions=[apigw.AwsIntegration.SERVICE],
+                    principals=[apigw.AccountPrincipal("111122223333")])]))
+
+        link = apigw.VpcLink(self, "Link", targets=[nlb])   # NLB lives in private subnets
+        api.root.add_resource("orders").add_method("GET",
+            apigw.Integration(type=apigw.IntegrationType.HTTP_PROXY,
+                              integration_http_method="GET",
+                              options=apigw.IntegrationOptions(
+                                  connection_type=apigw.ConnectionType.VPC_LINK,
+                                  vpc_link=link)))''',
+  "lang": "python"},
+ {"name": "Gateway vs mesh vs ingress",
+  "body": "Three products sit in the same part of the diagram and do different jobs, which is why teams end up with all three and a request that passes four retry policies. An ingress controller is the door into a Kubernetes cluster: it terminates TLS, routes by host and path to a service, and does nothing for traffic between services. A service mesh is for that internal traffic: sidecars or a per-node proxy give mutual TLS, retries, timeouts, traffic splitting and per-route metrics between services, without changing application code. An API gateway is the managed edge for external consumers: API keys, usage plans, quotas, request validation, transformation, and a contract that outlives any one cluster. The overlaps are real, and the way to choose is to name what each layer is responsible for and give each responsibility to exactly one. Authentication at the edge, retries in one place, traffic splitting in the mesh or the deployment tool. Two layers of retry multiply, two layers of timeout disagree, and two places that terminate TLS is a debugging session about which certificate a client actually saw.",
+  "code": r'''# one responsibility per layer, written down where the config lives
+# edge gateway: identity, quota, and the public contract
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: orders-edge
+spec:
+  hostnames: ["api.example.com"]
+  rules:
+    - matches: [{ path: { type: PathPrefix, value: /v1/orders } }]
+      timeouts: { request: 10s }            # the only retry and timeout decision at this layer
+      backendRefs: [{ name: orders, port: 80 }]
+---
+# ingress: TLS termination and a route into the cluster, no policy of its own
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orders
+  annotations: { nginx.ingress.kubernetes.io/ssl-redirect: "true" }
+spec:
+  tls: [{ hosts: ["api.example.com"], secretName: api-tls }]
+  rules:
+    - host: api.example.com
+      http:
+        paths:
+          - path: /v1/orders
+            pathType: Prefix
+            backend: { service: { name: orders, port: { number: 80 } } }
+# mesh: east-west only, mTLS between services, retries here and nowhere else''',
+  "lang": "yaml"},
+]
