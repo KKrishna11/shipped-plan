@@ -1,0 +1,666 @@
+from diagrams import chain, steps
+
+PAGE = {
+  'title': 'JUnit',
+  'standfirst': 'JUnit gives Java projects a test API and a platform for discovering and running tests. Learn how Jupiter tests, lifecycle callbacks, parameterized cases, extensions, build-tool discovery, and reporting fit together.',
+  'what': {
+    'plain': 'JUnit is a family of testing tools for Java and the JVM. JUnit Jupiter is the programming and extension model used for modern JUnit 5 tests, while the JUnit Platform discovers and executes tests through engines and launchers. A test can compile yet never run if the test engine, platform configuration, or build-tool discovery is missing. Jupiter supplies annotations, assertions, assumptions, parameterized and dynamic tests, lifecycle callbacks, and extension points. It does not choose meaningful test boundaries for the developer. A readable JUnit test still needs a clear scenario and an assertion that checks behavior. Build tools, IDEs, and CI each discover and report tests through their own configuration, so validate the actual runner rather than trusting that a source file is present. The test is evidence, and evidence is only worth having if the person reading the red build can act on it without asking the author what it meant.',
+    'picture': 'A developer writes a class with a Jupiter test annotation. The build tool compiles production and test sources, configures the JUnit Platform, discovers the test engine, invokes lifecycle callbacks, executes the method, and reports results. A parameterized test can run the same behavior for several inputs, but every row must remain understandable. An extension can supply shared setup or resolve a parameter, while a test instance lifecycle controls object construction. If the test class is not discovered or the platform is not selected, the command can pass with zero tests. The useful debugging path follows the chain from source set to dependency, discovery, engine, execution, and report. A suite is a product whose users are the people on call, so its failure messages deserve the same care as any other user facing text in the system.',
+    'aside': "JUnit can run the test method you wrote; it cannot decide whether the method's assertions protect the behavior you care about. Write the failure message you would want to read at two in the morning, then write the assertion that produces it, because the message is what most readers will actually see.",
+  },
+  'why': {
+    'problem': 'A Java test can be correct in source but absent from the executed build. JUnit helps standardize annotations and test execution, while deliberate setup and discovery checks make the CI result trustworthy. The cheapest test to maintain is the one that names a single behaviour and fails for exactly one reason, and that is a design constraint rather than a style preference.',
+    'before': 'Legacy JUnit 4 tests, Jupiter tests, and other engines can coexist through platform support, but discovery and lifecycle rules differ. A migration should preserve intended assertions and runtime behavior, not merely replace annotation names. Build plugins and dependencies determine which tests run. Prefer a test that describes a rule over a test that describes an implementation detail, because the rule outlives the detail and the detail changes every refactor.',
+    'aside': 'When a build reports success with no tests, treat that as a discovery failure until you prove the intended test set executed. Every test carries a maintenance cost, and a suite that nobody trusts costs more than having no suite at all, because it teaches people to ignore red.',
+  },
+  'concepts': [
+    {
+      'name': 'JUnit Platform, Jupiter, and test engines',
+      'body': r"""Separate the layers. Jupiter provides the APIs and programming model for writing tests. The JUnit Platform provides test discovery, execution, and integration points for launchers and engines. An engine executes a programming model, such as Jupiter; compatibility support can enable legacy tests through a different engine. This layering lets build tools and IDEs run several test styles, but it also makes dependency and discovery configuration important. Adding annotations to source does not guarantee an engine is on the runtime classpath. Confirm the framework version and artifact names from the official guide instead of copying a stale snippet. A project can compile Jupiter annotations but not execute tests if the engine or platform integration is missing. Conversely, selecting the platform in a build does not install every engine a project needs. Inspect test reports, not just exit status. For a migration, inventory test annotations, runners, rules, extensions, and dependencies first, then migrate one representative test and compare discovered counts and behavior. Keep test source code organized according to the selected build tool's test source set.
+
+Further design and diagnosis: The layers explain common missing-test failures. The API dependency lets source code compile; an engine supplies the programming model at runtime; a launcher or build integration performs discovery and execution. A Platform selection may be required even when a project uses a library built on the Platform. Confirm the dependency graph and the exact test task for the selected versions. When migrating, keep the expected test count visible and compare the same task before and after. A source-level annotation is not evidence that a build task discovered or ran the test.
+""",
+      'code': r"""JUnit Platform -> discovers engine -> Jupiter executes @Test
+Build tool / IDE -> launcher -> result report
+""",
+      'lang': 'text',
+    },
+    {
+      'name': 'Dependencies, test source sets, and runner discovery',
+      'body': r"""A working JUnit setup needs a compatible API, engine, and runner configuration. The exact dependency coordinates and managed versions depend on the project's build and release line. Gradle's Java testing task and Maven Surefire have their own configuration paths; use the current build documentation for the version in the repository. Keep test dependencies scoped to test code and avoid mixing incompatible platform versions. A test that is not discovered can result from a class naming pattern, source-set location, missing test engine, wrong runner, or an engine filter. Verify which tasks run in local development and CI, and inspect XML or HTML reports for the expected classes. A green summary with zero tests should fail a test-suite health check. When multiple engines are enabled, filter intentionally and confirm no category was excluded. Test the IDE and command-line paths if the project relies on both. Pin versions or use a consistent dependency platform so updates do not silently combine unrelated artifacts. Treat the runner configuration as executable infrastructure that needs review and a small smoke test.
+
+Further design and diagnosis: Build configuration belongs beside the project's version management. Avoid copying coordinates from an old tutorial without checking current platform support. A dependency platform can keep related JUnit artifacts aligned, while a plugin controls test execution and reporting. CI may run different tasks or filters from a developer's IDE, so compare actual reports. Make the build fail on unexpected zero tests where the suite is a release safeguard. If the build tool reports a test as skipped, find the condition or tag that skipped it rather than treating the task status as a pass.
+""",
+      'code': r"""// Gradle example, verify with the project's current version
+test { useJUnitPlatform() }
+
+// Maven: verify the configured Surefire platform support
+""",
+      'lang': 'gradle',
+    },
+    {
+      'name': 'Test classes, methods, annotations, and lifecycle',
+      'body': r"""Jupiter uses annotations to identify tests and lifecycle callbacks. A test class may contain ordinary tests and callbacks that run before or after each test or once for a class. The default test instance lifecycle creates a new instance for each test method; changing it can share state and affect parallel execution. Keep shared state immutable or reset it explicitly. Use setup for common infrastructure, not for hiding the scenario under test. Test names should explain condition and outcome; display names can improve reports, but stable method identifiers may still matter to tooling. Do not depend on method order to make a test pass. If state must be shared, document why and make cleanup robust even when assertions fail. A lifecycle callback failure is different from a test assertion failure, so reports should expose it clearly. For tests that need expensive resources, use an extension or suite-level fixture with deliberate lifecycle and isolation. Consult current annotation semantics for the release line in use because Jupiter and JUnit 4 are not annotation-for-annotation identical.
+
+Further design and diagnosis: Lifecycle is easiest to reason about when a test owns its mutable data. A before-each callback can initialize shared infrastructure, but the scenario-specific values should remain near the test invocation. A before-all resource can improve speed but has a wider lifetime and may be shared across threads. Pair it with immutable data or explicit synchronization and guaranteed cleanup. If a callback fails, distinguish that setup failure from the assertion being tested. Avoid relying on inherited test state unless the base class has a clear, narrow purpose and its lifecycle is documented.
+""",
+      'code': r"""@BeforeEach void prepare() { ... }
+@Test void returnsExpectedValue() { ... }
+@AfterEach void cleanUp() { ... }
+""",
+      'lang': 'java',
+    },
+    {
+      'name': 'Assertions, assumptions, and exception behavior',
+      'body': r"""Jupiter assertions express expected outcomes, compare values, and help group checks. Prefer assertions that reveal expected versus actual values and preserve a useful failure message. `assertThrows` can verify the exception contract for invalid input, but avoid depending on incidental message text unless it is user-facing or otherwise part of the contract. Assumptions can skip a test when a documented precondition is absent, but they should not be used to hide an ordinary failed setup. Use `assertAll` when a set of related properties should all be reported together; do not create an unreadable collection of unrelated checks. A test can assert state remains unchanged after a rejected operation, which is often more useful than merely asserting an exception. Select equality or identity assertions deliberately. When comparing floating-point or time values, choose a precision consistent with the domain. Use an assertion library only when it makes the contract more readable and keep dependencies aligned with the JUnit version. Validate failure output by intentionally making a test fail and reading the report.
+
+Further design and diagnosis: Assertions help a test communicate expected behavior. Use `assertAll` to report several related properties when the result is a coherent object, and avoid turning it into a checklist of unrelated internals. Use assumptions only when the test truly depends on a precondition that may not apply; a missing database fixture should not be quietly skipped if that fixture is supposed to exist in CI. For exceptions, assert the type and only the message fields that form part of the contract. Read the failure output after intentionally changing the expected value so the test author knows how the CI report will look.
+""",
+      'code': r"""assertThrows(IllegalArgumentException.class,
+    () -> cart.add(item, -1));
+assertEquals(before, cart.items());
+""",
+      'lang': 'java',
+    },
+    {
+      'name': 'Parameterized tests, sources, and dynamic tests',
+      'body': r"""Parameterized tests run a test method with multiple arguments from a declared source. They are useful when a single behavior has several meaningful examples, such as a boundary rule or parser input. Keep the source near the behavior and use readable display names so a failed row can be identified. CSV sources, method sources, and argument providers have different tradeoffs; choose the simplest source that represents the cases. Parameterized classes can share a class-level structure across arguments when that model helps, but should not obscure independent test intent. Dynamic tests create nodes at runtime and are useful for data-driven discovery, but their lifecycle behavior differs from ordinary test methods. Do not generate hundreds of opaque cases without a way to locate the failing input. A test source should be deterministic and should not pull live records from production. When a dataset is too large or external, use a separate integration or property-based strategy with controlled seed and reporting. Confirm dependencies for the parameterized feature in the build file and verify each invocation is visible to the runner.
+
+Further design and diagnosis: A parameter source can be literal values, a method source, or another supported provider. Keep arguments stable and deterministic. A display name can include the scenario name and important input, which is useful in parallel test reports. Dynamic tests are created at runtime and can help when the cases are discovered from structured data, but their lifecycle differs from ordinary parameterized method invocations. Choose one form that makes the test set discoverable. If a case fails, the reader should not need to reproduce a hidden random generator just to know which condition broke.
+""",
+      'code': r"""@ParameterizedTest
+@CsvSource({
+  "0, NONE",
+  "100, FREE_SHIP"
+})
+void appliesFeeRule(int total, Fee expected) { ... }
+""",
+      'lang': 'java',
+    },
+    {
+      'name': 'Extensions, parameter resolution, and reusable test support',
+      'body': r"""Jupiter extensions let test infrastructure participate in lifecycle and test execution. An extension can register callbacks, resolve parameters, apply conditions, or integrate with another library. `@ExtendWith` can attach an extension at a scope supported by the API. Use an extension when the behavior is reusable and its lifecycle is explicit; a plain helper is better for small local setup. Parameter resolution can remove repetitive construction, but hidden injected defaults may make test inputs hard to understand. Be cautious when combining multiple extensions that modify the same lifecycle or resolve similar parameters. If an extension opens a resource, ensure it closes it when a test fails and when a test is aborted. Use official integration docs for library-specific registration rather than assuming a runner annotation from JUnit 4 still applies. A useful extension keeps test code readable while making the actual scenario visible. Write a focused extension test if the support has meaningful behavior, and keep the extension dependency limited to test source scope.
+
+Further design and diagnosis: Extensions are an API for reusable test behavior, not a reason to hide all setup. Use an official extension when another test library provides one, and read its own documentation for registration and lifecycle. When writing an extension, test the callback and resource handling separately. Parameter resolution should not inject a value that the reader cannot see or understand. Multiple extensions can interact through order and scope, so keep the composition explicit. If extension setup uses files, sockets, or containers, close them reliably and expose enough context to diagnose a failure without dumping secrets.
+""",
+      'code': r"""@ExtendWith(SomeExtension.class)
+class ServiceTest {
+  @Test void usesControlledDependency(@Injected Clock clock) { ... }
+}
+""",
+      'lang': 'java',
+    },
+    {
+      'name': 'Tags, filtering, parallelism, and shared resources',
+      'body': r"""Tags let teams group tests for filtering and organization. A tag is metadata, not a substitute for a clear suite policy. Configure local and CI selection deliberately and verify which tests are excluded. Parallel execution can reduce elapsed time, but shared files, database rows, ports, static state, and external services can introduce races. JUnit's parallel configuration and lifecycle options must be understood together. Make tests independent before enabling parallel runs; allocate unique resources and close them in reliable teardown. Avoid using test order to coordinate shared state. A test that needs a shared environment should use a lock or a separate task with a clear owner, not silently race. Record whether parallel execution was on during a failure, and reproduce with the same test selection. Tags can help separate fast unit tests from integration checks, but don't let a group label guarantee that tests are isolated or safe. Use reports to confirm the filtered set matches the intended confidence goal.
+
+Further design and diagnosis: Parallelism changes the assumptions a test suite can make about shared state. Even if a test class is isolated by default, static variables, shared databases, fixed ports, and shared temporary directories can conflict. Make resource identity unique or serialize the specific use where required. Tags should support an explicit test plan and not become a hidden mechanism for excluding failures. If different test groups run at separate CI stages, document which stage gates release and verify its report. Treat the execution profile, not just source annotations, as part of test behavior.
+""",
+      'code': r"""@Tag("integration")
+@Test void readsFromConfiguredAdapter() { ... }
+
+Use tags only with an explicit CI selection policy.
+""",
+      'lang': 'java',
+    },
+    {
+      'name': 'Reports, troubleshooting, and migration from JUnit 4',
+      'body': r"""When tests do not run, debug the chain from source to report: are test files in the right source set, did they compile, does the runner select the platform, is the needed engine on runtime classpath, and did any filters exclude the class? Compare test counts with an expected baseline. Review XML or IDE reports for skipped, aborted, failed, and undiscovered cases. A migration from JUnit 4 may change lifecycle, annotations, extension integration, assertion behavior, or runner configuration. Inventory rules and runners before replacing them. JUnit Vintage can support legacy tests in a platform-based build when configured, but do not retain it indefinitely without an owner and migration plan. Convert one class, run it through the same CI task, and compare behavior. Keep dependency versions consistent, and confirm the required Java version for the release line from official documentation. A passing build that did not run the intended tests is a build configuration bug. Include a simple sentinel test or expected count when test discovery is critical to a deployment gate.
+
+Further design and diagnosis: When a test is missing from a report, check in order: source set, compile result, class and method discovery, platform configuration, engine runtime, filters, and report generation. Use a deliberately failing sentinel in a safe test branch to confirm the task actually fails when an assertion fails. For JUnit 4 migration, preserve the behavior of rules and runners through equivalent setup or an extension, not a mechanical annotation rename. Keep one compatibility path only when required and track its removal. Verify version-specific Java and build requirements from the official guide before changing CI.
+""",
+      'code': 'Check: compile -> select platform -> find engine -> discover tests -> execute -> report count and failures',
+      'lang': 'text',
+    },
+  ],
+  'worked': [
+    {
+      'title': 'A Jupiter test compiles but CI reports zero tests',
+      'problem': 'The source contains a test annotation and compiles, yet the CI task exits successfully with no test cases reported. Make discovery a separate check from assertion correctness. A tiny sentinel test can demonstrate that the platform selected the intended engine and that a broken assertion fails the task. Keep the sentinel in the same source set and filter path as the real tests. Compare report counts across local and CI runs when the project uses different tasks or tags. If a test needs three paragraphs of setup to express one rule, treat that as feedback about the seam in the code rather than as a reason to write a shorter test.',
+      'steps': [
+        {
+          'text': 'Confirm the test file is in the configured test source set and matches discovery conventions.',
+          'code': 'Check path, class and method visibility rules for the project.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Inspect test dependencies for the Jupiter API and execution engine used by the project.',
+          'code': 'Compile-time API alone does not ensure runtime execution.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Check the build task selects the JUnit Platform and is not filtering the class or engine.',
+          'code': 'Use current Gradle or Maven docs for the plugin version.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Read the generated report and compare discovered test count with an expected smoke suite.',
+          'code': 'Treat unexpected zero as failure.',
+          'lang': 'text',
+        },
+      ],
+    },
+    {
+      'title': 'Parameterizing a boundary rule with readable rows',
+      'problem': 'A fee calculator has several boundary inputs, but individual test methods repeat the same arrangement and a single generic test name makes CI output hard to interpret. A parameterized test should not be a compact way to hide policy uncertainty. Write the examples first, identify which outcomes the policy owner has confirmed, and mark the rest as questions. Use display names that report the exact case. If cases need different setup paths, separate tests may be clearer than a complicated argument provider. The order of tests must not matter, and a suite that passes alone and fails together is a suite with hidden shared state that will fail at random later.',
+      'steps': [
+        {
+          'text': 'Keep one behavior and a small set of meaningful inputs in a parameterized test.',
+          'code': 'Include below, equal, above, and invalid cases where policy supports them.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Use a named source and display name that prints the input and expected outcome.',
+          'code': 'Avoid opaque generated indexes.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Assert the public result and any unchanged state on rejected input.',
+          'code': 'Do not assert private helper order.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Verify each invocation appears in the runner report.',
+          'code': 'Check CI filter behavior as well as IDE output.',
+          'lang': 'text',
+        },
+      ],
+    },
+    {
+      'title': 'Migrating a JUnit 4 test without losing intent',
+      'problem': 'A team is moving a test class to Jupiter and wants to keep a rule-based setup and expected exception assertion working. When a JUnit 4 rule is migrated, write down the behavior it supplied: setup, cleanup, expected exception, temporary folder, or test ordering. Then select a Jupiter extension or explicit fixture with that responsibility. Test the migrated resource under a failing assertion to prove cleanup still occurs. The goal is to preserve the test contract, not the old syntax. Assert on the result the caller sees, not on the sequence of calls the implementation happened to make, or the test becomes a copy of the code it checks.',
+      'steps': [
+        {
+          'text': 'Inventory runners, rules, lifecycle, fixtures, and assertions in the class.',
+          'code': 'Do not replace annotations blindly.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Choose the Jupiter equivalent or an explicit extension for each behavior.',
+          'code': 'Check the official migration guide for the chosen version.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Migrate one representative class and run it through the same build task.',
+          'code': 'Compare discovered count and outcomes.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Remove compatibility dependencies only after remaining legacy tests are identified.',
+          'code': 'Give the migration a clear owner and end condition.',
+          'lang': 'text',
+        },
+      ],
+    },
+    {
+      'title': 'Finding an order-dependent shared fixture',
+      'problem': 'Two Jupiter test methods pass separately but fail together because they mutate a static fixture and the suite sometimes runs in parallel. Parallel test configuration should be reviewed with the entire fixture graph. A test may not mutate a static field directly but can share an extension, database schema, container, or fixed external resource. Capture the runner flags and tag selection in the CI log. Turn parallelism on only after the suite can repeat without state leakage, and keep a controlled serial path for diagnosis. A boundary case is far cheaper to find in a test than in production, which is the entire economic argument for writing the awkward cases first.',
+      'steps': [
+        {
+          'text': 'Capture the exact runner configuration and first failing order.',
+          'code': 'Avoid changing ordering as the fix.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Check test instance lifecycle, static fields, extensions, external files, and teardown.',
+          'code': 'Look for mutation shared across methods.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Move mutable state into isolated fixtures or allocate unique resources.',
+          'code': 'Close resources after assertion failure too.',
+          'lang': 'text',
+        },
+        {
+          'text': 'Repeat with parallel execution and the normal CI task.',
+          'code': 'Keep the lifecycle assumption explicit.',
+          'lang': 'text',
+        },
+      ],
+    },
+  ],
+  'mistakes': [
+    {
+      'title': 'Using a compile-time API without a test engine',
+      'wrong': 'Add the Jupiter API dependency and assume any Java test runner will execute it.',
+      'right': 'Configure a compatible runtime engine and select the JUnit Platform in the build tool.',
+      'why': 'Compilation and discovery are separate stages. A test can be present but never run. Catch it by checking CI reports for expected test counts and confirming runtime dependencies, platform configuration, and filters. Keep the number of assertions in one test small, so a failure points at one behaviour rather than at a list of things that might have gone wrong together.',
+    },
+    {
+      'title': 'Assuming every JUnit 4 annotation behaves the same in Jupiter',
+      'wrong': 'Replace an annotation name and keep the same runner or rule assumptions.',
+      'right': 'Map the intent to Jupiter lifecycle, extension, and assertion semantics, then verify behavior.',
+      'why': 'The programming and extension model changed. Catch it by inventorying runners and rules, migrating one class, and comparing discovered cases, lifecycle state, and failure results. Run the suite on the machine that builds it, because a test that only passes on one laptop is a rumour rather than evidence about the change.',
+    },
+    {
+      'title': 'Using parameterized rows nobody can identify',
+      'wrong': 'Feed opaque generated values into a test with a generic display name.',
+      'right': 'Use small, readable sources and display names that identify the case and expected boundary.',
+      'why': 'A failed invocation is hard to diagnose and may not show the relevant input. Catch it by examining the CI report and ensuring one failing row tells the reader what rule was tested. When a test is genuinely hard to write, treat that as information about the design, since untestable code is usually code with a dependency in the wrong place.',
+    },
+    {
+      'title': 'Sharing mutable test state across instances or threads',
+      'wrong': 'Use static mutable fixtures and depend on method order to reset them.',
+      'right': 'Create isolated state, clean resources reliably, and enable parallel execution only after independence is established.',
+      'why': 'Lifecycle and parallel settings can expose hidden coupling. Catch it by running tests in different order or parallel and reviewing fixture ownership, teardown, files, ports, and external resources. Name the case after the behaviour and the condition it exercises, so the line in the report reads like a sentence rather than like a method name.',
+    },
+    {
+      'title': 'Treating a green build as proof the suite ran',
+      'wrong': 'Accept success status even if the expected JUnit classes were not discovered.',
+      'right': 'Check report counts and include a sentinel or expected test-set check for critical suites.',
+      'why': 'A filter, source-set error, or missing engine can silently remove coverage. Catch it by comparing reports with the expected class set and making zero or unexpected count a build failure. The first failure is the one worth preserving, because the second is usually a consequence of the first and chasing it wastes the time you saved.',
+    },
+  ],
+  'interview': [
+    {
+      'q': 'What is the relationship between JUnit Jupiter and the JUnit Platform?',
+      'a': 'Jupiter is the programming and extension model for writing modern JUnit tests. The Platform provides discovery and execution infrastructure, while engines implement test models and build tools or IDEs launch them. Delete the test that cannot fail, and fix the one that fails for the wrong reason, because both teach the team to distrust the colour of the build. Treat the build output as a product surface, because the report is what a reviewer reads before deciding whether to trust the change. Name the suite after the risk it covers, and delete the parts that only exist to raise a number nobody reads.',
+    },
+    {
+      'q': 'Why can a Jupiter test compile but not run?',
+      'a': 'The source API may compile while the runtime engine is absent, the build task may not select the Platform, a filter may exclude the test, or the file may not be in the configured test source set. Read the test report and expected count. A slow suite gets skipped, and a suite that gets skipped stops being evidence, which is why the fast narrow tests have to stay fast and narrow. Keep the test task wired into the same command a developer runs locally, so the pipeline never discovers a failure the laptop did not. A failure that cannot be reproduced locally is a failure the report did not describe well enough.',
+    },
+    {
+      'q': 'How do lifecycle callbacks affect tests?',
+      'a': 'Callbacks run at defined scopes around test methods or classes. Understand the test instance lifecycle and avoid mutable shared state. A helper or extension should also clean resources after a failure or abort. Treat test data as code: build it in one place, give the pieces names, and keep the interesting cases visible instead of burying them in fixtures. Choose the runner once and let every editor and pipeline use the same one, or the results will disagree for reasons unrelated to the code.',
+    },
+    {
+      'q': 'When are parameterized tests appropriate?',
+      'a': 'Use them when one behavior has several meaningful input and output examples. Keep cases small and readable, name invocations clearly, and verify the runner report exposes the relevant input on failure. Determinism is a property of the test rather than of the machine it happens to run on, so anything that reads a clock or a random source has to be controlled.',
+    },
+    {
+      'q': 'What is a Jupiter extension used for?',
+      'a': 'An extension integrates reusable test support with lifecycle, parameter resolution, conditions, or callbacks. Use it when the behavior is shared and its lifecycle is explicit; a plain helper may be clearer for local setup. The point of a regression test is that it fails before the fix and passes after it, so prove both directions instead of assuming the second one.',
+    },
+    {
+      'q': 'What should you check when migrating from JUnit 4?',
+      'a': 'Inventory runners, rules, lifecycle, assertions, and build support. Map each intent to Jupiter or an extension, migrate a representative class, compare discovered count and behavior, then remove compatibility support when its remaining uses are known. A test double should stand in for something you do not control, not for something you wrote yesterday and could test directly with far less machinery.',
+    },
+    {
+      'q': 'How do tags help a test suite?',
+      'a': 'Tags can group tests for explicit selection, such as integration checks, but they do not guarantee isolation or safety. Verify CI filters and reports so important tests are not silently skipped. The best moment to delete a test is when the behaviour it protected is deliberately gone, and the worst is when it turns red and nobody remembers why it exists.',
+    },
+    {
+      'q': 'How do you diagnose test-order dependence?',
+      'a': 'Reproduce the failure with the same task, vary order or parallelism, and inspect shared mutable state, static fixtures, extension lifecycle, files, ports, and teardown. Remove the coupling rather than forcing a fixed order. Read the suite as documentation of the rules, and if a rule is not written down in a test then it is a rule that only exists in somebody\'s memory.',
+    },
+    {
+      'q': 'How do build tools run JUnit tests?',
+      'a': 'They compile test sources, configure discovery and the Platform or relevant provider, execute engines, and produce reports. The exact setup depends on the current Gradle or Maven version and project dependencies. Coverage tells you what ran, not what was checked, which is why a number that goes up while confidence goes down is a normal and healthy thing to see.',
+    },
+    {
+      'q': 'What does a successful test task prove?',
+      'a': 'Only that the selected tests executed and produced the observed result under that configuration. Check the expected test count, filters, engine, runtime, and reports before treating success as evidence for the intended suite. A flaky test is worse than a missing one, because it trains the team to rerun rather than to read, and that habit spreads to failures that are real.',
+    },
+  ],
+  'practice': [
+    {
+      'task': 'Configure a small Java project to run Jupiter tests from the command line and CI.',
+      'good': "The expected class count appears in the report, an intentional failing test is detected, and the platform/engine setup matches the build tool's current docs.",
+    },
+    {
+      'task': 'Convert three repeated boundary tests to a parameterized test with case-specific display names.',
+      'good': 'Each invocation is deterministic and the report identifies the failed input and expected result.',
+    },
+    {
+      'task': 'Migrate one JUnit 4 class with a rule or runner and compare behavior under Jupiter.',
+      'good': 'The lifecycle and extension intent is preserved, the test count is accounted for, and any compatibility engine use is documented.',
+    },
+  ],
+  'next': [
+    ['Unit testing', 'unit-testing'],
+    ['Java', 'java'],
+    ['CI/CD pipelines', 'github-actions'],
+  ],
+}
+
+COMPANY = [
+  {
+    'title': 'Illustrative sector pattern: order validation service',
+    'context': "This generic sector example describes a service that validates order requests before later processing. It is not a named business and does not define a merchant's shipping or refund rules. The purpose is to separate local decisions from build discovery and external boundaries.",
+    'flow': [
+      {
+        'text': 'Write a Jupiter test for a required-field and quantity rule with a small fixture.',
+        'code': 'Keep policy values explicit and synthetic.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Use a parameterized test for several meaningful boundary inputs.',
+        'code': 'Give each invocation a readable label.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Test the repository mapping and external notification at their own boundaries.',
+        'code': 'A unit assertion does not prove a build engine or adapter ran.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Check command-line and CI reports for the expected tests and outcomes.',
+        'code': 'Unexpected zero tests is a failure.',
+        'lang': 'text',
+      },
+    ],
+    'failures': [
+      {
+        'what': 'CI passes with no test cases in the report.',
+        'why': 'The Jupiter engine or Platform selection is absent or a filter excluded the class.',
+        'fix': 'Verify runtime dependencies, useJUnitPlatform or current Maven provider setup, and expected test count.',
+      },
+      {
+        'what': 'A parameterized failure does not identify the input.',
+        'why': 'Display names omit the case or the source is opaque.',
+        'fix': 'Use case-specific labels and keep the data source small and readable.',
+      },
+      {
+        'what': 'A shared fixture causes order-dependent test results.',
+        'why': 'Mutable state lives in a static field or is not reset by the lifecycle.',
+        'fix': 'Isolate test state and run the suite under the same parallel settings as CI.',
+      },
+    ],
+    'question': 'How would you prove the expected test engine ran, not only that the build process exited successfully?',
+  },
+  {
+    'title': 'Illustrative sector pattern: internal entitlement calculator',
+    'context': 'This generic example models a calculation that determines which features a member account can access. It is not a named company or a claim about any specific authorization policy. The page focuses on test structure and checks that should remain separate from policy authority.',
+    'flow': [
+      {
+        'text': 'Agree on the rule owner and encode only confirmed example outcomes.',
+        'code': 'Do not infer a real access policy from a sample test.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Use a Jupiter test for normal, missing, and boundary account states.',
+        'code': 'Assert the permitted result and unchanged state on rejection.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Keep persistence and identity-provider behavior as separate integration checks.',
+        'code': 'A mock cannot prove those systems grant the expected access.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Run filters and reports in CI so access-boundary tests are not accidentally omitted.',
+        'code': 'Include the revision and selected tags in evidence.',
+        'lang': 'text',
+      },
+    ],
+    'failures': [
+      {
+        'what': 'A test approves access because the fixture defaults to a privileged role.',
+        'why': 'A hidden builder default masks the scenario being checked.',
+        'fix': 'Set the role explicitly and include a denied example.',
+      },
+      {
+        'what': 'The check runs locally but not in a filtered CI task.',
+        'why': 'A tag selector or test task excludes the class.',
+        'fix': 'Compare discovered test counts and confirm selection for the relevant CI job.',
+      },
+      {
+        'what': 'A legacy JUnit 4 rule disappears during migration.',
+        'why': 'The migration replaced annotations without mapping setup and cleanup behavior.',
+        'fix': 'Inventory the rule, implement the matching extension or explicit lifecycle, and compare results.',
+      },
+    ],
+    'question': 'Which conditions must be confirmed by an access-policy owner before they become expected test outcomes?',
+  },
+]
+
+PROJECTS = [
+  {
+    'title': 'A JUnit Platform discovery smoke test',
+    'brief': 'Create a small Java build that discovers Jupiter tests in the IDE, command line, and CI, and proves the reports contain the expected test set.',
+    'time': 'One weekend',
+    'stack': 'Java, current Gradle or Maven, JUnit Jupiter, CI report output',
+    'steps': [
+      {
+        'text': 'Create production and test source sets with aligned JUnit API and engine dependencies.',
+        'code': "Follow the build tool's current documentation.",
+        'lang': 'text',
+      },
+      {
+        'text': 'Add a small test class with a passing case and a known failing case.',
+        'code': 'Confirm the test runner actually finds both.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Configure Platform execution and inspect test reports.',
+        'code': 'Check count, skip state, and failure details.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Add an expected discovery count or sentinel check to CI.',
+        'code': 'Make unexpected zero tests fail visibly.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Document how to include or exclude tags without dropping critical checks.',
+        'code': 'Verify selection in the generated report.',
+        'lang': 'text',
+      },
+    ],
+    'done': [
+      'The command-line runner discovers the expected Jupiter test set.',
+      'A failing assertion causes a failed task and appears in the report.',
+      'IDE and CI use compatible discovery behavior.',
+      'The build identifies an unexpected test count.',
+    ],
+    'learn': 'Test infrastructure is part of the test contract, not just a dependency declaration.',
+  },
+  {
+    'title': 'A parameterized policy test',
+    'brief': 'Test a confirmed rule with a compact set of normal, boundary, missing, and invalid inputs and meaningful invocation names.',
+    'time': 'One day',
+    'stack': 'JUnit Jupiter, a pure Java policy class, synthetic test data',
+    'steps': [
+      {
+        'text': 'Write the confirmed rule as examples before choosing a source annotation.',
+        'code': 'Keep unconfirmed policy cases marked as questions.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Select the smallest readable argument source.',
+        'code': 'Use explicit values and a stable display name.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Assert result and important state invariants for each invocation.',
+        'code': 'Avoid checking implementation call order.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Review a failure report to confirm the failing row can be found immediately.',
+        'code': 'Keep the data small enough to reason about.',
+        'lang': 'text',
+      },
+    ],
+    'done': [
+      'Every test row names the behavior it protects.',
+      'Boundary and invalid cases are explicit.',
+      'A failure report shows the input and expected outcome.',
+      'No external rule was invented for the exercise.',
+    ],
+    'learn': 'Parameterized tests improve reuse only when each case remains a clear piece of evidence.',
+  },
+  {
+    'title': 'A controlled Jupiter extension',
+    'brief': 'Create a small extension that supplies one controlled dependency and demonstrates reliable setup and cleanup across success and failure.',
+    'time': 'A weekend',
+    'stack': 'JUnit Jupiter Extension API, fake clock or temporary resource',
+    'steps': [
+      {
+        'text': 'Choose a shared fixture that genuinely benefits from extension lifecycle.',
+        'code': 'Do not turn a simple local value into hidden magic.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Implement only the required callback or parameter resolution behavior.',
+        'code': 'Keep errors specific and avoid global mutable state.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Test the extension with passing, failing, and aborted test paths.',
+        'code': 'Confirm resources close reliably.',
+        'lang': 'text',
+      },
+      {
+        'text': 'Document registration scope and compatibility with any other extensions.',
+        'code': 'Use official API docs for the selected release.',
+        'lang': 'text',
+      },
+    ],
+    'done': [
+      'Extension behavior is covered by its own tests.',
+      'The consuming test still makes the scenario visible.',
+      'Cleanup occurs even when the test fails.',
+      'The extension is scoped to test code.',
+    ],
+    'learn': 'Reusable test infrastructure should make lifecycle clearer, not hide what the test is doing.',
+  },
+]
+
+INTERVIEW_KINDS = [
+  'fundamentals',
+  'practical',
+  'fundamentals',
+  'debugging',
+  'practical',
+  'system design',
+  'reliability',
+  'practical',
+  'debugging',
+  'practical',
+]
+
+DIAGRAMS = {
+  "concept": {
+    'JUnit Platform, Jupiter, and test engines': {
+      "svg": chain([
+          {
+            't': 'Test sources',
+            's': 'compiled for test scope',
+            'f': 'fails when file is outside the source set',
+          },
+          {
+            't': 'Platform launcher',
+            's': 'runs discovery and execution',
+            'f': 'fails when task does not select platform',
+          },
+          {
+            't': 'Engine',
+            's': 'executes Jupiter or another model',
+            'f': 'fails when runtime engine is absent',
+          },
+          {
+            't': 'Test methods',
+            's': 'lifecycle and assertions run',
+            'f': 'fails when a filter excludes cases',
+          },
+          {
+            't': 'Report',
+            's': 'counts and failures are visible',
+            'f': 'fails when green means zero tests',
+          },
+        ]),
+      "caption": 'The build launches a platform, discovery selects an engine and test set, and the report shows what actually ran.',
+      "steps": steps(*(('Test sources', 'The build compiles test code and dependencies.', 'Keep test scope separate from production artifacts.', 'An API can compile while the engine is missing.'), ('Platform launcher', 'The build tool or IDE starts discovery.', 'Configure the current test task.', 'A task can invoke the wrong runner.'), ('Engine', 'The selected engine executes its programming model.', 'Verify runtime dependencies and engine selection.', 'The intended annotations may never be discovered.'), ('Test methods', 'Lifecycle callbacks and test methods run.', 'Use deterministic state and explicit assertions.', 'Order or shared state can distort results.'), ('Report', 'The runner records discovered, skipped, passed, and failed tests.', 'Check expected counts and failure context.', 'A successful command can have run zero intended tests.'))),
+    },
+    'Test classes, methods, annotations, and lifecycle': {
+      "svg": chain([
+          {
+            't': 'Test instance',
+            's': 'created with the chosen lifecycle',
+            'f': 'fails when shared state leaks',
+          },
+          {
+            't': 'Before callback',
+            's': 'sets required case context',
+            'f': 'fails when setup hides intent',
+          },
+          {
+            't': 'Invocation',
+            's': 'test runs for one named example',
+            'f': 'fails when parameter is opaque',
+          },
+          {
+            't': 'Assertion',
+            's': 'checks contract and invariant',
+            'f': 'fails when it only executes code',
+          },
+          {
+            't': 'Cleanup',
+            's': 'closes resource and resets state',
+            'f': 'fails when failure skips teardown',
+          },
+        ]),
+      "caption": 'Jupiter creates test instances and runs lifecycle callbacks around each meaningful input while keeping state isolated.',
+      "steps": steps(*(('Test instance', 'Jupiter manages test objects according to lifecycle configuration.', 'Know when fields are shared.', 'Changing lifecycle can expose state coupling.'), ('Before callback', 'Setup creates common infrastructure.', 'Keep scenario data visible in the test.', 'Generic setup may hide a crucial default.'), ('Invocation', 'Parameterized input represents one rule case.', 'Use a display name that identifies it.', 'Unlabeled rows slow diagnosis.'), ('Assertion', 'The expected result protects the public behavior.', 'Assert meaningful outcomes and unchanged state.', 'A weak check may miss a wrong implementation.'), ('Cleanup', 'Resources close after the test path completes.', 'Handle failure and abort cleanup.', 'Leaked files or ports make later tests flaky.'))),
+    },
+  },
+}
+
+VIDEOS = {
+  'JUnit Platform, Jupiter, and test engines': {
+    'id': '2E3WqYupx7c',
+    'title': 'JUnit 5 Basics 1 - Introduction and agenda',
+    'channel': 'Java Brains',
+    'length': '2:39',
+    'views': '352,350',
+    'why': 'Two and a half minutes that separate the platform from Jupiter, which is the distinction behind most confusing JUnit errors. The start of a series worth following if you want depth.',
+  },
+  'Dependencies, test source sets, and runner discovery': {
+    'id': 'we3zJE3hlWE',
+    'title': 'IntelliJ IDEA. Writing Tests with JUnit 5',
+    'channel': 'IntelliJ IDEA, a JetBrains IDE',
+    'length': '21:12',
+    'views': '186,970',
+    'why': 'Shows a test source set, the dependency, and how the IDE discovers and runs a test class, which is the setup this concept covers. IDE specific, and the mechanics are the same in any build.',
+  },
+  'Test classes, methods, annotations, and lifecycle': {
+    'id': 'flpmSXVTqBI',
+    'title': 'Java Testing - JUnit 5 Crash Course',
+    'channel': 'freeCodeCamp.org',
+    'length': '26:04',
+    'views': '389,828',
+    'why': 'A full crash course with the annotations and the lifecycle on screen, in the order they run. The best single video in the pool for this concept.',
+  },
+  'Assertions, assumptions, and exception behavior': {
+    'id': 'fpp6VgoEflk',
+    'title': 'JUnit 5 Basics 11 - Assert methods',
+    'channel': 'Java Brains',
+    'length': '5:43',
+    'views': '126,630',
+    'why': 'The assert methods with their failure messages, which is what a readable red test depends on. Pairs with the assertThrows episode for the exception half of this concept.',
+  },
+  'Parameterized tests, sources, and dynamic tests': {
+    'id': 'wLFS0-MZRfo',
+    'title': 'Creating Parameterized Test Classes - JUnit Tutorial',
+    'channel': 'Aneesh Mistry',
+    'length': '12:29',
+    'views': '16,445',
+    'why': 'A parameterised class built from scratch, which is the fastest way to see the sources and the naming. Small channel, and the clearest treatment of this in the pool.',
+  },
+  'Extensions, parameter resolution, and reusable test support': {
+    'id': '6uSnF6IuWIw',
+    'title': 'JUnit 5 Tutorial - Crash Course',
+    'channel': 'Marco Codes',
+    'length': '35:51',
+    'views': '32,142',
+    'why': 'A longer course that reaches the extension model rather than stopping at annotations, which is where reusable test support lives. Honest gap: parameter resolution is mentioned rather than taught.',
+  },
+  'Tags, filtering, parallelism, and shared resources': {
+    'id': 'Q29PFZhErUU',
+    'title': 'JUnit 5 Basics 14 - Asserting exceptions with assertThrows',
+    'channel': 'Java Brains',
+    'length': '7:38',
+    'views': '136,450',
+    'why': 'Honest gap: nothing good in the pool covers tags or parallel execution. This episode is here for the exception assertion that belongs with the previous concept, and the filtering material on this page comes from the JUnit user guide rather than a video.',
+  },
+  'Reports, troubleshooting, and migration from JUnit 4': {
+    'id': 'd2KwvXQgQx4',
+    'title': 'Mockito Tutorial - Mocking With Junit and Maven',
+    'channel': 'in28minutes',
+    'length': '1:11:53',
+    'views': '576,137',
+    'why': 'A long session that includes the Maven build and the report a suite produces, which is the machinery this concept covers. Honest gap: it is a Mockito course, so the migration advice here comes from the JUnit guide.',
+  },
+}
