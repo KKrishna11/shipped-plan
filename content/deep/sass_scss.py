@@ -68,7 +68,7 @@ $colors: (
 .dark { --brand: #14b8a6; }""",
    "lang": "css"},
   {"name": "Nesting and the selector you did not mean",
-   "body": "Nesting lets you write a child selector inside its parent, and the & symbol refers to the parent selector, which is how you write a modifier or a state. The feature is genuinely useful for components and genuinely dangerous as a way to mirror the markup, because every level of nesting adds specificity and multiplies selectors. Four levels deep produces output like .card .card-body .card-title .icon, which is slow to match, impossible to reuse and painful to override. The working rule most teams settle on is a maximum of two or three levels, one component per file, and & only for a state or a modifier rather than for reconstructing the DOM. Two related traps: nesting a media query is fine and compiles to a top level query, but nesting it inside a selector you then extend is not; and @at-root exists to break out of the nesting when a selector genuinely needs to be global.",
+   "body": "Nesting is the feature that sells Sass and the one that does the most damage. Each level of nesting multiplies the specificity of the selector it produces, so a component nested inside a page inside a theme becomes `.theme .page .card .title`, which is now harder to override than the browser's own defaults and impossible to reuse outside that page. The rule that keeps it sane is to nest for state and context, not to mirror the HTML: `.card { &__title {} &.is-open {} }` is fine, while `.page .section .card .title` is a selector you will regret. The ampersand is the tool: `&` refers to the parent, `&__title` builds a BEM element, `&:hover` and `&.is-open` add state, and `@at-root` escapes the nesting when you need a selector that is genuinely global. Two limits are worth knowing: a nested selector cannot be used for a media query on its own (the query wraps the block, not the selector), and `@extend` inside a nested block produces a selector list that grows with every use, which is how a small stylesheet becomes a 2MB one.",
    "code": r"""// fine: two levels, & for state
 .card {
   border-radius: 0.5rem;
@@ -114,10 +114,10 @@ h1 { font-size: rem(32); }        // 2rem
 %button-base { padding: 0.5rem 1rem; border-radius: 0.375rem; }
 .btn-primary { @extend %button-base; background: #0f766e; }
 .btn-ghost   { @extend %button-base; background: transparent; }
-// compiles to: .btn-primary, .btn-ghost { padding: ...; }""",
+// compiles to: .btn-primary, .btn-ghost { padding: 8px 16px; border-radius: 6px; }""",
    "lang": "css"},
   {"name": "Partials, modules and @use",
-   "body": "A partial is a file whose name starts with an underscore, which means it is never compiled on its own: _tokens.scss is loaded, tokens.scss would also produce a tokens.css. Modules are how files reference each other now. @use loads a file once, gives it a namespace, and makes its members available as namespace.member, so two files can each define $radius without a collision. @forward re-exports another module's members, which is how a library publishes an index: one entry file that forwards tokens, mixins and components, so a project uses one path. Configuration replaces the old override-the-variable-before-the-import trick: @use with a with() clause passes values in, and it fails loudly if the module was already loaded, which is exactly the bug the old approach hid. @import still works in Dart Sass 1.x and is deprecated, with removal in 3.0, so every new file should use @use.",
+   "body": "A partial is a file whose name starts with an underscore, which tells the compiler it is not an entry point and should not produce its own CSS file. The module system is what replaced `@import`: `@use 'tokens'` loads a file once, namespaces everything inside it (`tokens.$gap`), and makes the dependency graph explicit, while `@import` loaded the same file again in every place that asked and dumped its contents into the global scope. `@forward` re-exports a module, which is how an `_index.scss` turns a directory into one importable thing. Three habits make the switch painless: one `@use` per dependency at the top of the file, no reliance on globals, and configuration through `@use 'theme' with ($brand: #2563eb)` rather than by setting a variable before the import. The failure the old system caused was silent: two files importing the same variables produced duplicate CSS and, worse, two different values for the same name depending on load order.",
    "code": r"""// scss/_tokens.scss
 $brand: #0f766e !default;
 $radius: 0.5rem !default;
@@ -142,7 +142,7 @@ $radius: 0.5rem !default;
 //   ╷ 1 │ @use "tokens";""",
    "lang": "css"},
   {"name": "The build: watch, compile, and where the CSS goes",
-   "body": "The build is one command, and the decisions around it are what keep a project healthy: the entry file, the load paths so @use can find node_modules, the output style, and whether source maps ship. In development you watch and keep maps, so devtools points at the .scss line. In production you compile compressed without maps, and you do it in CI so the artifact is the same one you tested. A VS Code extension that compiles on save is convenient and is not a build: two developers with different extension versions produce different CSS, and CI has no way to reproduce either. The other half of the build is what happens after Sass: autoprefixer for the properties that still need it, and a purge step if the CSS includes a framework you only partly use. Those are separate tools with separate config, and the order matters, because purging before autoprefixing can remove a rule the prefixer would have added.",
+   "body": "Sass is a compiler, so the build is a command, and the command belongs in the project rather than in an editor extension. `sass src/main.scss dist/main.css` is the whole toolchain for most projects; `--watch` recompiles on change, `--style=compressed` produces the production file, `--source-map` produces the map you want in development and not in production. The entry point should be one file that `@use`s the rest, because a directory of partials compiled individually produces a directory of CSS files that each duplicate the shared parts. Two habits prevent the usual confusion: commit the compiled CSS only if something downstream needs it without a build step, and if you do, generate it in CI so it cannot drift from the source; and keep the build in `package.json` or the Makefile, so the version of the compiler is pinned and every machine produces the same bytes.",
    "code": r"""// package.json
 {
   "scripts": {
@@ -160,7 +160,7 @@ npm run css:build
 gzip -c public/css/app.css | wc -c      # bytes over the wire, not on disk""",
    "lang": "bash"},
   {"name": "Math, units, and the calc that broke",
-   "body": "Sass can do arithmetic at compile time, and the syntax changed underneath everyone. Using a slash for division, as in $width / 2, was deprecated in Dart Sass 1.33 and is scheduled for removal, because the slash is also the CSS separator in font shorthand and grid. The replacement is math.div from the built in math module, which is explicit and unambiguous. Units are checked: adding a px to a rem is an error rather than a silent mistake, which is a feature, and multiplying two lengths is also an error because the result would be an area. The interaction with CSS calc is where people get stuck: calc is evaluated by the browser at runtime, so it cannot see a Sass variable, and the value has to be interpolated in with #{$var} or the whole expression has to be done in Sass when both sides are known at compile time. Getting that wrong produces a declaration the browser ignores, with no error anywhere.",
+   "body": "Sass does arithmetic on numbers with compatible units, and it refuses the ones that make no sense: `10px + 2em` is an error, `10px * 2` is 20px, and dividing two lengths gives a unitless number. The slash became a separator in modern Sass, so `font: 16px/1.5` is a shorthand and not a division; use `math.div(16px, 1.5)` or `calc()` when you mean division. `calc()` is different again: Sass does not evaluate it, it passes it to the browser, so the parts inside must be valid CSS, which means Sass variables need interpolation (`calc(100% - #{$gap})`) while CSS custom properties do not. The bug that catches people is a `calc()` that silently produces an invalid value because a Sass operation inside it was evaluated first, or a percentage arithmetic that produced a unit the browser rejects. When a value looks wrong, print the compiled CSS rather than the source, because the source is not what the browser sees.",
    "code": r"""@use "sass:math";
 
 $gap: 16px;
@@ -183,7 +183,7 @@ $sidebar: 240px;
 .layout { width: 100% - $sidebar; }        // 100% - 240px, still invalid: use calc here""",
    "lang": "css"},
   {"name": "Migrating and shipping: deprecations, and not shipping 2MB of CSS",
-   "body": "A codebase written before 2021 is probably using @import and global built in functions, and both are deprecated. The migration is mechanical and there is a tool for it: sass-migrator rewrites @import to @use and @forward, and a second pass handles the division and the global functions, with a dry run first so you can see the diff. Do it module by module rather than all at once, because the failure mode is a variable that was global and is now namespaced, which shows up as an undefined variable at compile time rather than a visual bug. The other half of shipping is size. Sass makes it easy to generate thousands of utility classes, and every one of them is in the file whether the page uses it or not. Compiling only the partials you need, and purging against the templates as a second pass, is the difference between 200KB and 2MB, and the measurement that matters is the gzipped size over the wire.",
+   "body": "Sass deprecates features on a schedule, and the ones that matter now are the global built-in functions (moved to `sass:math`, `sass:color`, `sass:list`, `sass:map`), `@import` (replaced by `@use` and `@forward`), and the slash-as-division syntax. The migration tool automates most of it, but the parts it cannot decide are the ones worth reviewing: a `lighten()` call that becomes `color.adjust()` keeps the same result, while a global variable that becomes a module member changes how it is referenced everywhere. On the shipping side, the compiled file is the product, so measure it: uncompressed bytes, gzipped bytes, and how much of it the page actually uses. The usual causes of a 2MB stylesheet are a framework imported whole, `@extend` chains that duplicate selector lists, every theme variant compiled into one file, and source maps or comments left in production. The fix is rarely a Sass feature: it is importing the parts you use, splitting by route, and letting the bundler drop what nothing references.",
    "code": r"""# see what the migration would do, without writing anything
 npx sass-migrator module --dry-run --migrate-deps scss/app.scss
 
@@ -605,3 +605,130 @@ VIDEOS = {
   "why": "Twenty two minutes on the migration itself: what changes in the files, what breaks, and how to do it incrementally. 44K views, and it is the closest thing to a migration guide in video form.",
  },
 }
+
+PAGE["concepts"].extend([
+ {"name": "Interpolation: putting values inside names",
+  "body": "Interpolation is `#{}`, and it is the one Sass feature that works on names rather than values: a selector, a property name, an at-rule, or a string. `.#{$variant}` builds a class name, `#{$side}` builds `margin-#{$side}`, and `[data-theme='#{$name}']` builds an attribute selector. It is not concatenation: `#{$a}-#{$b}` produces a string, while `$a + $b` on strings produces a quoted string, and the two behave differently when they reach the compiler. Three rules keep it predictable. Inside a quoted string, interpolation removes the quotes from the value it inserts, which is usually what you want for a selector and never what you want for content. In a value position it turns the result into an unquoted string, so `width: #{$a + $b}` may produce `20px30px` rather than a sum, and `calc()` is the place for real arithmetic. And CSS custom properties are not evaluated by Sass, so a Sass value has to be interpolated into them: `--gap: #{$gap};` works, `--gap: $gap;` emits the literal `$gap` and silently does nothing.",
+  "code": r"""// names built from data: a class per variant and per side
+$variants: primary, ghost, danger;
+
+@each $variant in $variants {
+  .btn-#{$variant} {
+    @if $variant == primary { background: #2563eb; color: #fff; }
+    @if $variant == ghost { background: transparent; border: 1px solid #2563eb; }
+    @if $variant == danger { background: #b91c1c; color: #fff; }
+  }
+}
+
+@each $side in top, right, bottom, left {
+  .m-#{$side} { margin-#{$side}: 8px; }
+}
+
+// CSS custom properties are not evaluated by Sass: interpolate the value
+$gap: 12px;
+.card {
+  --gap: #{$gap};          // --gap: 12px
+  padding: var(--gap);
+}
+
+// and the trap: interpolation in a value position is a string, not a number
+// width: #{$a + $b};     -> may emit 20px30px, which the browser drops""",
+  "lang": "css"},
+ {"name": "Colour functions and a palette from one brand colour",
+  "body": "Sass colour functions are how a design system keeps one source of truth for colour, and the modern module changes which ones you should call. `lighten()` and `darken()` still work but are deprecated, and they were always a blunt tool: `lighten($c, 10%)` adds ten percent of the full lightness range, so the same call on a light and a dark colour produces very different results. `color.adjust($c, $lightness: 10%)` does the same thing with the same caveat, while `color.scale($c, $lightness: 20%)` moves twenty percent of the way to the limit, which is what a designer means and what produces a usable ramp. `color.mix($a, $b, 25%)` blends, `color.change()` sets a channel, and `color.channel($c, 'lightness', $space: hsl)` reads one. The accessibility part is not a Sass feature: a hover state that is 10 percent lighter is often not a visible change on a mid-tone, and contrast has to be checked against the background it will sit on, which is why the palette should be a small set of named tokens rather than a function call scattered through components.",
+  "code": r"""@use 'sass:color';
+
+$brand: #2563eb;
+
+// a ramp built by scaling, not by fixed percentages of the whole range
+$brand-100: color.scale($brand, $lightness: 80%);
+$brand-300: color.scale($brand, $lightness: 40%);
+$brand-500: $brand;
+$brand-700: color.scale($brand, $lightness: -25%);
+$brand-900: color.scale($brand, $lightness: -45%);
+
+// hover and active states that stay visible on a mid tone
+.btn {
+  background: $brand-500;
+  &:hover  { background: $brand-700; }
+  &:active { background: $brand-900; }
+  &:disabled { background: color.mix($brand, #9ca3af, 30%); }
+}
+
+// the check that matters is contrast, and it is not a Sass function:
+// $brand-500 on white is about 4.5:1; $brand-300 on white is about 2.4:1 and fails""",
+  "lang": "css"},
+ {"name": "File organisation: the 7-1 pattern and why it still works",
+  "body": "The pattern that has survived is 7-1: seven folders of partials and one entry file that `@use`s them in order. `abstracts` holds variables, functions and mixins with no output of their own. `base` holds resets and element defaults. `layout` holds the page skeleton. `components` holds one file per component. `pages` holds the exceptions. `themes` holds the variable sets for a theme. `vendors` holds third-party CSS you do not edit. The entry file imports them in that order, because order is still the cascade: abstracts first (no output), then base, then layout, then components, then pages and themes. Two things make it work rather than just look tidy. A component file may `@use` abstracts and nothing else, so components cannot depend on each other, which is what stops a stylesheet from becoming a graph. And each folder has an `_index.scss` that `@forward`s its members, so the entry file is seven lines and adding a component touches two files. The failure mode of the alternative, one big file, is not style: it is that nobody can tell what is still used, so nothing is ever deleted.",
+  "code": r"""styles/
+  main.scss                 // the only entry point
+  abstracts/
+    _index.scss             // @forward 'tokens'; @forward 'mixins';
+    _tokens.scss
+    _mixins.scss
+  base/
+    _reset.scss
+    _type.scss
+  layout/
+    _header.scss
+    _grid.scss
+  components/
+    _button.scss
+    _card.scss
+  pages/
+    _home.scss
+  themes/
+    _dark.scss
+  vendors/
+    _normalize.scss
+
+// main.scss, in cascade order, seven lines
+@use 'vendors/normalize';
+@use 'abstracts';
+@use 'base/reset';
+@use 'layout/header';
+@use 'components/button';
+@use 'pages/home';
+@use 'themes/dark';""",
+  "lang": "css"},
+ {"name": "Performance: what actually makes the stylesheet big",
+  "body": "Sass compiles fast; the cost that reaches users is the CSS it produces, and the two numbers that matter are the uncompressed bytes and the gzipped bytes, because the second is what goes over the wire. Four things inflate them. A framework imported whole, when the page uses a fraction of it. `@extend` chains, which rewrite every selector that matches and grow the selector list with each use, sometimes exponentially. Nesting that produces long descendant selectors, which are both larger and slower for the browser to match. And theme or variant loops that compile every combination into one file. The measurement is cheap: compile with `--style=compressed`, measure with `wc -c` and `gzip -c | wc -c`, and check coverage in the browser's coverage panel to see how much of the file the page actually uses. The fixes are structural rather than clever: import only the modules you use, split the entry point per route so a page does not download the checkout styles, keep the shared layer small, and let the bundler drop what nothing references. A 200KB stylesheet that gzips to 30KB is usually fine; a 2MB one that gzips to 200KB is a symptom of something being imported twice or extended into a corner.",
+  "code": r"""# the numbers that decide, in the order that matters
+sass src/main.scss dist/main.css --style=compressed --no-source-map
+wc -c dist/main.css                  # 184213 bytes
+ gzip -c dist/main.css | wc -c       # 24180 bytes over the wire
+
+# where the bytes went: the largest rules by selector count
+# @extend chains: 1 rule, 1,842 selectors
+# vendor framework imported whole: 96 KB
+# every theme compiled into one file: 41 KB
+
+# the split that fixes the first-load problem
+sass src/main.scss dist/main.css --style=compressed      # shared layer
+sass src/pages/checkout.scss dist/checkout.css --style=compressed
+# and the page loads its own file in addition to the shared one""",
+  "lang": "bash"},
+ {"name": "Stylelint: the rules that catch what Sass allows",
+  "body": "Sass is permissive: it will happily compile six levels of nesting, an unknown function, a misspelled variable that becomes a literal string, and a colour written five different ways. Stylelint is the tool that turns those into errors before the CSS ships. The rules worth turning on are the ones that catch a real problem rather than a preference: `no-descending-specificity` (a later rule that is less specific than an earlier one and will silently lose), `max-nesting-depth`, `selector-class-pattern` to enforce one naming convention, `color-no-invalid-hex`, `scss/at-rule-no-unknown` for a typo in a directive, `scss/no-duplicate-dollar-variables`, and `declaration-block-no-duplicate-properties`. The configuration lives in the repository, the check runs in CI and in a pre-commit hook, and `--fix` handles the formatting rules automatically so the review is about the rules that need a person. The value is not style: a lint rule that bans descending specificity catches the class of bug where a component's styles are overridden by a page's styles and nobody can see why, and that bug otherwise takes an afternoon to find in a browser.",
+  "code": r"""// .stylelintrc.json
+{
+  "extends": ["stylelint-config-standard", "stylelint-config-standard-scss"],
+  "rules": {
+    "max-nesting-depth": 3,
+    "no-descending-specificity": true,
+    "selector-class-pattern": "^[a-z][a-z0-9]*(-[a-z0-9]+)*(__[a-z0-9-]+)?(--[a-z0-9-]+)?$",
+    "color-no-invalid-hex": true,
+    "scss/at-rule-no-unknown": true,
+    "scss/no-duplicate-dollar-variables": true,
+    "declaration-block-no-duplicate-properties": true
+  }
+}
+
+// package.json
+// "lint:css": "stylelint 'src/**/*.scss' --max-warnings 0"
+// "lint:css:fix": "stylelint 'src/**/*.scss' --fix"
+
+// and the rule that fires on the code you were about to merge:
+// 12:5  error  Expected selector ".card .title" to come before ".card.is-open .title"  no-descending-specificity""",
+  "lang": "css"}
+])
