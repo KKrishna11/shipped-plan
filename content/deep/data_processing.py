@@ -140,6 +140,265 @@ spark.read.parquet("s3://lake/events/").groupBy("ds").sum("amount").count()
 # under ~50 GB after filtering -> single machine
 # above that, or concurrent users -> distributed, and measure cost per run''',
    "lang": "python"},
+        {'name': 'Idempotent writes: the only retry that is safe',
+         'body': 'A job that fails at 80% will be retried, and a retry that appends duplicates the 80% that succeeded. Two shapes fix it. A merge keys on the business key and updates or inserts, so running it twice lands the same rows. A partition overwrite replaces only the partitions the run touched, which makes a backfill of one day safe and a full-table overwrite a mistake, because it deletes every other day the job did not produce. Both depend on the same precondition: the run is deterministic, so the same input produces the same rows. A job that reads `now()` or a random shard into its output cannot be replayed, and that is the first thing to remove when a pipeline starts producing doubles.',
+         'code': '''from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("merge-orders").getOrCreate()
+
+# only the partitions this run writes get replaced, not the whole table
+spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+
+incoming = spark.table("staging.orders_clean")
+incoming.createOrReplaceTempView("incoming")
+
+spark.sql(
+    "MERGE INTO mart.orders AS t "
+    "USING incoming AS s "
+    "  ON t.order_id = s.order_id "
+    "WHEN MATCHED AND s.updated_at > t.updated_at THEN UPDATE SET * "
+    "WHEN NOT MATCHED THEN INSERT *"
+)
+
+# without MERGE: overwrite the partitions in the frame, one directory at a time
+(incoming.write
+    .mode("overwrite")
+    .partitionBy("event_date")
+    .parquet("s3://lake/mart/orders"))''', 'lang': 'python'},
+        {'name': 'Checkpoints, offsets, and what exactly-once actually covers',
+         'body': 'A streaming query writes two things: its output, and a checkpoint that holds the input offsets it has consumed plus any state. On restart it reads the checkpoint and resumes from the committed offset, which is what makes the job recoverable. What it does not make it is exactly-once by itself. The common guarantee is at-least-once: a batch is reprocessed after a crash, so the sink sees the same rows twice unless the write is idempotent, or the sink is transactional and takes part in the commit. That is why the checkpoint location is per query and versioned with the code: changing the query in a way that invalidates the checkpoint means a new location and a planned backfill, not a deletion of the old one.',
+         'code': '''from pyspark.sql import SparkSession, functions as F
+
+spark = SparkSession.builder.appName("orders-by-minute").getOrCreate()
+
+events = (spark.readStream
+    .format("kafka")
+    .option("kafka.bootstrap.servers", "broker:9092")
+    .option("subscribe", "orders")
+    .load())
+
+counts = (events
+    .select(F.from_json(F.col("value").cast("string"), "order_id STRING, ts TIMESTAMP").alias("e"))
+    .select("e.order_id", "e.ts")
+    .withWatermark("ts", "10 minutes")
+    .groupBy(F.window("ts", "1 minute"))
+    .count())
+
+query = (counts.writeStream
+    .format("parquet")
+    .option("path", "s3://lake/mart/orders_by_minute")
+    .option("checkpointLocation", "s3://lake/_ckpt/orders_by_minute_v3")
+    .outputMode("append")
+    .trigger(processingTime="1 minute")
+    .start())
+
+query.awaitTermination()
+
+# the checkpoint holds: input offsets, the state store, and the commit log.
+# reprocessing after a crash is why the sink has to be idempotent:
+# a merge on (window_start, order_id) or a partition overwrite, not an append.''', 'lang': 'python'},
+        {'name': 'Watermarks and late data: the window has to close eventually',
+         'body': 'Event time is when the thing happened; processing time is when the job saw it. They differ whenever a producer is slow, a phone was offline, or a queue backed up, and a windowed aggregation has to decide how long to wait. A watermark is that decision: the engine tracks the maximum event time seen and treats anything older than the watermark as too late, dropping it or routing it aside. Without one, state for open windows grows forever, because the engine cannot know that no more rows for an hour are coming. With one, a window closes after the watermark passes its end plus the allowed lateness, and `append` output emits only closed windows while `update` emits every change. The number is a product decision: too short and late data disappears, too long and the state and the latency grow.',
+         'code': '''from pyspark.sql import SparkSession, functions as F
+
+spark = SparkSession.builder.appName("clicks").getOrCreate()
+
+clicks = (spark.readStream
+    .format("kafka")
+    .option("kafka.bootstrap.servers", "broker:9092")
+    .option("subscribe", "clicks")
+    .load()
+    .select(F.from_json(F.col("value").cast("string"), "user_id STRING, ts TIMESTAMP").alias("c"))
+    .select("c.user_id", "c.ts"))
+
+counts = (clicks
+    .withWatermark("ts", "10 minutes")          # anything older is too late
+    .groupBy(F.window("ts", "5 minutes"), "user_id")
+    .count())
+
+(counts.writeStream
+    .format("parquet")
+    .option("path", "s3://lake/mart/clicks_5m")
+    .option("checkpointLocation", "s3://lake/_ckpt/clicks_5m")
+    .outputMode("append")                        # only windows the watermark closed
+    .start())
+
+# the late rows are not lost silently if you keep them: a second query reads the
+# same stream, filters the wrong side of the watermark and writes a late-arrivals
+# table, so the size of the problem is a number rather than a suspicion.''', 'lang': 'python'},
+        {'name': 'Dedupe and change data capture: keep the last version of each key',
+         'body': 'Raw streams repeat, because producers retry and queues deliver twice. Deduplication is a window function over the key, ordered by the sequence or the update time, keeping the first row and dropping the rest; in a stream the same thing is done against state, bounded by a watermark, or the state grows without limit. Change data capture adds a third case: a row arrives as insert, update or delete, so the pipeline has to collapse the history to the current state per key and treat deletes as tombstones, which a merge applies as a delete rather than as a row with a null. Ordering is the part that goes wrong: two updates with the same timestamp need a tiebreaker, and the source sequence number is the only trustworthy one.',
+         'code': '''from pyspark.sql import SparkSession, functions as F
+from pyspark.sql.window import Window
+
+spark = SparkSession.builder.appName("cdc-collapse").getOrCreate()
+
+raw = spark.table("staging.orders_cdc")     # order_id, op, updated_at, sequence, payload
+
+# the last event per key wins: sequence breaks ties that updated_at cannot
+latest = (raw
+    .withColumn("rn", F.row_number().over(
+        Window.partitionBy("order_id").orderBy(F.col("sequence").desc())))
+    .filter(F.col("rn") == 1)
+    .drop("rn"))
+
+deletes = latest.filter(F.col("op") == "delete").select("order_id")
+upserts = (latest
+    .filter(F.col("op").isin("insert", "update"))
+    .select("order_id", "updated_at", "payload"))
+
+upserts.createOrReplaceTempView("upserts")
+deletes.createOrReplaceTempView("deletes")
+
+spark.sql(
+    "MERGE INTO mart.orders AS t USING upserts AS s ON t.order_id = s.order_id "
+    "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+)
+
+# a delete is a delete, not a row with nulls: the tombstone carries the key only
+spark.sql("DELETE FROM mart.orders WHERE order_id IN (SELECT order_id FROM deletes)")''', 'lang': 'python'},
+        {'name': 'Data quality gates: reject rows, count them, and fail loudly',
+         'body': 'A processing job is the last place a bad row can be stopped before it reaches a report. The shape that works is one pass that evaluates every rule into a boolean, splits the frame into good and quarantined rows, writes both, and then decides whether to fail. Failing on any bad row makes the job brittle, because one null in a million is normal. Passing everything makes the number invisible. So the gate is a rate: a reject ratio under a threshold logs and continues, over the threshold raises and stops the downstream, and the quarantined rows keep the reason they were rejected so the fix is a query rather than an investigation. Schema enforcement belongs at the same boundary, before any transformation has a chance to coerce a string into a wrong number.',
+         'code': '''from pyspark.sql import SparkSession, functions as F
+
+spark = SparkSession.builder.appName("quality-gate").getOrCreate()
+raw = spark.table("staging.orders_raw")
+
+rules = {
+    "order_id_present": F.col("order_id").isNotNull(),
+    "amount_positive": F.col("amount") > 0,
+    "currency_known": F.col("currency").isin("INR", "USD", "EUR"),
+    "event_time_parsed": F.col("event_ts").isNotNull(),
+}
+
+valid = None
+for cond in rules.values():
+    valid = cond if valid is None else (valid & cond)
+
+checked = raw.withColumn("_valid", valid)
+good = checked.filter(F.col("_valid")).drop("_valid")
+bad = (checked.filter(~F.col("_valid"))
+       .withColumn("_rejected_at", F.current_timestamp())
+       .withColumn("_reason", F.concat_ws(",", *[
+           F.when(~cond, F.lit(name)) for name, cond in rules.items()])))
+
+bad.write.mode("overwrite").parquet("s3://lake/quarantine/orders")
+good.write.mode("overwrite").parquet("s3://lake/staging/orders_clean")
+
+total, rejected = checked.count(), bad.count()
+if total and rejected / total > 0.01:            # 1% is the gate, not a guess
+    raise RuntimeError("reject rate %.2f%% above the 1%% gate" % (100.0 * rejected / total))''', 'lang': 'python'},
+        {'name': 'UDFs: what the Python boundary costs, and the Arrow way out',
+         'body': 'A native function runs inside the JVM, on the column, with no serialisation. A Python UDF runs once per row and every row crosses from the JVM to a Python worker and back, which is why the same expression can be ten times slower as a UDF and why the optimizer cannot see inside it. So the order of preference is native functions, then an Arrow-backed pandas UDF that works on a batch of rows through Arrow, then a plain UDF only when nothing else expresses the logic. The other cost is correctness: a UDF that returns None for a bad value turns a data error into a silent null, and a UDF that is not deterministic makes a retry produce different rows.',
+         'code': '''import pandas as pd
+from pyspark.sql import SparkSession, functions as F
+from pyspark.sql.types import StringType
+
+spark = SparkSession.builder.appName("normalise").getOrCreate()
+df = spark.table("staging.addresses")
+
+# 1. native: inside the JVM, visible to the optimizer, vectorised
+native = df.withColumn("city", F.upper(F.trim(F.col("city"))))
+
+# 2. plain Python UDF: one pickle per row across the JVM boundary
+@F.udf(StringType())
+def normalise_row(value):
+    return value.strip().title() if value else None
+
+slow = df.withColumn("city", normalise_row(F.col("city")))
+
+# 3. Arrow-backed pandas UDF: the same work on a batch, no per-row pickle
+@F.pandas_udf(StringType())
+def normalise_batch(values: pd.Series) -> pd.Series:
+    return values.str.strip().str.title()
+
+fast = df.withColumn("city", normalise_batch(F.col("city")))
+
+# spark.sql.execution.arrow.pyspark.enabled is on by default in current Spark;
+# check the plan and the task time rather than assuming which one wins.''', 'lang': 'python'},
+        {'name': 'Memory, spill and the settings that decide whether a job finishes',
+         'body': 'An executor has one heap split between execution and storage, and when a task needs more than its share it spills to disk, which is slow but not fatal until the spill is the whole job. Three things cause it: partitions too large after a filter, a join with a table that is too big to broadcast but small enough to be skewed, and a cache that holds more than the heap. The settings that matter are the shuffle partition count, which is a fixed number by default regardless of data size, the broadcast threshold, and adaptive query execution, which coalesces small partitions after a stage and can split a skewed one. Reading the Spark UI for spill, GC time and task-size distribution is the diagnosis; guessing at executor memory is not.',
+         'code': '''from pyspark.sql import SparkSession, functions as F
+
+spark = (SparkSession.builder
+    .config("spark.sql.adaptive.enabled", "true")
+    .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
+    .config("spark.sql.adaptive.skewJoin.enabled", "true")
+    .config("spark.sql.autoBroadcastJoinThreshold", str(64 * 1024 * 1024))
+    .config("spark.memory.fraction", "0.6")          # execution + storage share
+    .getOrCreate())
+
+df = spark.table("staging.events").filter(F.col("event_date") == "2026-03-01")
+
+# the default shuffle partition count is fixed, not derived from the data:
+# 200 partitions of 40 MB each is fine, 200 partitions of 4 GB each spill
+sized = df.repartition(400, "customer_id")
+
+sized.groupBy("customer_id").count().explain(mode="cost")
+
+# before changing memory: read the stage in the UI for
+#   spill (memory) / spill (disk), GC time, and the max vs median task size
+# a 20x spread between median and max task is skew, not a memory problem''', 'lang': 'python'},
+        {'name': 'Modelling the output: star schema, SCD2 and aggregates that answer the question',
+         'body': 'Processing produces tables someone queries, so the shape of the output is part of the job. Facts are events with keys and measures, dimensions are the things you filter by, and a star schema keeps the joins one hop deep, which is what makes a warehouse query fast and a BI tool usable. Slowly changing dimensions are the case that trips people: when a customer changes tier, the fact rows written last month must still join to the tier they had then, which means a type 2 dimension with a validity range and a current flag, and a merge that closes the old row and inserts the new one rather than overwriting it. Aggregates are the other half: a daily rollup computed once is cheaper than the same group by run by twenty dashboards, provided the rollup is documented as the source.',
+         'code': '''-- dim.customer: one row per version, plus one current row per customer
+CREATE TABLE dim.customer (
+  customer_key   BIGINT,
+  customer_id    BIGINT,
+  email          STRING,
+  tier           STRING,
+  valid_from     DATE,
+  valid_to       DATE,
+  is_current     BOOLEAN
+);
+
+-- close the version that changed, then insert the new one, in one transaction
+UPDATE dim.customer
+   SET valid_to = current_date(), is_current = false
+ WHERE customer_id IN (SELECT customer_id FROM staging.customer_changes)
+   AND is_current = true;
+
+INSERT INTO dim.customer
+SELECT monotonically_increasing_id(), customer_id, email, tier,
+       current_date(), DATE '9999-12-31', true
+  FROM staging.customer_changes;
+
+-- facts join on the version that was current when the event happened
+SELECT f.order_id, f.amount, d.tier
+  FROM fact.orders f
+  JOIN dim.customer d
+    ON d.customer_id = f.customer_id
+   AND f.order_ts::date BETWEEN d.valid_from AND d.valid_to;''', 'lang': 'sql'},
+        {'name': 'Testing a transformation without a cluster',
+         'body': 'A transformation is a function from frames to frames, which makes it testable like any function if the function takes the frame as an argument instead of reaching for a session-level table. Build the frame in the test from a list of rows, run the same function the job runs, and assert on the collected rows; a local Spark session does that in seconds. What to assert: the rows, the schema, and the count of rejected rows, because the failure that hurts is the one that silently drops data rather than the one that raises. Keep one golden file per interesting input for the wide transformations where a hand-written expectation is unreadable, and test the merge separately against a real table, since a fake proves the logic and not the SQL.',
+         'code': '''# jobs/clean.py
+from pyspark.sql import functions as F
+
+def clean_orders(df):
+    return (df
+        .filter(F.col("amount") > 0)
+        .filter(F.col("order_id").isNotNull())
+        .withColumn("amount", F.round("amount", 2))
+        .select("order_id", "customer_id", "amount", "event_date"))
+
+# tests/test_clean.py
+import pytest
+from pyspark.sql import SparkSession
+from jobs.clean import clean_orders
+
+@pytest.fixture(scope="session")
+def spark():
+    return SparkSession.builder.master("local[2]").appName("tests").getOrCreate()
+
+def test_drops_negative_and_null_keys(spark):
+    raw = spark.createDataFrame(
+        [(1, 10, 10.004), (2, 20, -5.0), (None, 30, 3.0)],
+        "order_id long, customer_id long, amount double",
+    )
+    out = clean_orders(raw)
+    assert [r.order_id for r in out.collect()] == [1]
+    assert out.first().amount == 10.0
+    assert out.schema["event_date"].dataType.typeName() == "date" ''', 'lang': 'python'},
  ],
  "worked": [
   {"title": "The four hour job that became twenty minutes",
@@ -167,9 +426,16 @@ df = events.join(broadcast(dim_product), "product_id")   # 2M rows, ~80 MB compr
 df = pre.join(broadcast(dim_product), "product_id").groupBy("ds", "category").sum("sum(amount)")''',
      "lang": "python"},
     {"text": "Check the output layout, because a job that writes 12,000 tiny files moves the cost to the next reader.",
-     "code": r'''df.repartition("ds").write.mode("overwrite").partitionBy("ds").parquet("s3://gold/agg/")
--- files per partition after the write: 24, average 180 MB
--- before: 12,000 files, average 400 KB, and the next query spent 6 minutes listing''',
+     "code": '''from pyspark.sql import SparkSession
+
+spark = SparkSession.builder.appName("gold-agg").getOrCreate()
+df = spark.table("gold.agg_events")
+
+# one file per partition instead of 12,000 tiny ones
+df.repartition("ds").write.mode("overwrite").partitionBy("ds").parquet("s3://gold/agg/")
+
+# files per partition after the write: 24, average 180 MB
+# before: 12,000 files, average 400 KB, and the next query spent 6 minutes listing''',
      "lang": "python"}],
    "final": "A filter and an aggregate moved before the join, a broadcast dimension, and an output written at a sane file size: four hours to twenty minutes, on the same cluster."},
   {"title": "The job where one task ran for three hours",
@@ -235,9 +501,19 @@ q = agg.writeStream.foreachBatch(upsert).option("checkpointLocation", "s3://cp/a
 # documented decision: 0.3 percent of events, measured over a week''',
      "lang": "python"},
     {"text": "Test the restart on purpose, because a streaming job's failure mode is a restart.",
-     "code": r'''# kill the job mid batch, restart, then compare the window totals against
-# a batch recomputation of the same hour from the raw events
-select window_start, sum(count) from gold.events_5m where window_start >= '...' group by 1;''',
+     "code": '''SELECT window_start, SUM(count) AS streamed
+  FROM gold.events_5m
+ WHERE window_start >= TIMESTAMP '2026-03-01 09:00:00'
+ GROUP BY window_start
+ ORDER BY window_start;
+
+-- and the batch recomputation of the same hour from raw events
+SELECT date_trunc('minute', ts) AS window_start, COUNT(*) AS batch
+  FROM raw.events
+ WHERE ts >= TIMESTAMP '2026-03-01 09:00:00'
+   AND ts <  TIMESTAMP '2026-03-01 10:00:00'
+ GROUP BY 1
+ ORDER BY 1;''',
      "lang": "sql"}],
    "final": "A non transactional sink replaced with a transactional one, a merge on the window key, a declared lateness, and a restart test that compares against a batch recomputation."},
   {"title": "The small files problem that made a fast query slow",
@@ -313,6 +589,24 @@ df.repartition(n)''',
    "a": "From what the consumer does with the result. If a person reads it in the morning, batch. If a system reacts within minutes, micro-batch. If a system reacts within seconds and the cost of being late is measured in money or safety, streaming, and then the operational cost is justified. The question I ask is what the consumer does differently if the number is five minutes old rather than five hours old. If the answer is nothing, streaming is a bill and an on call rotation for no benefit. And whichever I choose, I write the freshness promise down, because that is what the checks enforce."},
   {"q": "Design the processing layer for clickstream data that feeds both a real time fraud check and a daily report.",
    "a": "One ingestion path, two consumers. Land raw events in a transactional table from a streaming job, partitioned by day, with a watermark of a few minutes so late events have a defined fate. The fraud check reads the stream directly with a short window and low latency, because it cannot wait for a table. The daily report is a batch job over the landed table, which is cheap, rerunnable, and can be rebuilt for any past day. The two share the raw layer, so a discrepancy is a bug in one of the two computations rather than a difference in data. Then checks on both: freshness and volume per hour for the stream, count and control total per day for the batch, and a comparison between the two on yesterday's totals."},
+        {'q': 'A job fails at 80% and the retry appends duplicates. What do you change?',
+         'a': 'Make the write idempotent: a merge on the business key, or a partition overwrite that replaces only the partitions the run produces. Then make the run deterministic, because a merge cannot fix a job that invents a new timestamp or a random id on every attempt. The append itself is the bug, not the retry.'},
+        {'q': 'What does a streaming checkpoint actually store, and does it give you exactly-once?',
+         'a': 'The input offsets it has committed, the state store, and the commit log for the batches. On restart the query resumes from the committed offset, which gives recoverability. Exactly-once needs the sink to be idempotent or transactional as well; without that the guarantee is at-least-once and a crash reprocesses a batch.'},
+        {'q': 'Why does a windowed aggregation need a watermark?',
+         'a': "Because without one the engine cannot know that no more events for a window will arrive, so the window stays open and its state grows without limit. The watermark is the lateness bound: once the maximum event time passes a window's end plus the allowed lateness, the window closes and can be emitted or dropped."},
+        {'q': 'Two updates for the same order arrive with the same timestamp. How do you decide which wins?',
+         'a': 'With a tiebreaker from the source: a sequence number, a log offset or a version. Ordering by the timestamp alone is not deterministic, so two runs can produce different results and the retry stops being idempotent. The row_number over the key ordered by sequence descending is the shape.'},
+        {'q': 'How do you stop a bad row from reaching a dashboard without making the job fail on every null?',
+         'a': 'Evaluate the rules into a boolean, split good and quarantined rows, write both with the rejection reason, and gate on the reject rate rather than on any single row. A rate under the threshold logs and continues; over the threshold raises and stops the downstream. The quarantine table is what makes the problem fixable.'},
+        {'q': 'A Python UDF makes the job four times slower. Why, and what replaces it?',
+         'a': 'Each row is serialised across the JVM to a Python worker and back, and the optimizer cannot see through the function. Native column functions run in the JVM and are vectorised; a pandas UDF with Arrow moves data a batch at a time and is usually the fastest option when the logic genuinely needs Python.'},
+        {'q': 'The job spills to disk for hours. What do you look at first?',
+         'a': 'The stage in the Spark UI: spill memory and disk, GC time, and the spread between median and maximum task size. A wide spread is skew, not memory, and no amount of executor memory fixes it. If the partitions are simply too large after a filter, repartition or let adaptive execution coalesce them; if a broadcast is too big, raise the threshold deliberately rather than by accident.'},
+        {'q': 'A customer changes tier. Why can the fact table not just join to the current customer row?',
+         'a': "Because last quarter's orders would then be attributed to the new tier, so every historical report changes when a customer moves. A type 2 dimension keeps one row per version with a validity range, the fact joins on the version that was current at the event time, and the merge closes the old version instead of overwriting it."},
+        {'q': 'How do you test a Spark transformation without a cluster?',
+         'a': 'Write the transformation as a function that takes a frame and returns a frame, build the input from a list of rows in a local session, and assert on the collected rows, the schema and the rejected count. Keep a golden file for wide transformations and test the merge against a real table, because a fake proves the logic, not the SQL.'},
  ],
  "practice": [
   {"task": "Take a slow job and make it fast by changing the plan rather than the cluster: move a filter, broadcast a dimension, and prove the output is identical.",
