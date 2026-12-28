@@ -51,3 +51,12 @@ s("fine-tuning-lora-and-qlora",
   "A low-rank update to a few projections captures most of what full fine-tuning buys, and 4-bit bases make it fit on one GPU. Adapters are small enough to keep one per tenant.",
   "A LoRA adapter that beats your prompt baseline on a held-out set, with the dataset, the eval numbers and the refusal behaviour still intact.",
   "The failures are fine-tuning to add facts, template drift between training and serving, evaluating on the training data, and shipping without a baseline to compare against.")
+
+s("multimodal-llms",
+  "How images become tokens, resolution and cost per image, document reading versus OCR pipelines, schema-constrained extraction, grounding boxes, audio and transcription, and evaluating vision output per field.",
+  "Half the evidence in an Indian support inbox is a photo. Multimodal models read it, and the engineering is in resolution, validation and the human path for the uncertain cases.",
+  [("OpenAI vision guide", "https://platform.openai.com/docs/guides/vision"),
+   ("Anthropic vision docs", "https://docs.anthropic.com/en/docs/build-with-claude/vision")],
+  "An image is patches turned into tokens, so resolution is a cost decision. Models read text well and arithmetic badly, which decides what you let them decide.",
+  "A damage-claim pipeline that reads a WhatsApp photo into a typed claim, auto-decides the clear cases and sends the rest to a human with the crop.",
+  "The failures are full-resolution photos on every call, trusting a model-read total, assuming clean-scan OCR quality, and no human path for the confident wrong answer.")
