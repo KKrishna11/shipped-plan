@@ -60,3 +60,12 @@ s("multimodal-llms",
   "An image is patches turned into tokens, so resolution is a cost decision. Models read text well and arithmetic badly, which decides what you let them decide.",
   "A damage-claim pipeline that reads a WhatsApp photo into a typed claim, auto-decides the clear cases and sends the rest to a human with the crop.",
   "The failures are full-resolution photos on every call, trusting a model-read total, assuming clean-scan OCR quality, and no human path for the confident wrong answer.")
+
+s("model-selection-and-inference-optimization",
+  "Choosing on your own eval set, the six selection axes, cost per thousand at a latency budget, cascades, batching and continuous batching, quantisation with a quality check, prefix and result caching, speculative decoding and distillation.",
+  "Every rupee of an LLM bill and every 100ms of latency comes from a decision on this page, and both are decided by arithmetic on your own traffic.",
+  [("vLLM docs", "https://docs.vllm.ai/"),
+   ("AWQ paper", "https://arxiv.org/abs/2306.00978")],
+  "Pick the cheapest model that clears your bar, then buy throughput with batching and caching. The tail is what users feel, so p95 is the number to hold.",
+  "A table of three models on your own eval set with accuracy, p95 and cost per thousand, and a cascade that beats picking one.",
+  "The failures are choosing on a leaderboard, optimising the average while the tail explodes, quantising without a per-field check, and a semantic cache answering somebody else question.")
