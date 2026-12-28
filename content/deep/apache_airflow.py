@@ -18,98 +18,465 @@ PAGE = {
  },
  "concepts": [
   {"name": "DAGs, tasks and the scheduler",
-   "body": "A DAG has a schedule, a start date and a set of tasks. The scheduler parses the file, computes the schedule intervals since the start date, and creates a DAG run per interval with task instances inside it. Each task instance moves through states: scheduled, queued, running, success or failed. The scheduler is a loop, not a daemon that remembers: everything it knows lives in the metadata database, which is why the database is the piece that hurts first when the deployment grows.",
-   "code": r'''from airflow import DAG
+   "body": "A DAG is a Python file that declares a schedule, a start date and a graph of tasks. The scheduler parses that file on a loop, works out which schedule intervals have elapsed, and creates a DAG run for each one with a task instance per task inside it. A task instance moves through states: none, scheduled, queued, running, success, failed, up_for_retry, skipped. Nothing about the DAG lives in the scheduler's memory. The graph, the runs, the states and the retry counts are all rows in the metadata database, which is why the database is the component that hurts first when an installation grows. The scheduler decides what is eligible and hands task instances to the executor, which is a separate process or set of processes that actually run them. That split explains most operational behaviour: a task can sit in queued for minutes with no worker free, and a DAG file with a slow import makes every DAG in the deployment slower to appear, because parsing happens before anything is scheduled.",
+   "code": r'''from datetime import datetime, timedelta
+from airflow import DAG
 from airflow.operators.python import PythonOperator
-from datetime import datetime
 
-with DAG(dag_id="nightly_report", start_date=datetime(2026, 1, 1),
-         schedule="0 2 * * *", catchup=False, max_active_runs=1,
-         default_args={"retries": 2, "retry_delay": 300}) as dag:
-    load = PythonOperator(task_id="load", python_callable=load_files)
-    build = PythonOperator(task_id="build", python_callable=build_report)''',
+def build_report(ds, **_):
+    print(f"building the report for {ds}")
+
+with DAG(
+    dag_id="nightly_report",
+    start_date=datetime(2026, 1, 1),
+    schedule="0 2 * * *",              # 02:00 every day
+    catchup=False,                     # do not create runs for all of 2026 on day one
+    max_active_runs=1,                 # two runs of the same DAG would fight over the output
+    default_args={"retries": 2, "retry_delay": timedelta(minutes=5)},
+    tags=["reporting"],
+) as dag:
+    build = PythonOperator(task_id="build", python_callable=build_report)
+''',
    "lang": "python"},
   {"name": "Operators, hooks and providers",
-   "body": "An operator is a task template; a hook is the connection layer it uses. Providers are the packages that ship operators and hooks for a system: Postgres, S3, Snowflake, dbt, Kubernetes. The important judgement is how much logic goes in the operator. A PythonOperator that calls a function which does the work is fine. A PythonOperator that contains four hundred lines of transformation is a pipeline whose logic cannot be tested without the scheduler, and whose failures are invisible in the grid.",
-   "code": r'''# thin task: the work is in a testable function, imported
-from pipelines.transforms import build_report
+   "body": "An operator is a task template: it knows how to do one kind of thing and takes arguments that describe which. A hook is the connection layer underneath it, holding the client, the credentials and the retry behaviour for one system. Providers are the separately versioned packages that ship operators and hooks for Postgres, S3, Snowflake, dbt, Kubernetes and everything else, which is why provider versions move independently of the Airflow version and why an upgrade is two decisions, not one. The judgement that matters is how much logic goes inside the operator. A PythonOperator that calls a function is fine. A PythonOperator containing four hundred lines of transformation is a pipeline nobody can test without a scheduler, whose failures show up as one red box with a stack trace. Keep the work in an importable module, test it with plain pytest, and let the operator be the two lines that pass it a date and a connection. Write a custom operator only when the same wrapper is repeated across DAGs.",
+   "code": r'''from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.providers.amazon.aws.operators.s3 import S3CreateObjectOperator
+from airflow.providers.amazon.aws.hooks.s3 import S3Hook
+from pipelines.transforms import build_report      # importable, testable with pytest
+from datetime import datetime
 
-build = PythonOperator(task_id="build", python_callable=build_report,
-                       op_kwargs={"ds": "{{ ds }}"})
+def upload(ds, **_):
+    body = build_report(ds).to_csv(index=False)
+    S3Hook(aws_conn_id="aws_default").load_string(
+        string_data=body, key=f"reports/{ds}.csv", bucket_name="acme-reports", replace=True)
 
-# provider operator: the integration is the provider's job
-from airflow.providers.snowflake.operators.snowflake import SnowflakeOperator
-run_model = SnowflakeOperator(task_id="run_model", snowflake_conn_id="snowflake",
-                              sql="call transform_daily('{{ ds }}')")''',
+with DAG(dag_id="report", start_date=datetime(2026, 1, 1), schedule="@daily",
+         catchup=False) as dag:
+    build = PythonOperator(task_id="build_and_upload", python_callable=upload,
+                           op_kwargs={"ds": "{{ ds }}"})
+    marker = S3CreateObjectOperator(task_id="marker", s3_bucket="acme-reports",
+                                    s3_key="reports/{{ ds }}/_SUCCESS",
+                                    data="ok", aws_conn_id="aws_default")
+    build >> marker
+''',
    "lang": "python"},
   {"name": "Task dependencies and the graph",
-   "body": "Dependencies are declared with the bitshift operators or with set_upstream and set_downstream, and they define what may run in parallel and what must wait. The graph is also a diagnostic tool: a fan-out from one task to ten means ten parallel tasks competing for worker slots, and a long chain means latency that a single wide task would avoid. Task groups keep a large graph readable, and dynamic task mapping lets one task expand into many at runtime, which is the right way to process a variable list of files instead of looping inside one task.",
-   "code": r'''load_a >> build
-load_b >> build
-load_c >> build
-build >> publish
+   "body": "Dependencies are declared with the bitshift operators or with set_upstream and set_downstream, and they decide what may run at once and what has to wait. The graph is also a diagnostic. A fan-out from one task to ten means ten tasks competing for executor slots at the same second, which is fine on a Kubernetes executor and a queue on a small Celery one. A long chain of short tasks spends more time in the scheduler than in the work, so three sequential steps in one task is often faster than three tasks. Task groups keep a wide graph readable without changing what runs. Two rules prevent most surprises. A join task does not run unless every upstream succeeded, so a join after an optional branch needs trigger_rule set explicitly. And dynamic task mapping exists for a list whose length is only known at run time, which is the right answer to a loop over files instead of a Python for-loop inside one task that hides its progress.",
+   "code": r'''from airflow import DAG
+from airflow.decorators import task
+from airflow.operators.empty import EmptyOperator
+from airflow.utils.task_group import TaskGroup
+from airflow.utils.trigger_rule import TriggerRule
+from datetime import datetime
 
-# or, for a variable list of files discovered at runtime
-@task
-def files(): return list_files("s3://bucket/in/{{ ds }}/")
+with DAG(dag_id="ingest", start_date=datetime(2026, 1, 1), schedule="@daily") as dag:
+    start = EmptyOperator(task_id="start")
+    with TaskGroup("sources") as sources:              # three in parallel, one box in the UI
+        a = EmptyOperator(task_id="crm")
+        b = EmptyOperator(task_id="billing")
+        c = EmptyOperator(task_id="events")
 
-@task
-def load(path): ...
+    @task
+    def load(path: str) -> str:
+        return path
 
-load.expand(path=files())    # one task instance per file''',
+    files = ["a.csv", "b.csv", "c.csv"]
+    loaded = load.expand(path=files)                   # one task instance per file
+
+    join = EmptyOperator(task_id="join",
+                         trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS)
+    start >> sources >> loaded >> join
+''',
    "lang": "python"},
   {"name": "Idempotency and the execution date",
-   "body": "Airflow hands every task a logical date, exposed as the ds template and the data interval, and the pipeline is supposed to be a function of it: running the same interval twice produces the same result. That is what makes a backfill possible and what makes a retry safe. Pipelines that append to a table, that read the current time instead of the interval, or that write to a path without the date in it are not idempotent, and their first backfill doubles the data. Write by partition, overwrite the partition you are processing, and never use now() where the interval belongs.",
-   "code": r'''# idempotent: the interval decides what is written, and the write replaces it
+   "body": "Airflow gives every task a logical date and a data interval, exposed as templates like ds and data_interval_start, and the pipeline is supposed to be a function of them: the same interval run twice produces the same rows. That property is what makes a retry safe and a backfill possible. Pipelines that append to a table, that read the wall clock, or that write to a path without the date in it are not idempotent, and their first backfill doubles the data in a way nobody notices until a revenue number looks strange. The habit that fixes it is to write by partition and overwrite the partition you are processing, so a rerun replaces rather than adds. Never use now() where the interval belongs, and never derive the window from today's date, because a backfill of March would then read December. Late arriving data is the second half of the problem: if a record can show up three days late, a partition written on the day will always be short, so reprocess a trailing window on every run or keep a separate reconciliation job.",
+   "code": r'''-- idempotent: the interval decides what is written, and the write replaces it
 INSERT OVERWRITE TABLE daily_orders PARTITION (ds = '{{ ds }}')
 SELECT * FROM raw_orders WHERE order_date = '{{ ds }}';
 
-# not idempotent: appends, and reads the wall clock
-INSERT INTO daily_orders SELECT * FROM raw_orders WHERE order_date = CURRENT_DATE;''',
+-- a trailing window, for sources that deliver late
+INSERT OVERWRITE TABLE daily_orders PARTITION (ds = '{{ ds }}')
+SELECT * FROM raw_orders
+WHERE order_date BETWEEN DATE_SUB('{{ ds }}', INTERVAL 3 DAY) AND '{{ ds }}';
+''',
    "lang": "sql"},
   {"name": "XComs and passing data between tasks",
-   "body": "XComs are how a task hands a small value to another task, stored in the metadata database under the run's key. They are convenient and easy to abuse: a dataframe pushed through an XCom is serialised into the metadata database, which slows the scheduler and bloats storage. The rule that holds up is that XComs carry references, not data: a path, a table name, an id, a count. If two tasks need to share a large object, one writes it to object storage and the other reads it, and the XCom carries the location.",
-   "code": r'''@task
-def stage(ds: str) -> str:
-    path = f"s3://bucket/staging/{ds}/orders.parquet"
-    export(path)
-    return path                       # small string, safe for an XCom
+   "body": "An XCom is how one task hands a small value to another. The value is serialised and stored in the metadata database under the DAG run, keyed by task and key, and the downstream task reads it back at run time. That design is convenient and easy to abuse: a dataframe pushed through an XCom is serialised into the database, which slows the scheduler for everyone and can exceed the column size limit and fail the task. The rule that holds up is that an XCom carries a reference, not data: a path, a table name, an id, a row count. If two tasks need to share something large, one writes it to object storage and the other reads it, and the XCom carries the location. XComs also disappear with the metadata database, so they are not a queue and not a cache. A custom XCom backend that writes to S3 and stores only the pointer is the standard fix when the values genuinely have to be objects.",
+   "code": r'''from airflow import DAG
+from airflow.decorators import task
+from datetime import datetime
 
 @task
-def load(path: str) -> None:          # receives the XCom value
-    import_parquet(path)
+def stage(ds: str) -> str:
+    path = f"s3://acme-staging/{ds}/orders.parquet"
+    export_to(path)                      # the big object lives in object storage
+    return path                          # a small string, safe for an XCom
 
-load(stage("{{ ds }}"))''',
+@task
+def load(path: str) -> int:
+    return import_parquet(path)          # returns a row count
+
+with DAG(dag_id="orders", start_date=datetime(2026, 1, 1), schedule="@daily") as dag:
+    staged = stage("{{ ds }}")           # the template is rendered before the task runs
+    rows = load(staged)
+''',
    "lang": "python"},
   {"name": "Retries, SLAs and alerting",
-   "body": "Retries belong on the task, not around the DAG: a transient network error should retry in five minutes, while a schema error should fail immediately, so the retry count and delay are per task and per kind of work. An SLA is a deadline, and Airflow's SLA callbacks are notification hooks rather than a guarantee, so a task that breaches its SLA keeps running. Alerting is the part teams underinvest in: a pipeline that fails silently is worse than one that does not exist, so failure callbacks should reach a channel a human reads, with the DAG, the task and the run id.",
-   "code": r'''default_args = {
-    "retries": 2, "retry_delay": timedelta(minutes=5),
-    "retry_exponential_backoff": True, "max_retry_delay": timedelta(minutes=30),
-    "on_failure_callback": alert,       # posts dag, task and run id
-}
-# a task that must not retry: wrong data is not a transient error
-validate = PythonOperator(task_id="validate", python_callable=validate_schema, retries=0)''',
+   "body": "Retries belong on the task, not around the DAG. A transient network error should retry in five minutes, a schema change should fail immediately, and a task that writes a file should not retry at all until it is idempotent, so the retry count and delay are per task and per kind of work. Exponential backoff with a ceiling stops a retry storm against a service that is already down. An SLA is a deadline that raises an event; Airflow's SLA callback is a notification, not a guarantee, so the task that breached it keeps running and the alert is the only thing that happened. Alerting is where teams underinvest. A pipeline that fails silently is worse than one that does not exist, so the failure callback should reach a channel a human actually reads, carrying the DAG id, task id, run id and a link to the log. The other half is the alert nobody writes: no alert at all when a daily DAG does not start, which is the failure mode a status dashboard cannot show you.",
+   "code": r'''from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.operators.python import PythonOperator
+from airflow.providers.slack.notifications.slack import send_slack_notification
+
+def alert(context):
+    ti = context["task_instance"]
+    post(f"FAILED {ti.dag_id}.{ti.task_id} run={ti.run_id} "
+         f"try={ti.try_number} log={ti.log_url}")
+
+with DAG(dag_id="nightly", start_date=datetime(2026, 1, 1), schedule="0 2 * * *",
+         default_args={
+             "retries": 2,
+             "retry_delay": timedelta(minutes=5),
+             "retry_exponential_backoff": True,
+             "max_retry_delay": timedelta(minutes=30),
+             "on_failure_callback": alert,
+             "sla": timedelta(hours=3),          # an event, not a kill switch
+         }) as dag:
+    validate = PythonOperator(task_id="validate", python_callable=validate_rows)
+    notify = PythonOperator(task_id="notify", python_callable=post_summary,
+                            sla=timedelta(hours=1))
+    validate >> notify
+''',
    "lang": "python"},
   {"name": "Deploying: executors, workers and the metadata database",
-   "body": "The executor decides where tasks run. LocalExecutor runs them in processes on one machine and is fine for a small deployment. CeleryExecutor spreads them over workers with a broker between them, which adds a queue to operate. KubernetesExecutor starts a pod per task, which gives isolation and per-task resources at the cost of pod startup latency. All of them share the metadata database, which is the component that most often limits a growing installation, and the scheduler, which must parse every DAG file on a loop and will choke on a DAG that makes a network call at import time.",
-   "code": r'''# never do work at import time: the scheduler parses this file every few seconds
-# bad
-rows = db.query("select * from config")          # blocks parsing
+   "body": "The executor decides where tasks run. LocalExecutor runs them in processes on the scheduler's machine and is fine for a small deployment. CeleryExecutor spreads them over workers with a broker in between, which adds a queue and a set of worker machines to operate. KubernetesExecutor starts a pod per task, giving isolation and per-task resources at the cost of pod startup on every task. CeleryKubernetesExecutor routes some tasks to each. All of them share the metadata database and the scheduler, and those are the two components that limit a growing installation. A Postgres instance sized for a demo will fall over at a few hundred DAGs, and the fixes are connection pooling, a bigger instance and fewer rows kept in the database, in that order. DAG files have to reach the workers, which in practice means a git-sync sidecar, a baked image or a shared volume. The rule that saves the most pain is to make the DAG file tiny and import everything else from a versioned package, so a deploy is one image tag rather than a copy of files nobody can diff.",
+   "code": r'''# airflow.cfg (or env: AIRFLOW__CORE__EXECUTOR)
+[core]
+executor = CeleryExecutor
+parallelism = 64                    # total task slots across the deployment
+max_active_tasks_per_dag = 16
 
-# good: the query happens inside a task, at run time
-@task
-def read_config(): return db.query("select * from config")''',
-   "lang": "python"},
+[celery]
+worker_concurrency = 16
+broker_url = redis://redis:6379/0
+result_backend = db+postgresql://airflow@postgres/airflow
+
+[database]
+sql_alchemy_conn = postgresql+psycopg2://airflow@postgres/airflow
+sql_alchemy_pool_size = 10          # per process, so multiply by processes before sizing
+
+[scheduler]
+parsing_processes = 4
+min_file_process_cycle_interval = 30
+''',
+   "lang": "ini"},
   {"name": "Testing and backfills",
-   "body": "Two habits make an Airflow deployment survivable. Test the pipeline logic outside Airflow by keeping it in plain functions and calling them with a fixed date, so a transform can be tested in a unit test without a scheduler. And treat backfills as a first class operation: catchup, max_active_runs and the ability to clear a range of task instances are how you reprocess history, and they only work if the tasks are idempotent. A pipeline that cannot be backfilled is a pipeline that cannot recover from a bug in its own transform.",
-   "code": r'''# the logic is a function; the DAG is a thin wrapper
-def transform(rows, ds): ...
-def test_transform_rejects_future_dates():
-    assert transform(fixture(), "2026-01-01") == expected
+   "body": "Two habits make an Airflow deployment survivable. Test the pipeline logic outside Airflow by keeping it in plain functions and calling them with a fixed date, so a transform is covered by pytest and a failure points at a line rather than a task state. Then test the DAG file itself for the mistakes that only appear at parse time: unique dag ids, no cycles, every task reachable, catchup off unless it is wanted, and no database call at import. Airflow's DagBag loads every file and reports import errors, which makes a five-line test catch the class of failure that otherwise shows up as a DAG quietly missing from the UI. Backfills are the other half. Treat reprocessing as a first class operation: catchup, max_active_runs and clearing a range of task instances are how history gets rebuilt, and they only work on idempotent tasks. A pipeline that cannot be backfilled cannot recover from a bug in its own transform, which means the fix has to be a manual script nobody reviewed.",
+   "code": r'''# tests/test_dags.py: fails the build on the mistakes that only show at parse time
+from airflow.models import DagBag
 
-# backfill: re-run a range, one run at a time
-# airflow dags backfill -s 2026-01-01 -e 2026-01-07 nightly_report --reset-dagruns''',
+def test_dags_import_cleanly():
+    bag = DagBag(dag_folder="dags", include_examples=False)
+    assert not bag.import_errors, bag.import_errors
+    for dag_id, dag in bag.dags.items():
+        assert dag.task_ids, f"{dag_id} has no tasks"
+
+def test_transforms_are_pure():
+    from pipelines.transforms import build_rows
+    rows = build_rows("2026-03-01")          # no scheduler, no database
+    assert [r["ds"] for r in rows] == ["2026-03-01"]
+
+# backfill a range, one run at a time, then inspect
+# airflow dags backfill -s 2026-03-01 -e 2026-03-07 nightly_report --max-active-runs 1
+''',
+   "lang": "python"},
+  {"name": "The TaskFlow API",
+   "body": "The TaskFlow API is the decorator form of a task: a Python function with @task becomes an operator, its arguments become templated inputs, and its return value becomes an XCom without any push and pull in your code. Dependencies come from passing one task's output into another, so the graph is implied by the function calls and reads like the data flow it is. The same decorator works for a whole DAG with @dag, which removes the with-block boilerplate and keeps the schedule next to the code it schedules. Two details matter in practice. Anything you return is serialised into the metadata database, so return a path, an id or a small dict, and use multiple_outputs when a function returns several named values rather than one tuple. And the function body must not depend on being called by Airflow: it receives only what is passed, so configuration comes in as an argument or from a connection, never from reading the DAG's own state.",
+   "code": r'''from airflow.decorators import dag, task
+from datetime import datetime
+
+@dag(dag_id="orders_taskflow", start_date=datetime(2026, 1, 1), schedule="@daily",
+     catchup=False, default_args={"retries": 1})
+def orders():
+    @task
+    def extract(ds: str) -> str:
+        path = f"s3://raw/{ds}/orders.json"
+        return path
+
+    @task
+    def transform(path: str, ds: str) -> dict:
+        rows = read_json(path)
+        return {"ds": ds, "rows": len(rows), "path": f"s3://clean/{ds}/orders.parquet"}
+
+    @task
+    def load(summary: dict) -> None:
+        print(f"loaded {summary['rows']} rows from {summary['path']}")
+
+    load(transform(extract("{{ ds }}"), "{{ ds }}"))
+
+orders()          # the decorator returns a factory; calling it registers the DAG
+''',
+   "lang": "python"},
+  {"name": "Scheduler HA and performance",
+   "body": "The scheduler is the single most important process to get right, because everything else waits on it. Airflow supports running more than one scheduler: they coordinate through row locks in the metadata database, so one is active and the others are hot standbys, and a restart is not an outage. Performance comes down to a few numbers. Parsing is the first: every DAG file is re-parsed on a cycle, so an import that opens a connection or reads a big file multiplies across every DAG in the deployment. Keep the parse fast, raise parsing_processes to use more cores, and raise min_file_process_cycle_interval if the files rarely change. The database is the second: the scheduler polls it constantly, so connection pooling, an index-friendly Postgres and a bounded number of retained task instances matter more than CPU. The third is the loop itself, tuned by max_tis_per_query and the scheduler's heartbeat, and the metric to watch is the scheduler heartbeat rather than the DAG success rate, because a struggling scheduler shows up as tasks sitting in scheduled long before anything fails.",
+   "code": r'''# two schedulers, coordinated through the database: one active, one warm standby
+airflow scheduler &
+AIRFLOW__SCHEDULER__SCHEDULER_HEALTH_CHECK_THRESHOLD=30 airflow scheduler &
+
+# the settings that decide whether the loop keeps up
+[core]
+parallelism = 64
+max_active_tasks_per_dag = 16
+max_active_runs_per_dag = 3
+dagbag_import_timeout = 30          # a slow import must fail loudly, not stall the loop
+
+[scheduler]
+parsing_processes = 8
+min_file_process_cycle_interval = 60
+max_tis_per_query = 512
+scheduler_heartbeat_sec = 5
+scheduler_zombie_task_threshold = 300
+
+[database]
+sql_alchemy_pool_enabled = True
+sql_alchemy_pool_size = 10
+''',
+   "lang": "ini"},
+  {"name": "Dynamic DAGs",
+   "body": "A dynamic DAG is one file that produces several DAGs, or one DAG whose tasks are only known at run time, and the two are different problems with different answers. Producing many DAGs from a config file is a loop at import time: read a YAML list of customers, build a DAG per entry, and put each one in globals() so the parser finds it. That is fine as long as the loop does no I/O beyond reading a file that ships with the code, because it runs on every parse. A database query inside that loop means the scheduler queries the database on every cycle for every DAG, which is the classic way to melt an Airflow install. The second problem, cardinality at run time, is dynamic task mapping: a task returns a list and expand turns it into one task instance per item, with the graph drawn after the list exists. Prefer mapping when the structure is the same and only the count differs, and a generated DAG when the schedules, owners or connections genuinely differ.",
+   "code": r'''import yaml
+from datetime import datetime
+from airflow import DAG
+from airflow.operators.bash import BashOperator
+
+# config ships with the code; never query the database at parse time
+CUSTOMERS = yaml.safe_load(open("/opt/airflow/dags/customers.yml"))
+
+for cust in CUSTOMERS:
+    dag_id = f"sync_{cust['slug']}"
+    globals()[dag_id] = DAG(
+        dag_id=dag_id,
+        start_date=datetime(2026, 1, 1),
+        schedule=cust.get("schedule", "@daily"),
+        catchup=False,
+        default_args={"owner": cust["team"]},
+        tags=["sync", cust["slug"]],
+    )
+    with globals()[dag_id] as dag:
+        BashOperator(task_id="sync",
+                     bash_command=f"python -m sync.run --customer {cust['slug']}")
+''',
+   "lang": "python"},
+  {"name": "Branching and conditional tasks",
+   "body": "A branch picks which downstream tasks run, based on data rather than on the schedule. BranchPythonOperator, or @task.branch, returns the task id, or a list of ids, that should continue; every other downstream task is marked skipped, which is a normal state and not an error. The part people get wrong is the join. A task downstream of both branches will not run by default, because one of its upstreams was skipped, so it needs trigger_rule set to none_failed_min_one_success or one_success. The second mistake is branching on something that is not in the data: a branch that reads a config file at parse time is really two DAGs pretending to be one. ShortCircuitOperator is the cheaper tool when the answer is just run or stop, and a chain of branches that each pick the next branch is a state machine that belongs in a Python function, not in the graph. Keep branches shallow, name the conditions, and log which way it went, because a skipped branch is invisible in a green run.",
+   "code": r'''from airflow import DAG
+from airflow.decorators import task
+from airflow.operators.empty import EmptyOperator
+from airflow.utils.trigger_rule import TriggerRule
+from datetime import datetime
+
+with DAG(dag_id="pipeline", start_date=datetime(2026, 1, 1), schedule="@daily") as dag:
+    @task.branch
+    def choose(ds: str) -> str:
+        rows = count_rows(ds)
+        return "big_path" if rows > 1_000_000 else "small_path"
+
+    big = EmptyOperator(task_id="big_path")
+    small = EmptyOperator(task_id="small_path")
+    join = EmptyOperator(task_id="join",
+                         trigger_rule=TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS)
+
+    branch = choose("{{ ds }}")
+    branch >> [big, small] >> join
+''',
+   "lang": "python"},
+  {"name": "Sensors and deferrable operators",
+   "body": "A sensor waits for something: a file, a partition, another DAG. The default poke mode holds a worker slot for the whole wait, so a sensor polling an hourly file on a small Celery deployment will starve every other task for that hour. mode=reschedule gives the slot back between pokes and is the right default for anything that might wait more than a minute. A deferrable operator goes further: it hands the wait to the triggerer process entirely, so no worker slot is held at all, and the task resumes when the trigger fires. That is the current answer for long waits, and it requires the triggerer component to be running, which is easy to forget until every deferred task sits in deferred forever. Timeouts matter as much as intervals: a sensor without a timeout is a task that can wait for a week and report nothing. Use soft_fail when a missing file should skip the run rather than page someone, and prefer an event or a dataset trigger over polling when the upstream system can tell you it is ready.",
+   "code": r'''from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.sensors.filesystem import FileSensor
+from airflow.providers.amazon.aws.sensors.s3 import S3KeySensor
+
+with DAG(dag_id="wait_for_partner", start_date=datetime(2026, 1, 1),
+         schedule="@daily", catchup=False) as dag:
+    # gives the worker slot back between checks
+    local = FileSensor(task_id="local_file", filepath="/data/in/{{ ds }}.csv",
+                       poke_interval=60, timeout=60 * 60 * 6, mode="reschedule",
+                       soft_fail=True)          # skip the run instead of failing it
+
+    # deferrable: the wait lives in the triggerer, no worker held
+    s3 = S3KeySensor(task_id="s3_key", bucket_name="partner-drop",
+                     bucket_key="in/{{ ds }}/orders.csv",
+                     aws_conn_id="aws_default", deferrable=True,
+                     timeout=60 * 60 * 12, poke_interval=300)
+
+    local >> s3
+''',
+   "lang": "python"},
+  {"name": "Datasets and data-aware scheduling",
+   "body": "A dataset is a named reference to data, and a DAG can be scheduled by one: when a producing task finishes with the dataset in its outlets, Airflow triggers every DAG that lists it in its schedule. That removes the cron guesswork from a chain of pipelines, where the downstream DAG runs at 03:00 and hopes the upstream finished, and replaces it with an event. The identifier is just a URI string, so the same string in two places is the contract, and a typo means a DAG that never runs. Multiple datasets in a schedule means all of them have to update before the DAG runs, which is the correct semantics for a join and a surprise for anyone who assumed any. What the feature does not do is verify the data: it records that a task declared the dataset, not that the file exists or that the rows are good. Treat it as a trigger, keep the freshness check inside the consumer, and use one dataset per real artefact rather than one per table name you happen to use.",
+   "code": r'''from datetime import datetime
+from airflow import DAG
+from airflow.datasets import Dataset
+from airflow.operators.bash import BashOperator
+from airflow.operators.python import PythonOperator
+
+ORDERS = Dataset("s3://acme-clean/orders")
+RATES = Dataset("s3://acme-clean/rates")
+
+def check_freshness(**_):
+    import boto3, datetime as dt
+    head = boto3.client("s3").head_object(Bucket="acme-clean", Key="orders/part.parquet")
+    age = dt.datetime.now(dt.timezone.utc) - head["LastModified"]
+    assert age.total_seconds() < 6 * 3600, f"orders are {age} old"
+
+produce = DAG(dag_id="clean_orders", start_date=datetime(2026, 1, 1), schedule="@daily",
+              catchup=False)
+with produce:
+    BashOperator(task_id="clean", bash_command="python -m jobs.clean_orders",
+                 outlets=[ORDERS])           # declaring the dataset is what triggers consumers
+
+# runs only after both datasets have been updated
+consume = DAG(dag_id="build_margin", start_date=datetime(2026, 1, 1),
+              schedule=[ORDERS, RATES], catchup=False)
+with consume:
+    PythonOperator(task_id="check", python_callable=check_freshness)
+''',
+   "lang": "python"},
+  {"name": "Secrets backends",
+   "body": "Credentials do not belong in a DAG file, in a connection stored as plain text in the metadata database, or in an environment variable baked into an image. Airflow's secrets backends are the mechanism that keeps them out: a backend is a lookup Airflow consults when a task asks for a connection or a variable, so the DAG refers to a conn_id and the value comes from Vault, AWS Secrets Manager, GCP Secret Manager or SSM at run time. The backend is configured once, in the config or by environment variable, and a local backend stays available for development so an engineer's laptop still works with a file of fake credentials. Two things to watch. A connection is resolved when the task runs, so a rotated credential is picked up on the next task rather than the next deploy, which is the point. And a secret that a DAG reads with a Variable is fetched on every task, so a tight loop of small tasks against a slow secrets service is a latency problem, which is why connections are preferred over variables for anything used often.",
+   "code": r'''# airflow.cfg: the DAG only ever names the conn_id
+[secrets]
+backend = airflow.providers.amazon.aws.secrets.secrets_manager.SecretsManagerBackend
+backend_kwargs = {"connections_prefix": "airflow/connections",
+                  "variables_prefix": "airflow/variables",
+                  "region_name": "ap-south-1"}
+
+# or, with no file edit at all
+# export AIRFLOW__SECRETS__BACKEND=airflow.providers.hashicorp.secrets.vault.VaultBackend
+# export AIRFLOW__SECRETS__BACKEND_KWARGS='{"connections_path":"connections","url":"http://vault:8200"}'
+
+# the DAG stays clean, and the credential is never in the repo
+from airflow.hooks.base import BaseHook
+
+def run(**_):
+    conn = BaseHook.get_connection("warehouse")     # resolved at task run time
+    print(conn.host, conn.schema, "password from the secrets backend")
+''',
+   "lang": "python"},
+  {"name": "KubernetesPodOperator",
+   "body": "KubernetesPodOperator runs each task as its own pod in your cluster, which buys three things: dependencies that would conflict in the scheduler's environment, per-task CPU and memory, and isolation so a task that leaks memory cannot take the worker with it. It costs a container start on every task, which is seconds to a minute depending on image size and pull policy, so it is wrong for a chain of twenty tiny tasks. In practice it is the tool for the one heavy step in a pipeline: a Spark job, a training run, a job with a native library that will not install alongside everything else. Set resource requests, because a pod without them is scheduled on hope. Point the operator at an image tag, never latest, so a rerun of last month's interval runs last month's code. Keep the kubeconfig out of the DAG: the operator uses a connection, and in-cluster it uses the service account, which needs permission to create pods in the namespace.",
+   "code": r'''from datetime import datetime
+from airflow import DAG
+from airflow.providers.cncf.kubernetes.operators.pod import KubernetesPodOperator
+from kubernetes.client import models as k8s
+
+with DAG(dag_id="train_model", start_date=datetime(2026, 1, 1),
+         schedule="@weekly", catchup=False) as dag:
+    train = KubernetesPodOperator(
+        task_id="train",
+        namespace="data-jobs",
+        image="registry.acme.internal/trainer:2026.12.1",   # a tag, never latest
+        cmds=["python", "-m", "trainer.run"],
+        arguments=["--date", "{{ ds }}"],
+        container_resources=k8s.V1ResourceRequirements(
+            requests={"cpu": "2", "memory": "8Gi"},
+            limits={"cpu": "4", "memory": "16Gi"}),
+        env_vars={"RUN_DATE": "{{ ds }}"},
+        env_from=[k8s.V1EnvFromSource(secret_ref=k8s.V1SecretEnvSource(name="trainer-creds"))],
+        service_account_name="trainer",
+        get_logs=True,
+        on_finish_action="delete_pod",     # do not leave a hundred finished pods behind
+        startup_timeout_seconds=600,
+    )
+''',
+   "lang": "python"},
+  {"name": "Monitoring and observability",
+   "body": "Airflow tells you a task failed and tells you almost nothing about whether the pipeline is healthy. The missing half comes from metrics, and the essential set is small: scheduler heartbeat, DAG file parse time, tasks queued versus running, task duration by DAG, and the age of the most recent successful run per DAG. Send the statsd metrics to Prometheus and alert on them, because a dashboard nobody looks at is not monitoring. Three alerts catch most real incidents: a DAG that has not succeeded within its expected window, a queue depth that keeps growing, which means the executor has no capacity, and a scheduler heartbeat that stops, which means nothing is running at all. Logs belong in one place, aggregated from every worker, with the task instance in the message so a search finds the run rather than a hostname. And record lineage where you can, because the question after a bad number is always which upstream job produced it, and the answer is not in the Airflow UI.",
+   "code": r'''# airflow.cfg: emit statsd, scrape it with the statsd exporter
+[metrics]
+statsd_on = True
+statsd_host = statsd-exporter
+statsd_port = 9125
+statsd_prefix = airflow
+
+# prometheus alert rules that catch the failures the UI hides
+groups:
+- name: airflow
+  rules:
+  - alert: DagNotSucceeded
+    expr: time() - max by (dag_id) (airflow_dagrun_duration_success) > 60 * 60 * 26
+    for: 30m
+    labels: {severity: page}
+    annotations: {summary: "{{ $labels.dag_id }} has not succeeded in 26h"}
+  - alert: SchedulerHeartbeatStale
+    expr: increase(airflow_scheduler_heartbeat[10m]) == 0
+    for: 5m
+    labels: {severity: page}
+  - alert: QueueDepthGrowing
+    expr: increase(airflow_executor_queued_tasks[30m]) > 100
+    for: 15m
+    labels: {severity: ticket}
+''',
+   "lang": "yaml"},
+  {"name": "Zombie tasks and scheduler health",
+   "body": "A zombie task is a task instance the scheduler believes is running while its process is gone: the worker was killed, the pod was evicted, the machine ran out of memory, or the process lost its database connection and never reported back. Every running task heartbeats, and a task that misses the threshold is marked as a zombie, failed, and made eligible for retry. That is recovery, not a root cause. A steady trickle of zombies means workers are dying, so the thing to look at is the worker's memory and the kernel log, not Airflow. A burst of zombies usually means the metadata database was unreachable, which took the scheduler and every heartbeat with it. The other scheduler-health signals are worth alerting on directly: a heartbeat metric that stops, a growing number of tasks in queued with no workers, and a parse time that keeps climbing, which is a DAG file doing network calls at import and slowing every schedule in the deployment.",
+   "code": r'''# what the scheduler is actually doing right now
+airflow jobs check --job-type SchedulerJob --limit 5
+airflow tasks states-for-dag-run nightly_report manual__2026-12-27T02:00:00+00:00
+
+# recovery after a burst: clear the affected instances so they run again
+airflow tasks clear nightly_report -s 2026-12-27 -e 2026-12-27 -t load --only-failed -y
+
+# a zombie is a symptom: read the worker, not the DAG
+kubectl -n airflow logs deploy/airflow-worker --previous | tail -50
+kubectl -n airflow describe pod -l dag_id=nightly_report | grep -A3 "Last State"
+''',
+   "lang": "bash"},
+  {"name": "Upgrades and migrations",
+   "body": "An Airflow upgrade is three upgrades wearing one coat: the core, the provider packages and the database schema, and they are pinned separately. The database step is the one that can lose data, so it is the one to rehearse: take a snapshot, run the migration against a copy of production's metadata database, and measure how long it takes, because the migration locks tables and the scheduler is writing to them the whole time. Provider packages move faster than core and break more often, so pin them and upgrade one at a time. DAG code needs an audit before the core moves, since a rename in an operator's arguments does not fail at import, it fails at run time inside the task that matters. Run the new version against a staging deployment that shares nothing with production but the DAG code, verify a full day of schedules, and keep the previous image tagged. The rollback plan is the snapshot plus the old image, and it only exists if both were prepared before the cutover.",
+   "code": r'''# 1. pin everything, so an upgrade is a diff and not a surprise
+pip install "apache-airflow==2.10.*" \
+  "apache-airflow-providers-amazon==8.*" \
+  "apache-airflow-providers-postgres==5.*" --constraint constraints.txt
+
+# 2. rehearse the schema migration on a copy of the metadata database
+pg_dump -Fc airflow_prod > airflow_prod_$(date +%F).dump
+createdb airflow_rehearsal && pg_restore -d airflow_rehearsal airflow_prod_$(date +%F).dump
+AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql://localhost/airflow_rehearsal \
+  time airflow db migrate
+
+# 3. after the real cutover, prove the scheduler and the DAGs came up
+airflow db check
+airflow dags list-import-errors
+airflow jobs check --job-type SchedulerJob
+''',
+   "lang": "bash"},
+  {"name": "DAG versioning",
+   "body": "Airflow does not version DAG code. The scheduler parses whatever file is on disk, so a backfill of March run in December executes December's code against March's data, and the run looks exactly like a run that used the code of the day. That is fine for a transform that is stable and dangerous for one that changed its definition of a metric in June. There are four practical mitigations, and most teams need two of them. Pin the deployment: one image tag per release, with the DAG package inside it, so a rerun uses the code from the release you name. Stamp every task with the version, by putting the git sha into the DAG's default args and into a column of the output, so a number can be traced back to the code that made it. Keep a copy of the rendered DAG per release, which costs a file and answers the question what did this look like in June. And when the semantics change, publish a new dag_id rather than editing the old one, so the old history stays attributable.",
+   "code": r'''import os, subprocess
+from datetime import datetime
+from airflow import DAG
+from airflow.decorators import task
+
+def code_version() -> str:
+    return os.environ.get("GIT_SHA") or subprocess.check_output(
+        ["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+
+VERSION = code_version()
+
+@task
+def build(ds: str) -> None:
+    rows = transform(ds, rules_version=VERSION)      # the rules travel with the data
+    write(rows, ds, meta={"code_version": VERSION})
+
+with DAG(dag_id="margin", start_date=datetime(2026, 1, 1), schedule="@daily",
+         default_args={"env": {"CODE_VERSION": VERSION}},
+         tags=["margin", VERSION]) as dag:
+    build("{{ ds }}")
+''',
    "lang": "python"},
  ],
  "worked": [
