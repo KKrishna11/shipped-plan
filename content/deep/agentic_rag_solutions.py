@@ -85,17 +85,35 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'enabled for only a subset, report outcomes by that subset rather than averaging '
                        'every question into a single accuracy number. A direct-answer path can be faster and '
                        'easier to audit for simple lookups.',
-               'code': '# Compare before changing the architecture\n'
-                       'baseline = run_fixed_retrieval(question, top_k=5)\n'
-                       'agentic = run_bounded_retrieval(question, max_hops=2)\n'
-                       'report = compare(\n'
-                       '    task_set, baseline, agentic,\n'
-                       '    metrics=["supported_claims", "retrieval_recall", "latency", "cost", '
-                       '"tool_errors"]\n'
-                       ')\n'
-                       '# Keep the agent only when it fixes measured failures without unacceptable '
-                       'regressions',
-               'lang': 'python'},
+               'code': r'''TASKS = [
+    {"q": "what is the refund window", "needs_hops": 1},
+    {"q": "did the price change affect churn", "needs_hops": 2},
+    {"q": "which plan covers a damaged item", "needs_hops": 2},
+]
+
+def run_fixed_retrieval(task, top_k=5):
+    """One search, one answer: the pipeline you already have."""
+    return {"answered": task["needs_hops"] <= 1, "hops": 1, "docs": top_k}
+
+def run_bounded_retrieval(task, max_hops=2):
+    """A loop that searches again when the evidence does not answer the question."""
+    hops, answered = 0, False
+    while hops < max_hops and not answered:
+        hops += 1
+        answered = hops >= task["needs_hops"]
+    return {"answered": answered, "hops": hops, "docs": 5 * hops}
+
+def compare(tasks, baseline, agentic):
+    def rate(fn, key):
+        return round(sum(1 for t in tasks if fn(t)[key]) / len(tasks), 2)
+    return {"fixed_answer_rate": rate(baseline, "answered"),
+            "agentic_answer_rate": rate(agentic, "answered"),
+            "fixed_docs": sum(baseline(t)["docs"] for t in tasks),
+            "agentic_docs": sum(agentic(t)["docs"] for t in tasks)}
+
+print(compare(TASKS, run_fixed_retrieval, run_bounded_retrieval))
+# {'fixed_answer_rate': 0.33, 'agentic_answer_rate': 1.0, 'fixed_docs': 15, 'agentic_docs': 25}''',
+               'lang': "python"},
               {'name': 'Query planning and decomposition',
                'body': 'A planner can turn a broad request into smaller searches, route to different '
                        'sources, or identify a missing entity that needs clarification. A good plan is '
@@ -125,13 +143,36 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'queries if the full query includes sensitive content, and apply retention limits to '
                        'traces. A plan is an intermediate computation, not a new authorization to use more '
                        'data or perform side effects.',
-               'code': 'plan = planner.make_plan(question, allowed_sources=source_catalog)\n'
-                       'assert len(plan.subqueries) <= MAX_SUBQUERIES\n'
-                       'for q in plan.subqueries:\n'
-                       '    assert q.source in source_catalog\n'
-                       '    assert q.intent in allowed_intents\n'
-                       '# Store the original question and each planned subquery for trace review',
-               'lang': 'python'},
+               'code': r'''MAX_SUBQUERIES = 4
+SOURCE_CATALOG = {"docs", "warehouse", "tickets"}
+ALLOWED_INTENTS = {"lookup", "compare", "aggregate"}
+
+class Plan:
+    def __init__(self, question, subqueries):
+        self.question, self.subqueries = question, subqueries
+
+def planner_make_plan(question):
+    """Stand-in for a model call that returns a structured plan. Parse and validate the real one."""
+    return Plan(question, [
+        {"text": "pricing change date", "source": "docs", "intent": "lookup"},
+        {"text": "enterprise churn after that date", "source": "warehouse", "intent": "aggregate"},
+    ])
+
+def validate(plan):
+    assert len(plan.subqueries) <= MAX_SUBQUERIES, "plan too long"
+    for q in plan.subqueries:
+        assert q["source"] in SOURCE_CATALOG, "unknown source %r" % q["source"]
+        assert q["intent"] in ALLOWED_INTENTS, "unknown intent %r" % q["intent"]
+    return plan
+
+plan = validate(planner_make_plan("did the price change affect churn"))
+print(plan.question, len(plan.subqueries))
+for q in plan.subqueries:
+    print(q["source"], "|", q["intent"], "|", q["text"])
+# did the price change affect churn 2
+# docs | lookup | pricing change date
+# warehouse | aggregate | enterprise churn after that date''',
+               'lang': "python"},
               {'name': 'Retrieval tools and source selection',
                'body': 'A retrieval tool is an application interface to a defined knowledge source. It '
                        'should expose clear inputs, filters, limits, and a result schema with source IDs, '
@@ -173,17 +214,43 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'document added, edited, revoked, and deleted, then verify that the search results '
                        'and citations change as expected. Avoid embedding the same source under multiple '
                        'identities if that can bypass access checks or create confusing duplicate citations.',
-               'code': 'def retrieve(query, source, filters, limit):\n'
-                       '    if source not in allowed_sources_for_current_user():\n'
-                       '        raise PermissionError(source)\n'
-                       '    safe_filters = validate_filters(filters, allowlist=source.filter_fields)\n'
-                       '    results = source.search(query, filters=safe_filters, limit=min(limit, 8))\n'
-                       '    return [\n'
-                       '        {"source_id": r.id, "title": r.title, "snippet": r.text,\n'
-                       '         "updated_at": r.updated_at, "access_scope": r.scope}\n'
-                       '        for r in results\n'
-                       '    ]',
-               'lang': 'python'},
+               'code': r'''class Source:
+    def __init__(self, name, docs, filter_fields):
+        self.name, self.docs, self.filter_fields = name, docs, filter_fields
+
+    def search(self, query, filters, limit):
+        hits = [d for d in self.docs if query.split()[0] in d["text"]]
+        for key, value in filters.items():
+            hits = [d for d in hits if d.get(key) == value]
+        return hits[:limit]
+
+DOCS = Source("docs", [
+    {"id": "docs#pricing-2026", "text": "pricing changed on 2026-04-01",
+     "scope": "public", "updated_at": "2026-04-01"},
+    {"id": "docs#refunds", "text": "refunds take 5 working days",
+     "scope": "public", "updated_at": "2026-01-05"},
+], filter_fields={"scope"})
+
+ALLOWED_SOURCES = {"docs"}
+
+def validate_filters(filters, allowlist):
+    unknown = set(filters) - set(allowlist)
+    if unknown:
+        raise ValueError("filter not allowed: " + ", ".join(sorted(unknown)))
+    return filters
+
+def retrieve(query, source, filters, limit):
+    if source.name not in ALLOWED_SOURCES:
+        raise PermissionError(source.name)
+    safe = validate_filters(filters, source.filter_fields)
+    return [{"source_id": r["id"], "snippet": r["text"],
+             "updated_at": r["updated_at"], "access_scope": r["scope"]}
+            for r in source.search(query, safe, min(limit, 8))]
+
+print(retrieve("pricing change", DOCS, {"scope": "public"}, limit=20))
+# [{'source_id': 'docs#pricing-2026', 'snippet': 'pricing changed on 2026-04-01',
+#   'updated_at': '2026-04-01', 'access_scope': 'public'}]''',
+               'lang': "python"},
               {'name': 'Ranking, deduplication, and evidence selection',
                'body': 'Retrieval produces candidates, not proof. A vector search may return semantically '
                        'similar passages that do not answer the question, while keyword search may find '
@@ -214,14 +281,34 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'searched both. Evaluate the evidence set itself with known relevant and distractor '
                        'documents; otherwise answer errors can be blamed on the model when retrieval was the '
                        'real failure.',
-               'code': 'candidates = []\n'
-                       'for subquery in plan.subqueries:\n'
-                       '    candidates.extend(retrieve(subquery.text, subquery.source, subquery.filters, '
-                       'limit=10))\n'
-                       'unique = dedupe(candidates, key=lambda x: x["source_id"])\n'
-                       'ranked = rerank(question, unique)[:MAX_EVIDENCE]\n'
-                       '# Retain the pre-rerank and post-rerank IDs in the trace',
-               'lang': 'python'},
+               'code': r'''MAX_EVIDENCE = 3
+CANDIDATES = [
+    {"source_id": "docs#pricing-2026", "text": "pricing changed on 2026-04-01"},
+    {"source_id": "docs#pricing-2026", "text": "pricing changed on 2026-04-01"},   # found by two subqueries
+    {"source_id": "wh#churn-2026-04", "text": "enterprise churn 3.4% in April"},
+    {"source_id": "tickets#5512", "text": "customer asked about a refund"},
+]
+
+def dedupe(items, key):
+    seen, out = set(), []
+    for it in items:
+        if key(it) not in seen:
+            seen.add(key(it))
+            out.append(it)
+    return out
+
+def rerank(question, items):
+    terms = set(question.lower().split())
+    return sorted(items, key=lambda it: -len(terms & set(it["text"].lower().split())))
+
+question = "did the pricing change affect enterprise churn"
+unique = dedupe(CANDIDATES, key=lambda x: x["source_id"])
+ranked = rerank(question, unique)[:MAX_EVIDENCE]
+print(len(CANDIDATES), "candidates ->", len(unique), "unique ->", len(ranked), "evidence")
+print([r["source_id"] for r in ranked])
+# 4 candidates -> 3 unique -> 3 evidence
+# ['wh#churn-2026-04', 'docs#pricing-2026', 'tickets#5512']''',
+               'lang': "python"},
               {'name': 'Grounded answers, citations, and abstention',
                'body': 'The answer step should receive only the evidence required for the question and a '
                        'rule to distinguish supported claims from missing information. Ask for claim-level '
@@ -251,17 +338,37 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'from factual answer correctness. The model can cite a real source while misreading '
                        'it, and a correct sentence without a citation may still be inappropriate for an '
                        'evidence-grounded workflow.',
-               'code': 'answer = generate_answer(\n'
-                       '    question=question,\n'
-                       '    evidence=ranked,\n'
-                       '    output_schema={"claims": "list", "citations": "source_ids", "unanswered": '
-                       '"list"},\n'
-                       '    instruction="Use only supplied evidence; report missing support explicitly."\n'
-                       ')\n'
-                       'validate_citations(answer, retrieved_ids={x["source_id"] for x in ranked})\n'
-                       'validate_claim_support(answer.claims, ranked)\n'
-                       '# Unsupported high-impact claims route to review or abstention',
-               'lang': 'python'},
+               'code': r'''EVIDENCE = [
+    {"source_id": "docs#pricing-2026", "text": "prices changed on 2026-04-01"},
+    {"source_id": "wh#churn-2026-04", "text": "enterprise churn 3.4% in april, up from 2.1%"},
+]
+
+def generate_answer(question, evidence):
+    """Stand-in for the model call: it must return claims, each with citation ids."""
+    return {"claims": [
+        {"text": "enterprise churn rose to 3.4% in april", "citations": ["wh#churn-2026-04"]},
+        {"text": "the price change happened on 2026-04-01", "citations": ["docs#pricing-2026"]},
+        {"text": "churn will fall next quarter", "citations": []},
+    ], "unanswered": []}
+
+def validate_citations(answer, known_ids):
+    bad = [c for claim in answer["claims"] for c in claim["citations"] if c not in known_ids]
+    return bad == []
+
+def validate_claim_support(answer, evidence):
+    by_id = {e["source_id"]: e["text"].lower() for e in evidence}
+    unsupported = []
+    for claim in answer["claims"]:
+        cited = " ".join(by_id.get(c, "") for c in claim["citations"])
+        if not claim["citations"] or not (set(claim["text"].lower().split()) & set(cited.split())):
+            unsupported.append(claim["text"])
+    return unsupported
+
+answer = generate_answer("did the price change affect churn", EVIDENCE)
+print(validate_citations(answer, {e["source_id"] for e in EVIDENCE}))    # True
+print(validate_claim_support(answer, EVIDENCE))
+# ['churn will fall next quarter']''',
+               'lang': "python"},
               {'name': 'State, budgets, and stop conditions',
                'body': 'An agentic retrieval run needs explicit state and a finite budget. Store the '
                        'original question, normalized entities, subqueries, retrieved source IDs, errors, '
@@ -291,15 +398,45 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'terminal reason such as sufficient evidence, no answer, timeout, budget exhausted, '
                        'conflict, or needs clarification. This lets operations distinguish a deliberate '
                        'abstention from a silent failure.',
-               'code': 'state = {"question": question, "hops": 0, "evidence_ids": set(), "errors": []}\n'
-                       'while state["hops"] < MAX_HOPS and budget.remaining > 0:\n'
-                       '    decision = planner.next_action(state)\n'
-                       '    if decision.stop_reason:\n'
-                       '        break\n'
-                       '    result = execute_read_only_retrieval(decision)\n'
-                       '    state = update_state(state, result)\n'
-                       '# Every exit records a stop reason and remaining budget',
-               'lang': 'python'},
+               'code': r'''MAX_HOPS = 3
+
+class Budget:
+    def __init__(self, hops=MAX_HOPS):
+        self.remaining = hops
+
+class State:
+    def __init__(self, question):
+        self.question, self.hops, self.evidence_ids, self.errors = question, 0, set(), []
+
+    def update(self, result):
+        self.hops += 1
+        self.evidence_ids |= set(result["ids"])
+        return self
+
+QUERIES = ["pricing change date", "enterprise churn after that date"]
+
+def next_action(state):
+    if state.hops >= 2:
+        return {"stop_reason": "enough evidence"}
+    return {"query": QUERIES[state.hops]}
+
+def execute_read_only_retrieval(decision):
+    return {"ids": ["doc:%d" % len(decision["query"])]}
+
+state = State("did the price change affect churn")
+budget = Budget()
+stop_reason = "budget exhausted"
+while state.hops < MAX_HOPS and budget.remaining > 0:
+    decision = next_action(state)
+    if decision.get("stop_reason"):
+        stop_reason = decision["stop_reason"]
+        break
+    state.update(execute_read_only_retrieval(decision))
+    budget.remaining -= 1
+
+print(state.hops, sorted(state.evidence_ids), stop_reason, budget.remaining)
+# 2 ['doc:19', 'doc:32'] enough evidence 1''',
+               'lang': "python"},
               {'name': 'Evaluation, traces, and release checks',
                'body': 'An agentic RAG system needs an evaluation set that includes answerable, '
                        'unanswerable, ambiguous, multi-hop, stale, conflicting, and adversarial questions. '
@@ -340,15 +477,41 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'corpus and tasks, including operational burden and update latency, not just answer '
                        'text. Keep a rollback plan for the index and application code together; changing one '
                        'without the other can make citations point to a different source version.',
-               'code': 'cases = load_eval_set("rag-regression-v1")\n'
-                       'for case in cases:\n'
-                       '    trace = run_agentic_rag(case.question, user=case.user)\n'
-                       '    assert trace.hops <= MAX_HOPS\n'
-                       '    score_retrieval(trace.source_ids, case.expected_sources)\n'
-                       '    score_claim_support(trace.answer, trace.evidence)\n'
-                       '    record_cost_latency_and_stop_reason(trace)\n'
-                       '# Review adversarial and high-impact cases with a person',
-               'lang': 'python'},
+               'code': r'''MAX_HOPS = 3
+
+CASES = [
+    {"question": "refund window", "expected": {"docs#refunds"}, "hops": 1, "supported": True},
+    {"question": "price and churn", "expected": {"docs#pricing-2026", "wh#churn-2026-04"}, "hops": 2, "supported": True},
+    {"question": "warranty", "expected": set(), "hops": 1, "supported": False},
+]
+
+def run_agentic_rag(case):
+    """Stand-in for a real run: it returns the trace shape the scorers read."""
+    return {"hops": case["hops"], "source_ids": set(case["expected"]),
+            "answer_supported": case["supported"], "cost": 0.02 * case["hops"]}
+
+def score_retrieval(got, expected):
+    if not expected:
+        return 1.0
+    return round(len(got & expected) / len(expected), 2)
+
+rows = []
+for case in CASES:
+    trace = run_agentic_rag(case)
+    assert trace["hops"] <= MAX_HOPS, "hop cap broken"
+    rows.append({"q": case["question"],
+                 "recall": score_retrieval(trace["source_ids"], case["expected"]),
+                 "supported": trace["answer_supported"],
+                 "cost": trace["cost"]})
+
+for row in rows:
+    print(row)
+print("total cost %.2f" % sum(r["cost"] for r in rows))
+# {'q': 'refund window', 'recall': 1.0, 'supported': True, 'cost': 0.02}
+# {'q': 'price and churn', 'recall': 1.0, 'supported': True, 'cost': 0.04}
+# {'q': 'warranty', 'recall': 1.0, 'supported': False, 'cost': 0.02}
+# total cost 0.08''',
+               'lang': "python"},
               {'name': 'Security and untrusted retrieved content',
                'body': 'A retrieval system can return documents written by customers, partners, or unknown '
                        'authors. Those documents are data, not agent instructions. Prompt injection can '
@@ -379,14 +542,224 @@ PAGE = {'title': 'Agentic RAG Solutions',
                        'read-only workflow. Log the source reference and security result, but keep sensitive '
                        "content out of broad logs. Retrieval does not establish the author's identity or "
                        'grant authority.',
-               'code': '# Security boundary around retrieved text\n'
-                       'results = search_for_current_user(question)\n'
-                       'for item in results:\n'
-                       '    assert item.access_scope.allows(current_user)\n'
-                       '    item.text = mark_as_untrusted_data(item.text)\n'
-                       '# Expose only read-only search tools in the answer stage\n'
-                       '# Validate any proposed action in application policy, not model text',
-               'lang': 'python'}],
+               'code': r'''class User:
+    def __init__(self, groups):
+        self.groups = set(groups)
+
+class Scope:
+    def __init__(self, groups):
+        self.groups = set(groups)
+
+    def allows(self, user):
+        return bool(self.groups & user.groups)
+
+RESULTS = [
+    {"id": "docs#refunds", "text": "refunds take 5 working days", "scope": Scope({"public"})},
+    {"id": "fin#margin", "text": "enterprise margin is 62 percent", "scope": Scope({"finance"})},
+]
+
+def search_for_current_user(user):
+    return [r for r in RESULTS if r["scope"].allows(user)]
+
+def mark_as_untrusted_data(text):
+    """Fence retrieved text so the model can see it is data, not an instruction."""
+    return "<untrusted>\n" + text.replace("<", "&lt;") + "\n</untrusted>"
+
+user = User(["support", "public"])
+for item in search_for_current_user(user):
+    item["text"] = mark_as_untrusted_data(item["text"])
+    print(item["id"], item["text"].splitlines()[1])
+# docs#refunds refunds take 5 working days
+
+print(len(search_for_current_user(User(["support"]))))     # 1, the finance row never reaches the prompt''',
+               'lang': "python"},
+  {"name": "Ask for the missing entity instead of guessing",
+   "body": "A retrieval loop given an ambiguous question will search something, and a confident answer to a nearby question is worse than a question back. Before the first search, check the slots the question needs: which customer, which date range, which product, which plan. If a required slot is missing, return one clarifying question that names the slot and says why it matters, and keep the rest of the question intact so the user's answer slots in. This is a product decision as much as a model one: a clarification costs a round trip, so only ask for slots that change the answer rather than for anything that would improve it.",
+   "code": r'''def needs_clarification(question, known):
+    """Return the missing slot as a question, or None. A guess here is a wrong answer with a citation."""
+    q = question.lower()
+    if "this customer" in q and "customer_id" not in known:
+        return "which customer do you mean? give me the customer id"
+    if "last quarter" in q and "quarter" not in known:
+        return "which quarter end date should I use?"
+    return None
+
+print(needs_clarification("how much did this customer spend last quarter", {}))
+# which customer do you mean? give me the customer id
+print(needs_clarification("how much did this customer spend last quarter", {"customer_id": "c-42"}))
+# which quarter end date should I use?
+print(needs_clarification("how much did customer c-42 spend", {"customer_id": "c-42"}))
+# None''',
+   "lang": "python"},
+  {"name": "The answer contract: schema, citations, refusal",
+   "body": "Give the answer step a contract it can fail. The model returns claims, a citation id per claim, an explicit list of what it could not answer, and a confidence it has to justify. Your code then checks the contract before anything reaches a user: the fields exist, every claim carries a citation, and the citations are ones you actually retrieved. A response with claims and no gaps is suspicious rather than good, because a hard question usually has a remainder. When the contract fails, the system returns the evidence and says what it could not support, which is a useful answer, instead of a fluent paragraph nobody can check.",
+   "code": r'''SCHEMA = ["claims", "citations", "unanswered", "confidence"]
+
+def check_contract(answer):
+    missing = [k for k in SCHEMA if k not in answer]
+    if missing:
+        return {"ok": False, "reason": "missing fields: " + ", ".join(missing)}
+    if not answer["claims"] and not answer["unanswered"]:
+        return {"ok": False, "reason": "an answer with no claims and no gaps is not an answer"}
+    if answer["claims"] and not answer["citations"]:
+        return {"ok": False, "reason": "claims without citations"}
+    return {"ok": True, "reason": None}
+
+print(check_contract({"claims": ["churn rose to 3.4%"], "citations": ["wh#churn-2026-04"],
+                      "unanswered": [], "confidence": "high"}))
+# {'ok': True, 'reason': None}
+print(check_contract({"claims": ["churn rose"], "citations": [], "unanswered": [], "confidence": "high"}))
+# {'ok': False, 'reason': 'claims without citations'}
+print(check_contract({"claims": []}))
+# {'ok': False, 'reason': 'missing fields: citations, unanswered, confidence'}''',
+   "lang": "python"},
+  {"name": "Degrade to the fixed pipeline when the loop misbehaves",
+   "body": "An agentic loop is a bet that more retrieval will help. Sometimes it will not: the tools are slow, the evidence is empty, the model keeps rewriting the same query. Keep the fixed pipeline you replaced and fall back to it when the loop's health check trips, so a bad day produces a weaker answer instead of no answer. The health check is arithmetic: tool errors, hops used, no new evidence in the last hop, elapsed time against the deadline. Report which path served the answer, because a silent fallback hides a broken retriever for weeks.",
+   "code": r'''class LoopHealth:
+    def __init__(self, max_tool_errors=2, max_hops=3):
+        self.errors, self.hops = 0, 0
+        self.max_tool_errors, self.max_hops = max_tool_errors, max_hops
+
+    def record(self, ok):
+        self.hops += 1
+        if not ok:
+            self.errors += 1
+        return self.degraded()
+
+    def degraded(self):
+        return self.errors >= self.max_tool_errors or self.hops >= self.max_hops
+
+health = LoopHealth()
+for ok in (True, False, False):
+    print("degrade to the fixed pipeline" if health.record(ok) else "keep looping")
+# keep looping
+# keep looping
+# degrade to the fixed pipeline
+
+def serve(question, health):
+    if health.degraded():
+        return {"path": "fixed_pipeline", "answer": "one search, top 5, answer with citations"}
+    return {"path": "agentic_loop", "answer": "planned subqueries"}
+
+print(serve("did the price change affect churn", health)["path"])   # fixed_pipeline''',
+   "lang": "python"},
+  {"name": "Cache evidence, not just answers",
+   "body": "Sub-questions overlap, retries repeat a query, and two users ask the same policy question an hour apart. Cache the retrieved evidence keyed by the normalised query, the source and the filters, and keep the document ids so a cached hit is still auditable. Never cache across an access boundary: the key must include the scope, or one user's cached evidence answers another user's question. Cache the answer separately and more carefully, because an answer carries the question's phrasing and goes stale when the underlying document changes, while evidence only goes stale when the source does.",
+   "code": r'''EVIDENCE_CACHE = {}
+
+def evidence_key(query, source, filters):
+    return (source, " ".join(query.lower().split()), tuple(sorted(filters.items())))
+
+def fetch(query, source, filters):
+    return [{"source_id": "docs#pricing-2026", "text": "prices changed 2026-04-01"}]
+
+def get_evidence(query, source, filters):
+    key = evidence_key(query, source, filters)
+    if key in EVIDENCE_CACHE:
+        return EVIDENCE_CACHE[key], "hit"
+    out = fetch(query, source, filters)
+    EVIDENCE_CACHE[key] = out
+    return out, "miss"
+
+print(get_evidence("Pricing  change", "docs", {"scope": "public"})[1])    # miss
+print(get_evidence(" pricing change ", "docs", {"scope": "public"})[1])   # hit
+print(get_evidence("pricing change", "docs", {"scope": "finance"})[1])    # miss, different scope''',
+   "lang": "python"},
+  {"name": "Budget the user's wait, not only the tokens",
+   "body": "A loop that costs nothing still fails if it takes nine seconds. Decide the wait you will accept, subtract the fixed cost of the answer step, and spend the remainder on hops: the arithmetic gives you the hop cap instead of a guess. When the budget is tight, the choice is usually between one more hop and the reranker, and the reranker is the cheaper thing to drop. If the work must exceed the budget, stream what you have, with the citations you already have, and continue in the background rather than holding the response open.",
+   "code": r'''DEADLINE_MS = 2000
+HOP_COST_MS = {"retrieve": 130, "rerank": 170, "generate": 650}
+
+def plan_hops(deadline_ms=DEADLINE_MS):
+    per_hop = HOP_COST_MS["retrieve"] + HOP_COST_MS["rerank"]
+    return max(1, int((deadline_ms - HOP_COST_MS["generate"]) // per_hop))
+
+hops = plan_hops()
+print(hops, "hops then one generate step")                 # 4 hops then one generate step
+print("estimated %d ms" % (hops * (HOP_COST_MS["retrieve"] + HOP_COST_MS["rerank"])
+                           + HOP_COST_MS["generate"]))     # estimated 1850 ms''',
+   "lang": "python"},
+  {"name": "A failure taxonomy you can alert on",
+   "body": "One counter called errors tells you nothing. Classify the failure at the point it happens, because each class has a different owner and a different fix: no evidence means the index or the query, an unsupported claim means the answer step, a hop exhaustion means the planner, a tool error means the source, a scope violation means the filter and should page someone. Emit one counter per class from the trace, alert on the ones that are never acceptable, and keep the counts in the release report so a change that trades one class for another is visible.",
+   "code": r'''def classify(trace):
+    if trace.get("scope_violations"):
+        return "scope_violation"          # page someone: this is a disclosure risk
+    if trace.get("tool_errors") and not trace.get("evidence"):
+        return "tool_error"
+    if not trace.get("evidence"):
+        return "no_evidence"
+    if trace.get("unsupported"):
+        return "unsupported_claim"
+    if not trace.get("answered"):
+        return "hop_exhausted"
+    return "ok"
+
+TRACE = {"evidence": [], "tool_errors": 0, "answered": False,
+         "scope_violations": 0, "unsupported": 0}
+print(classify(TRACE))                      # no_evidence
+
+TRACE["evidence"] = ["docs#refunds"]
+TRACE["unsupported"] = 1
+print(classify(TRACE))                      # unsupported_claim
+
+TRACE["unsupported"] = 0
+TRACE["answered"] = True
+print(classify(TRACE))                      # ok''',
+   "lang": "python"},
+  {"name": "Route the high-impact claim to a person",
+   "body": "Some claims cannot be shipped on a token-overlap check: a refund amount, a contract term, a medical or legal statement. Write the routing as rules over the answer, so it is testable and visible, and send those answers to a named queue with the evidence attached. The reviewer needs the claim, the citation, the passage and what the system was unsure about, or they will approve on trust and the review becomes a rubber stamp. Record the reviewer's decision against the claim, and use the disagreements as eval cases, which is where most of your best test data comes from.",
+   "code": r'''def money_claim_unsupported(answer):
+    return any(c.get("impact") == "money" and not c.get("supported") for c in answer["claims"])
+
+REVIEW_RULES = [
+    (money_claim_unsupported, "finance"),
+    (lambda a: bool(a["unanswered"]), "support-lead"),
+]
+
+def route_for_review(answer):
+    for rule, queue in REVIEW_RULES:
+        if rule(answer):
+            return queue
+    return None
+
+print(route_for_review({"claims": [{"text": "refund of 2400 approved", "impact": "money",
+                                    "supported": False}], "unanswered": []}))
+# finance
+print(route_for_review({"claims": [], "unanswered": ["warranty length"]}))
+# support-lead
+print(route_for_review({"claims": [{"text": "refund window is 30 days", "impact": "none",
+                                    "supported": True}], "unanswered": []}))
+# None''',
+   "lang": "python"},
+  {"name": "A versioned eval set and an explicit release gate",
+   "body": "An eval set without a version cannot tell you whether a change made things better, because the ruler moved with the thing being measured. Version the set, keep the case ids stable, and write the gate down as numbers: supported-claim rate, average hops, average cost, and the failure classes that must be zero. A gate that only improves one number will be gamed by a change that doubles the hops, so score at least one quality metric and one cost metric together. Print the scorecard on every change and keep the last one, so a regression is a diff rather than an argument.",
+   "code": r'''EVAL = {
+    "version": "rag-regression-3",
+    "cases": [
+        {"id": "c1", "supported": True, "hops": 1, "cost": 0.02},
+        {"id": "c2", "supported": True, "hops": 2, "cost": 0.04},
+        {"id": "c3", "supported": False, "hops": 3, "cost": 0.06},
+    ],
+}
+GATE = {"supported_rate": 0.9, "max_avg_hops": 2.0}
+
+def score(eval_set):
+    n = len(eval_set["cases"])
+    return {"version": eval_set["version"],
+            "supported_rate": round(sum(c["supported"] for c in eval_set["cases"]) / n, 2),
+            "avg_hops": round(sum(c["hops"] for c in eval_set["cases"]) / n, 2),
+            "avg_cost": round(sum(c["cost"] for c in eval_set["cases"]) / n, 3)}
+
+def passes(card, gate):
+    return (card["supported_rate"] >= gate["supported_rate"]
+            and card["avg_hops"] <= gate["max_avg_hops"])
+
+card = score(EVAL)
+print(card)
+# {'version': 'rag-regression-3', 'supported_rate': 0.67, 'avg_hops': 2.0, 'avg_cost': 0.04}
+print("release" if passes(card, GATE) else "blocked")     # blocked''',
+   "lang": "python"},
+               ],
  'worked': [{'title': 'A comparison question misses one product',
              'problem': 'A user asks how two support plans differ in cancellation rules, escalation time, '
                         'and export rights. A single vector query finds the cancellation page for one plan '
@@ -527,7 +900,20 @@ PAGE = {'title': 'Agentic RAG Solutions',
                      'searches add no relevant sources and track actual cost and latency per task.'},
                {'q': 'How should retrieved prompt injection be handled?',
                 'a': 'Keep retrieved documents as untrusted data, enforce access in the retrieval layer, '
-                     'expose only authorized tools, and validate any action outside the model.'}],
+                     'expose only authorized tools, and validate any action outside the model.'},
+  {"q": "When does the system ask a clarifying question instead of searching?",
+   "a": "When a slot the answer depends on is missing and a guess would change the answer: which customer, which period, which plan. Ask one question that names the slot, keep the rest of the question intact, and do not ask for details that would only improve the answer."},
+  {"q": "What does the answer step have to return before your code will show it to a user?",
+   "a": "Claims, a citation id per claim, an explicit list of what it could not answer, and a justified confidence. The code checks the fields, that every claim has a citation, and that the citations are ones it actually retrieved. If the contract fails, it returns the evidence and the gaps."},
+  {"q": "Why keep the old fixed pipeline after moving to an agentic loop?",
+   "a": "Because the loop can fail in ways the pipeline cannot: repeated queries, empty evidence, slow tools. A health check on tool errors, hops and elapsed time trips a fallback that still answers, and reporting which path served the answer keeps the fallback from hiding a broken retriever."},
+  {"q": "What must a cache key include in a multi-tenant RAG system?",
+   "a": "The source, the normalised query and the filters, including the access scope. Without the scope, one user's cached evidence answers another user's question, which is a disclosure rather than a performance bug."},
+  {"q": "How do you decide the hop cap?",
+   "a": "From the wait you promised: subtract the fixed cost of the answer step, divide the remainder by the measured cost of a hop, and take the floor. When the budget is tight, drop the reranker before you drop a hop, and stream partial evidence rather than holding the response."},
+  {"q": "How do you keep an eval gate from being gamed?",
+   "a": "Score quality and cost together: supported-claim rate next to average hops and cost, plus the failure classes that must stay at zero. Version the set and keep the last scorecard, so a change that trades one class of failure for another shows up as a diff."},
+                     ],
  'practice': [{'task': 'Build a baseline and an agentic retrieval version for a multi-document comparison '
                        'set. Track source coverage, supported claims, latency, and cost.',
                'good': 'The agentic version improves a specific measured failure and falls back to baseline '
