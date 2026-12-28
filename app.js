@@ -706,6 +706,20 @@ function route() {
 }
 
 document.addEventListener("click", function (e) {
+  // a contents entry is a plain #section link: scroll to it here, before the hash
+  // changes, so the router never sees it and the page can never re-render as home
+  var jump = e.target.closest ? e.target.closest('a[href^="#"]') : null;
+  if (jump) {
+    var href = jump.getAttribute("href") || "";
+    if (href.length > 1 && href.charAt(1) !== "/") {
+      var el = document.getElementById(href.slice(1));
+      if (el) {
+        e.preventDefault();
+        el.scrollIntoView();
+        return;
+      }
+    }
+  }
   var ionly = e.target.closest ? e.target.closest("[data-ionly]") : null;
   if (ionly) {
     document.body.classList.toggle("ionly");
