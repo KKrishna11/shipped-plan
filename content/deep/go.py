@@ -613,46 +613,21 @@ INTERVIEW_KINDS = [
  "debugging", "fundamentals", "practical", "practical", "system design",
 ]
 
-DIAGRAMS = {"concept": {
- "One binary, one module: how Go builds": {
-  "svg": chain([
-   {"t": "go.mod and packages", "s": "declare the module and what it imports", "f": "fails here: go cannot find main module when you build outside the module root"},
-   {"t": "Compiler", "s": "type checks every package, refuses unused imports and variables", "f": "fails here: declared and not used, or imported and not used, and the build stops"},
-   {"t": "Linker", "s": "pulls in the runtime and the collector, writes one executable", "f": "fails here: cgo pulled in a dynamic library and the binary is no longer static"},
-   {"t": "The binary", "s": "one file with no external dependencies", "f": "fails here: built for the wrong GOARCH and the container exits with exec format error"},
-   {"t": "Container", "s": "a copy into a distroless or scratch image", "f": "fails here: no shell and no CA certificates, so TLS calls fail with x509 unknown authority"},
-   {"t": "Process", "s": "starts in milliseconds and serves", "f": "fails here: no readiness check, so traffic arrives before the database pool is warm"},
-  ]),
-  "caption": "Six steps from a module to a running process, and what each one fails with.",
-  "steps": steps(
-   ("go.mod and packages", "name the module and record the exact dependency versions", "a build list resolved from go.mod and go.sum", "building outside the module root gives cannot find main module, and a missing go.sum entry stops the build rather than downloading silently"),
-   ("Compiler", "type checks each package independently and refuses unused imports and local variables", "object files and type information per package", "an unused variable is a build failure in Go, which feels harsh for a week and then removes a whole class of dead code"),
-   ("Linker", "combines packages with the runtime and the garbage collector into one executable", "a single binary with an entry point", "enabling cgo makes the binary depend on libc, so a scratch image no longer runs it and the fix is CGO_ENABLED=0"),
-   ("The binary", "is the whole program, with no interpreter to install", "a file you copy", "cross compiling without setting GOARCH correctly produces a binary the container refuses to exec, and the log line says exec format error"),
-   ("Container", "carries the binary and nothing else", "an image measured in tens of megabytes", "a distroless image has no CA bundle by default, so every HTTPS call fails with x509 certificate signed by unknown authority"),
-   ("Process", "starts in milliseconds, opens its listeners and pools, and serves", "responses", "without a readiness probe the load balancer sends traffic before the pool is connected, and the first requests fail on a cold connection"),
-  ),
+DIAGRAMS = {
+ "concept": {
+  'One binary, one module: how Go builds': {
+   "svg": chain([{'t': 'go.mod and packages', 's': 'declare the module and what it imports', 'f': 'fails here: go cannot find main module when you build outside the module root'}, {'t': 'Compiler', 's': 'type checks every package, refuses unused imports and variables', 'f': 'fails here: declared and not used, or imported and not used, and the build stops'}, {'t': 'Linker', 's': 'pulls in the runtime and the collector, writes one executable', 'f': 'fails here: cgo pulled in a dynamic library and the binary is no longer static'}, {'t': 'The binary', 's': 'one file with no external dependencies', 'f': 'fails here: built for the wrong GOARCH and the container exits with exec format error'}, {'t': 'Container', 's': 'a copy into a distroless or scratch image', 'f': 'fails here: no shell and no CA certificates, so TLS calls fail with x509 unknown authority'}, {'t': 'Process', 's': 'starts in milliseconds and serves', 'f': 'fails here: no readiness check, so traffic arrives before the database pool is warm'}]),
+   "caption": 'Six steps from a module to a running process, and what each one fails with.',
+   "steps": steps(('go.mod and packages', 'name the module and record the exact dependency versions', 'a build list resolved from go.mod and go.sum', 'building outside the module root gives cannot find main module, and a missing go.sum entry stops the build rather than downloading silently'), ('Compiler', 'type checks each package independently and refuses unused imports and local variables', 'object files and type information per package', 'an unused variable is a build failure in Go, which feels harsh for a week and then removes a whole class of dead code'), ('Linker', 'combines packages with the runtime and the garbage collector into one executable', 'a single binary with an entry point', 'enabling cgo makes the binary depend on libc, so a scratch image no longer runs it and the fix is CGO_ENABLED=0'), ('The binary', 'is the whole program, with no interpreter to install', 'a file you copy', 'cross compiling without setting GOARCH correctly produces a binary the container refuses to exec, and the log line says exec format error'), ('Container', 'carries the binary and nothing else', 'an image measured in tens of megabytes', 'a distroless image has no CA bundle by default, so every HTTPS call fails with x509 certificate signed by unknown authority'), ('Process', 'starts in milliseconds, opens its listeners and pools, and serves', 'responses', 'without a readiness probe the load balancer sends traffic before the pool is connected, and the first requests fail on a cold connection')),
+  },
+  'Goroutines, channels, and the leak you cannot see': {
+   "svg": chain([{'t': 'go f()', 's': 'allocates a small stack and hands the goroutine to the scheduler', 'f': 'fails here: the function captures a loop variable and every goroutine sees the last value'}, {'t': 'Scheduler', 's': 'runs goroutines on a small pool of OS threads, preempting at safe points', 'f': 'fails here: a tight loop with no function call used to starve others, fixed by async preemption but still a latency risk'}, {'t': 'Channel send or receive', 's': 'blocks until a peer is ready, or until the buffer has room', 'f': 'fails here: nobody ever receives, so the goroutine parks forever and leaks'}, {'t': 'select on ctx.Done', 's': 'gives the goroutine an exit when the caller gives up', 'f': 'fails here: no done case, so cancellation never reaches the blocked goroutine'}, {'t': 'Return and release', 's': 'the stack is freed and the count goes down', 'f': 'fails here: a defer that closes over a large buffer keeps it alive until the function returns'}, {'t': 'The process', 's': 'keeps running with a count that only goes up', 'f': 'fails here: memory crosses the container limit and the pod is OOMKilled with no panic in the log'}]),
+   "caption": "A goroutine's life, and the six places it stops living.",
+   "steps": steps(('go f()', 'starts a goroutine with its own small stack and a closure over the variables it uses', "a runnable goroutine in the scheduler's queue", 'capturing a loop variable by reference gives every goroutine the final value, which is why the loop body now shadows it with id := id'), ('Scheduler', 'multiplexes goroutines onto a bounded number of OS threads and preempts at safe points', 'running goroutines, and parked ones waiting for IO', 'a goroutine in a long computation without function calls delays everything else on that thread, which shows up as latency in unrelated handlers'), ('Channel operation', 'blocks the goroutine until a peer is ready or the buffer has space', 'a value, or a parked goroutine', 'a send on an unbuffered channel with no reader parks forever: the goroutine is alive, costs memory, and never runs again'), ('select on ctx.Done', 'adds an exit path so cancellation actually ends the goroutine', 'a return, and a released stack', 'without it, a request that the client abandoned leaves work running and goroutines accumulating, one per abandoned request'), ('Return', 'frees the stack and decrements the count', 'memory back to the runtime', 'a defer holding a reference to a large slice keeps the whole allocation alive until the function returns, which is a leak that looks like a cache'), ('The process', 'continues with a goroutine count that only rises', 'nothing: no error, no log', 'the only signal is the count and the heap, which is why runtime.NumGoroutine belongs in your metrics next to latency')),
+  },
  },
- "Goroutines, channels, and the leak you cannot see": {
-  "svg": chain([
-   {"t": "go f()", "s": "allocates a small stack and hands the goroutine to the scheduler", "f": "fails here: the function captures a loop variable and every goroutine sees the last value"},
-   {"t": "Scheduler", "s": "runs goroutines on a small pool of OS threads, preempting at safe points", "f": "fails here: a tight loop with no function call used to starve others, fixed by async preemption but still a latency risk"},
-   {"t": "Channel send or receive", "s": "blocks until a peer is ready, or until the buffer has room", "f": "fails here: nobody ever receives, so the goroutine parks forever and leaks"},
-   {"t": "select on ctx.Done", "s": "gives the goroutine an exit when the caller gives up", "f": "fails here: no done case, so cancellation never reaches the blocked goroutine"},
-   {"t": "Return and release", "s": "the stack is freed and the count goes down", "f": "fails here: a defer that closes over a large buffer keeps it alive until the function returns"},
-   {"t": "The process", "s": "keeps running with a count that only goes up", "f": "fails here: memory crosses the container limit and the pod is OOMKilled with no panic in the log"},
-  ]),
-  "caption": "A goroutine's life, and the six places it stops living.",
-  "steps": steps(
-   ("go f()", "starts a goroutine with its own small stack and a closure over the variables it uses", "a runnable goroutine in the scheduler's queue", "capturing a loop variable by reference gives every goroutine the final value, which is why the loop body now shadows it with id := id"),
-   ("Scheduler", "multiplexes goroutines onto a bounded number of OS threads and preempts at safe points", "running goroutines, and parked ones waiting for IO", "a goroutine in a long computation without function calls delays everything else on that thread, which shows up as latency in unrelated handlers"),
-   ("Channel operation", "blocks the goroutine until a peer is ready or the buffer has space", "a value, or a parked goroutine", "a send on an unbuffered channel with no reader parks forever: the goroutine is alive, costs memory, and never runs again"),
-   ("select on ctx.Done", "adds an exit path so cancellation actually ends the goroutine", "a return, and a released stack", "without it, a request that the client abandoned leaves work running and goroutines accumulating, one per abandoned request"),
-   ("Return", "frees the stack and decrements the count", "memory back to the runtime", "a defer holding a reference to a large slice keeps the whole allocation alive until the function returns, which is a leak that looks like a cache"),
-   ("The process", "continues with a goroutine count that only rises", "nothing: no error, no log", "the only signal is the count and the heap, which is why runtime.NumGoroutine belongs in your metrics next to latency"),
-  ),
- },
-}}
+ "company": {},
+}
 
 VIDEOS = {
  "One binary, one module: how Go builds": {
