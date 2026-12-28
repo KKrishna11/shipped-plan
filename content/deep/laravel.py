@@ -652,46 +652,21 @@ INTERVIEW_KINDS = [
  "system design", "practical", "practical", "practical", "system design",
 ]
 
-DIAGRAMS = {"concept": {
- "One request, one kernel: the lifecycle and the container": {
-  "svg": chain([
-   {"t": "public/index.php", "s": "the only entry point; loads the autoloader and boots the app", "f": "fails here: a stale optimized autoloader gives Class not found for a class that exists"},
-   {"t": "Service providers", "s": "register bindings and boot config for every request", "f": "fails here: heavy work in register() runs on every request, including health checks"},
-   {"t": "HTTP kernel", "s": "runs global middleware, then the router", "f": "fails here: a middleware that throws returns 500 before any route logic runs"},
-   {"t": "Router and route middleware", "s": "match the path, apply auth, can, throttle", "f": "fails here: no match is a 404, a failed can is a 403, a missing CSRF token is a 419"},
-   {"t": "Controller and container", "s": "build the controller with its dependencies, call the action", "f": "fails here: an interface with no binding is not instantiable, and the error names the class"},
-   {"t": "Response", "s": "view, JSON or redirect, back out through the same middleware", "f": "fails here: a Blade error inside the view throws after the action already wrote data"},
-  ]),
-  "caption": "Six steps from index.php to bytes, and what each one fails with.",
-  "steps": steps(
-   ("public/index.php", "loads Composer's autoloader and boots the application kernel", "an application instance with providers registered", "an optimized autoloader built before a class was added means Class not found until composer dump-autoload runs"),
-   ("Service providers", "register container bindings and boot framework pieces like the database and queue", "bindings in the container, and a booted framework", "a provider that queries the database or calls an API on boot adds that cost to every request, including the health check"),
-   ("HTTP kernel", "runs global middleware such as trust proxies, CORS and maintenance mode", "the request, possibly modified, or an early response", "a throwing middleware returns 500 with an empty body, and the route never appears in the log"),
-   ("Router and route middleware", "match the path, then apply auth, can, throttle and signed", "a resolved route and an authorized user", "401 for no session, 403 for a failed policy, 419 for a CSRF mismatch, 429 for the limiter: each one names a different fix"),
-   ("Controller", "receives validated input and coordinates the domain work", "a response object, or an exception the handler renders", "an unbound interface gives BindingResolutionException at resolve time, which is why it fails on the route and not at boot"),
-   ("Response", "renders the view or serializes the payload and returns through the middleware stack", "HTTP status, headers and body", "a Blade exception after a successful write means the user sees 500 while the order exists: the write belongs in a job or before the render"),
-  ),
+DIAGRAMS = {
+ "concept": {
+  'One request, one kernel: the lifecycle and the container': {
+   "svg": chain([{'t': 'public/index.php', 's': 'the only entry point; loads the autoloader and boots the app', 'f': 'fails here: a stale optimized autoloader gives Class not found for a class that exists'}, {'t': 'Service providers', 's': 'register bindings and boot config for every request', 'f': 'fails here: heavy work in register() runs on every request, including health checks'}, {'t': 'HTTP kernel', 's': 'runs global middleware, then the router', 'f': 'fails here: a middleware that throws returns 500 before any route logic runs'}, {'t': 'Router and route middleware', 's': 'match the path, apply auth, can, throttle', 'f': 'fails here: no match is a 404, a failed can is a 403, a missing CSRF token is a 419'}, {'t': 'Controller and container', 's': 'build the controller with its dependencies, call the action', 'f': 'fails here: an interface with no binding is not instantiable, and the error names the class'}, {'t': 'Response', 's': 'view, JSON or redirect, back out through the same middleware', 'f': 'fails here: a Blade error inside the view throws after the action already wrote data'}]),
+   "caption": 'Six steps from index.php to bytes, and what each one fails with.',
+   "steps": steps(('public/index.php', "loads Composer's autoloader and boots the application kernel", 'an application instance with providers registered', 'an optimized autoloader built before a class was added means Class not found until composer dump-autoload runs'), ('Service providers', 'register container bindings and boot framework pieces like the database and queue', 'bindings in the container, and a booted framework', 'a provider that queries the database or calls an API on boot adds that cost to every request, including the health check'), ('HTTP kernel', 'runs global middleware such as trust proxies, CORS and maintenance mode', 'the request, possibly modified, or an early response', 'a throwing middleware returns 500 with an empty body, and the route never appears in the log'), ('Router and route middleware', 'match the path, then apply auth, can, throttle and signed', 'a resolved route and an authorized user', '401 for no session, 403 for a failed policy, 419 for a CSRF mismatch, 429 for the limiter: each one names a different fix'), ('Controller', 'receives validated input and coordinates the domain work', 'a response object, or an exception the handler renders', 'an unbound interface gives BindingResolutionException at resolve time, which is why it fails on the route and not at boot'), ('Response', 'renders the view or serializes the payload and returns through the middleware stack', 'HTTP status, headers and body', 'a Blade exception after a successful write means the user sees 500 while the order exists: the write belongs in a job or before the render')),
+  },
+  'Queues, jobs, retries, and idempotency': {
+   "svg": chain([{'t': 'Request commits', 's': 'writes the order row, then dispatches a job', 'f': 'fails here: dispatching before commit, so the worker looks up a row that is not visible yet'}, {'t': 'Queue store', 's': 'holds the job payload in Redis, database or SQS', 'f': 'fails here: a closure or a model with a closure cannot be serialized'}, {'t': 'Worker picks it up', 's': 'runs handle() under tries and a timeout', 'f': 'fails here: timeout kills the process mid job, so the work is retried from the start'}, {'t': 'External call', 's': 'charges a card or sends mail, with an idempotency key', 'f': 'fails here: the call succeeds but the response is lost, so the retry charges again'}, {'t': 'Retry or fail', 's': 'backoff, then the failed_jobs table after the last try', 'f': 'fails here: nobody watches failed_jobs, so the work is simply never done'}, {'t': 'Deploy restarts workers', 's': 'queue:restart makes workers boot the new code', 'f': "fails here: without it the worker runs last week's code and the fix never lands"}]),
+   "caption": 'A job is an attempt, not an event: six places it can run twice or not at all.',
+   "steps": steps(('Request commits', 'writes the database rows and hands the job to the queue', 'a job class name and a serialized payload', 'dispatching inside a transaction lets the worker run before the commit, so it reads a row that does not exist yet: use afterCommit'), ('Queue store', 'persists the payload until a worker reserves it', 'a reserved job with an attempt count', "anything not serializable, a closure or a resource, fails at dispatch with Serialization of 'Closure' is not allowed"), ('Worker', 'calls handle, enforces the timeout and counts the attempt', 'a result, or an exception that decides retry or fail', "a timeout kills the process, so the job's own cleanup never runs and the next attempt starts from an unknown state"), ('External call', 'performs the side effect outside your database', 'a provider response, and a row recording it', 'the classic: the charge succeeds, the response is lost, the retry charges again unless an idempotency key is sent'), ('Retry or fail', 'applies backoff, then moves the job to failed_jobs', 'a row in failed_jobs with the exception', 'without alerting, failed_jobs grows silently and customers wait for emails that will never send'), ('Deploy', 'restarts workers so they load the new release', 'a worker process running the current code', 'skipping queue:restart leaves the old code running for days, which looks like a bug that will not die')),
+  },
  },
- "Queues, jobs, retries, and idempotency": {
-  "svg": chain([
-   {"t": "Request commits", "s": "writes the order row, then dispatches a job", "f": "fails here: dispatching before commit, so the worker looks up a row that is not visible yet"},
-   {"t": "Queue store", "s": "holds the job payload in Redis, database or SQS", "f": "fails here: a closure or a model with a closure cannot be serialized"},
-   {"t": "Worker picks it up", "s": "runs handle() under tries and a timeout", "f": "fails here: timeout kills the process mid job, so the work is retried from the start"},
-   {"t": "External call", "s": "charges a card or sends mail, with an idempotency key", "f": "fails here: the call succeeds but the response is lost, so the retry charges again"},
-   {"t": "Retry or fail", "s": "backoff, then the failed_jobs table after the last try", "f": "fails here: nobody watches failed_jobs, so the work is simply never done"},
-   {"t": "Deploy restarts workers", "s": "queue:restart makes workers boot the new code", "f": "fails here: without it the worker runs last week's code and the fix never lands"},
-  ]),
-  "caption": "A job is an attempt, not an event: six places it can run twice or not at all.",
-  "steps": steps(
-   ("Request commits", "writes the database rows and hands the job to the queue", "a job class name and a serialized payload", "dispatching inside a transaction lets the worker run before the commit, so it reads a row that does not exist yet: use afterCommit"),
-   ("Queue store", "persists the payload until a worker reserves it", "a reserved job with an attempt count", "anything not serializable, a closure or a resource, fails at dispatch with Serialization of 'Closure' is not allowed"),
-   ("Worker", "calls handle, enforces the timeout and counts the attempt", "a result, or an exception that decides retry or fail", "a timeout kills the process, so the job's own cleanup never runs and the next attempt starts from an unknown state"),
-   ("External call", "performs the side effect outside your database", "a provider response, and a row recording it", "the classic: the charge succeeds, the response is lost, the retry charges again unless an idempotency key is sent"),
-   ("Retry or fail", "applies backoff, then moves the job to failed_jobs", "a row in failed_jobs with the exception", "without alerting, failed_jobs grows silently and customers wait for emails that will never send"),
-   ("Deploy", "restarts workers so they load the new release", "a worker process running the current code", "skipping queue:restart leaves the old code running for days, which looks like a bug that will not die"),
-  ),
- },
-}}
+ "company": {},
+}
 
 VIDEOS = {
  "One request, one kernel: the lifecycle and the container": {
