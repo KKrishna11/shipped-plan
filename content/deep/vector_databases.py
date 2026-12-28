@@ -506,7 +506,342 @@ assert problems == []
 
 health["recall_at_10"] = 0.81
 assert outside_budget(health, BUDGET) == ["recall_at_10"], "a recall drop must page someone"''',
-               'lang': 'python'}],
+               'lang': 'python'},
+  {"name": "Quantisation: memory for recall",
+   "body": r"""A float32 vector of 1,536 dimensions is 6 KB before any index overhead, so ten million of them is 60 GB of raw vectors and rather more once the graph links are counted. Quantisation is the lever: store each component in fewer bits, or compress the whole vector into a short code, and the index fits in memory at the cost of some accuracy. Scalar quantisation to int8 is the safe default, because the loss is small and the speedup is real. Product quantisation and binary codes compress much harder and need a rescoring pass with the original vectors to recover the ranking. The mistake is turning compression on to fix a memory problem without measuring recall afterwards, because the index keeps answering and the answers get quietly worse.""",
+   "code": r'''import numpy as np
+
+rng = np.random.default_rng(7)
+vectors = rng.normal(size=(5000, 384)).astype(np.float32)
+queries = rng.normal(size=(50, 384)).astype(np.float32)
+
+
+def quantise_int8(v: np.ndarray):
+    """Per-vector scale, so one outlier dimension does not flatten the rest."""
+    scale = np.abs(v).max(axis=1, keepdims=True) / 127.0
+    codes = np.round(v / scale).astype(np.int8)
+    return codes, scale
+
+
+def dequantise(codes: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    return codes.astype(np.float32) * scale
+
+
+codes, scale = quantise_int8(vectors)
+restored = dequantise(codes, scale)
+error = np.linalg.norm(vectors - restored, axis=1) / np.linalg.norm(vectors, axis=1)
+print("mean relative error %.4f" % error.mean())
+
+# and the number that matters: does the top 10 change?
+def top_k(matrix: np.ndarray, q: np.ndarray, k: int = 10):
+    scores = matrix @ q
+    return np.argsort(-scores)[:k]
+
+
+changed = 0
+for q in queries:
+    changed += len(set(top_k(vectors, q)) ^ set(top_k(restored, q)))
+print("positions changed in top 10: %.1f of 10" % (changed / len(queries)))''',
+   "lang": "python"},
+  {"name": "Multi-tenancy: collection, namespace, or filter",
+   "body": r"""Three ways to keep tenants apart, with different failure modes. A collection per tenant gives the cleanest isolation and the loudest cost, because every tenant needs its own index, its own build and its own memory floor. A namespace or partition key inside one collection groups vectors so the search engine can restrict the candidate set before it searches, which is cheap and still physical. A filter on a tenant field is the most flexible and the easiest to get wrong, because it depends on every query remembering the filter and on the index applying it before the top-k rather than after. Whichever you pick, the test is the same: a query without the tenant predicate must be impossible to write, not merely discouraged.""",
+   "code": r'''-- pgvector: a tenant column, a composite index, and a guard the schema enforces
+CREATE TABLE chunks (
+    id          bigserial PRIMARY KEY,
+    tenant_id   text NOT NULL,
+    source      text NOT NULL,
+    body        text NOT NULL,
+    embedding   vector(1536) NOT NULL
+);
+
+-- the index is per tenant, so a query cannot scan across them by accident
+CREATE INDEX chunks_tenant_embedding_idx
+    ON chunks USING hnsw (embedding vector_cosine_ops)
+    WHERE tenant_id IS NOT NULL;
+
+-- row level security: the database refuses a query with no tenant set
+ALTER TABLE chunks ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON chunks
+    USING (tenant_id = current_setting('app.tenant_id', true));
+
+-- every request sets the tenant before it searches
+SET LOCAL app.tenant_id = 'acme';
+
+SELECT id, source, 1 - (embedding <=> $1) AS score
+FROM chunks
+ORDER BY embedding <=> $1
+LIMIT 10;''',
+   "lang": "sql"},
+  {"name": "Measuring recall: the number you can quote",
+   "body": r"""Approximate search has a quality setting, and the only way to know what it costs is to measure it against the truth. Build a small evaluation set of real queries, compute the exact top-k with a full scan, then compare what the index returns: recall@k is the share of the true neighbours that came back. Run it at the settings you intend to ship, and again at the settings you intend to fall back to under load, because recall is not one number, it is a curve against latency. Keep the query set and the ground truth in the repository so the next index parameter change is measured rather than argued about.""",
+   "code": r'''import numpy as np
+
+rng = np.random.default_rng(11)
+corpus = rng.normal(size=(20000, 128)).astype(np.float32)
+queries = rng.normal(size=(100, 128)).astype(np.float32)
+corpus /= np.linalg.norm(corpus, axis=1, keepdims=True)
+queries /= np.linalg.norm(queries, axis=1, keepdims=True)
+
+
+def exact_top_k(q: np.ndarray, k: int) -> list[int]:
+    return np.argsort(-(corpus @ q))[:k].tolist()
+
+
+def recall_at_k(approx_fn, k: int = 10) -> float:
+    hits = 0
+    for q in queries:
+        truth = set(exact_top_k(q, k))
+        got = set(approx_fn(q, k))
+        hits += len(truth & got) / k
+    return hits / len(queries)
+
+
+def tiny_ef_search(q: np.ndarray, k: int) -> list[int]:
+    """Stand-in for the index at a low quality setting: it misses some neighbours."""
+    scores = corpus @ q
+    candidates = np.argsort(-scores)[: k * 3]
+    return candidates[:k].tolist()
+
+
+print("recall@10 = %.3f" % recall_at_k(tiny_ef_search, k=10))''',
+   "lang": "python"},
+  {"name": "Read after write: the upsert that is not searchable yet",
+   "body": r"""Most vector stores acknowledge a write before the vector is searchable. The index is a separate structure with its own refresh or segment merge, so a record written a second ago can be missing from a search for a few seconds, or until a refresh. That is fine for a nightly ingestion and wrong for a support tool where someone edits a document and immediately searches for it. The fixes are ordered: know the consistency setting and what it costs, refresh explicitly on the write path when the product needs it, and fall back to a direct lookup by id so the record the user just changed is always found. Do not paper over it with a sleep in the client.""",
+   "code": r'''import time
+
+
+def upsert_and_confirm(client, collection: str, record: dict, timeout_s: float = 5.0):
+    """Write, then wait until the store can actually find it."""
+    client.upsert(collection=collection, points=[record], wait=True)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        found = client.retrieve(collection=collection, ids=[record["id"]])
+        if found:
+            return True
+        time.sleep(0.05)
+    raise TimeoutError(f"{record['id']} acknowledged but not retrievable")
+
+
+def search_with_fallback(client, collection: str, query_vector, just_written_id: str):
+    hits = client.search(collection=collection, vector=query_vector, limit=10)
+    if any(h["id"] == just_written_id for h in hits):
+        return hits
+    direct = client.retrieve(collection=collection, ids=[just_written_id])
+    return direct + hits[:9]        # the edit is present even before the index catches up''',
+   "lang": "python"},
+  {"name": "When a vector database is the wrong tool",
+   "body": r"""A vector database earns its place when the corpus is large, the queries are open ended, and the latency budget rules out a full scan. Below that, it is a second system to run for a problem a database you already have can solve. Fifty thousand rows scan in milliseconds with a matrix multiply, and Postgres does it inside the transaction that already holds the data. Exact term matching, codes, names and identifiers are still better served by a text index, and a filter over a few thousand rows is a SQL query rather than a similarity search. The honest answer in an interview starts with the size and the query shape, not with the name of a product.""",
+   "code": r'''-- exact search over a modest table, inside the database that already has the data
+SELECT id, source, body, 1 - (embedding <=> $1) AS score
+FROM chunks
+WHERE tenant_id = $2
+ORDER BY embedding <=> $1
+LIMIT 10;
+
+-- and the case vector search handles badly: an exact code or a rare name
+SELECT id, source, body
+FROM chunks
+WHERE tenant_id = $2
+  AND body ILIKE '%INV-2027-0042%'
+LIMIT 10;
+
+-- with a text index behind it, so the second query does not scan
+CREATE INDEX chunks_body_trgm_idx ON chunks USING gin (body gin_trgm_ops);''',
+   "lang": "sql"},
+  {"name": "Scaling out: shards, replicas, and the hot shard",
+   "body": r"""A single index has a ceiling that arrives as latency rather than as an error: the graph no longer fits in memory, the build takes hours, or one tenant's traffic starves the rest. Sharding fixes it by splitting the vectors across indexes, and the routing decision becomes part of your application: hash the record id for even spread, or route by tenant when one tenant is much larger than the others. Replicas fix availability and read throughput, at the cost of memory and of a lag that shows up as a stale result. The failure to watch for is the hot shard, where the routing key is skewed and one index takes most of the traffic while the others idle.""",
+   "code": r'''import hashlib
+
+
+def shard_for(record_id: str, shards: int) -> int:
+    """Stable routing: the same id always lands on the same shard."""
+    digest = hashlib.sha256(record_id.encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") % shards
+
+
+def check_balance(ids: list[str], shards: int) -> dict[int, int]:
+    counts = {i: 0 for i in range(shards)}
+    for record_id in ids:
+        counts[shard_for(record_id, shards)] += 1
+    return counts
+
+
+if __name__ == "__main__":
+    sample = [f"doc-{i}" for i in range(100_000)]
+    counts = check_balance(sample, shards=8)
+    smallest, largest = min(counts.values()), max(counts.values())
+    print(counts)
+    print("skew %.1f%%" % (100 * (largest - smallest) / largest))
+    # a tenant-per-shard layout breaks this test on purpose: one large tenant
+    # owns a shard, so route by tenant only when the tenant sizes are known''',
+   "lang": "python"},
+  {"name": "The rebuild is a job: blue-green indexes and a cutover you can reverse",
+   "body": r"""Changing the embedding model, the dimension, the distance metric or the index type means building a new index, not editing the old one. That is a job with a plan: create the new collection, backfill it from the source of truth, dual-write new and updated records to both, then compare a sample of queries against the old index before you move traffic. The cutover is a pointer change, so the rollback is the same pointer change in reverse, and the old index stays warm until the new one has served a full traffic cycle. The mistake is rebuilding in place, which leaves a window where search returns nothing and no way back.""",
+   "code": r'''def rebuild(client, source_rows, old_collection: str, new_collection: str):
+    """Backfill, dual-write, compare, then move the alias. The old index stays warm."""
+    client.create_collection(name=new_collection, dimension=1536, metric="cosine")
+
+    for batch in chunks(source_rows, size=500):
+        client.upsert(collection=new_collection, points=batch, wait=False)
+    client.wait_until_indexed(collection=new_collection)
+
+    client.set_dual_write(old=old_collection, new=new_collection)   # both get new writes
+
+    report = client.compare(                                            # same queries, both indexes
+        old=old_collection, new=new_collection, queries=sample_queries(), k=10
+    )
+    if report["overlap_at_10"] < 0.9:
+        raise SystemExit(f"cutover blocked: overlap {report['overlap_at_10']:.2f}")
+
+    client.set_alias(alias="chunks-live", collection=new_collection)     # the cutover
+    return {"alias": "chunks-live", "rollback_to": old_collection}
+
+
+def chunks(rows, size):
+    for i in range(0, len(rows), size):
+        yield rows[i:i + size]''',
+   "lang": "python"},
+  {"name": "What the index costs to keep",
+   "body": r"""The bill for a vector index is mostly memory, and memory is a function of four numbers: vectors, dimensions, bytes per component, and replicas. A million vectors at 1,536 dimensions in float32 is about 6 GB of raw vectors before graph overhead, and every replica doubles it. That arithmetic explains the design decisions that otherwise look arbitrary: quantisation, a smaller embedding model, keeping the full text out of the vector store, and accepting a higher latency for an on-disk index. Do the sum before choosing the model, because changing the embedding model later is a rebuild of everything.""",
+   "code": r'''import os
+
+RATE_PER_GB_MONTH = float(os.environ["VECTOR_GB_MONTH"])     # from the provider's rate card
+
+
+def index_memory_gb(vectors: int, dims: int, bytes_per_component: float,
+                    overhead: float = 1.3, replicas: int = 2) -> float:
+    raw = vectors * dims * bytes_per_component
+    return raw * overhead * replicas / 1e9
+
+
+for dims, bpc, label in [(1536, 4, "float32"), (1536, 1, "int8"), (768, 4, "smaller model")]:
+    gb = index_memory_gb(vectors=1_000_000, dims=dims, bytes_per_component=bpc)
+    print(f"{label:>14}: {gb:6.1f} GB  ~{gb * RATE_PER_GB_MONTH:8.0f} per month at the rate card")''',
+   "lang": "python"},
+  {"name": "Id strategy: the key that makes an update an update",
+   "body": r"""Every vector carries an id, and that id is the difference between a corpus that stays correct and one that grows duplicates. The id has to come from the source of truth rather than from the ingestion run: a document id plus a chunk index, a product id plus a locale, a message id. Then a re-ingestion replaces the same vector instead of adding a second copy of the same paragraph, a delete is one call, and a re-embedding after a model change is a full replacement you can verify by counting. The mistake people make is a random or time-based id, because the same document ingested twice then competes with itself in the top ten, and the retrieval quality drops with no error anywhere.""",
+   "code": r'''def chunk_id(document_id: str, chunk_index: int, revision: str) -> str:
+    """Stable across re-ingestion: same document, same chunk, same id."""
+    return f"{document_id}:{chunk_index}:{revision}"
+
+
+def plan_upsert(document, revision, embed):
+    """One document in, a list of points with deterministic ids out."""
+    points = []
+    for i, chunk in enumerate(document["chunks"]):
+        points.append({
+            "id": chunk_id(document["id"], i, revision),
+            "vector": embed(chunk["text"]),
+            "metadata": {
+                "document_id": document["id"],
+                "revision": revision,
+                "chunk_index": i,
+                "source": document["source"],
+                "text": chunk["text"],
+            },
+        })
+    return points
+
+
+doc = {"id": "policy-42", "source": "hr/policies", "chunks": [{"text": "Leave is 24 days."}]}
+points = plan_upsert(doc, revision="2026-12", embed=lambda t: [0.1, 0.2, 0.3])
+print([p["id"] for p in points])          # ['policy-42:0:2026-12']
+print("re-ingesting gives the same id, so it replaces rather than duplicates")''',
+   "lang": "python"},
+  {"name": "Batch upserts: throughput without a partial corpus",
+   "body": r"""Ingestion is a pipeline, not a loop, and the two things that go wrong are speed and consistency. Speed: one request per vector is a round trip per chunk, so a hundred thousand chunks take hours; batches of a few hundred to a few thousand are where the throughput is, sized to the request limit rather than to the document. Consistency: a batch that fails halfway leaves the corpus with some chunks of a document and not others, which reads as a document that is half right. The fix is a batch per document where the size allows it, an ingestion status per document, and a re-run that is safe because the ids are stable. Then the count is a check you can run: chunks in the source against vectors in the index.""",
+   "code": r'''import time
+
+
+def ingest(client, collection, documents, embed, batch_size=256, retries=3):
+    """One batch per call, with the document as the unit of completeness."""
+    written = 0
+    for document in documents:
+        points = plan_upsert(document, document["revision"], embed)
+        for start in range(0, len(points), batch_size):
+            batch = points[start:start + batch_size]
+            for attempt in range(retries):
+                try:
+                    client.upsert(collection=collection, points=batch, wait=False)
+                    written += len(batch)
+                    break
+                except Exception as err:                      # noqa: BLE001
+                    if attempt == retries - 1:
+                        raise RuntimeError(
+                            f"batch failed for {document['id']} at offset {start}"
+                        ) from err
+                    time.sleep(0.5 * 2 ** attempt)
+        client.set_status(collection=collection, document_id=document["id"], status="indexed")
+    return written
+
+
+def check_counts(client, collection, source_documents):
+    """The reconciliation that catches a partial corpus."""
+    expected = sum(len(d["chunks"]) for d in source_documents)
+    actual = client.count(collection=collection)
+    return {"expected": expected, "indexed": actual, "missing": expected - actual}''',
+   "lang": "python"},
+  {"name": "Monitoring a vector index",
+   "body": r"""A vector index fails quietly: it keeps answering, the answers get worse, and nothing in a CPU graph shows it. The signals that catch it are retrieval-specific. Ingestion lag, meaning how old the newest vector is compared with the newest source change, because a stale index is a support ticket waiting to happen. Recall on a fixed evaluation set, run on a schedule, because a parameter change or a rebuild is what moves it. Zero-result and low-score rates per tenant and per query type, because a tenant whose filter stopped matching gets empty answers rather than errors. And index size and memory against the plan, since the failure after that is latency, then a rebuild that takes longer than the deploy window.""",
+   "code": r'''import json, time
+from datetime import datetime, timezone
+
+
+def health_report(client, collection, eval_queries, k=10):
+    newest_vector = client.newest_timestamp(collection=collection)
+    newest_source = client.source_newest_timestamp(collection=collection)
+
+    report = {
+        "collection": collection,
+        "indexed": client.count(collection=collection),
+        "ingestion_lag_seconds": (newest_source - newest_vector).total_seconds(),
+        "recall_at_10": client.recall(collection=collection, queries=eval_queries, k=k),
+        "zero_result_rate": client.zero_result_rate(collection=collection, window_hours=24),
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    return report
+
+
+def assert_healthy(report, max_lag=900, min_recall=0.85, max_zero_rate=0.05):
+    problems = []
+    if report["ingestion_lag_seconds"] > max_lag:
+        problems.append(f"lag {report['ingestion_lag_seconds']:.0f}s over {max_lag}s")
+    if report["recall_at_10"] < min_recall:
+        problems.append(f"recall {report['recall_at_10']:.2f} under {min_recall}")
+    if report["zero_result_rate"] > max_zero_rate:
+        problems.append(f"zero results on {report['zero_result_rate']:.0%} of queries")
+    if problems:
+        raise SystemExit("index unhealthy: " + "; ".join(problems))
+    return True''',
+   "lang": "python"},
+  {"name": "Security in the index: the leak that looks like relevance",
+   "body": r"""A vector index is a copy of your documents in a second place, with a second set of access rules, and the failure mode is a user seeing a passage they were never allowed to read because the filter ran after the search. Three habits prevent it. Store the access labels with the vector at ingestion time, from the source system rather than from the user's request. Make the filter part of the query the client cannot omit, which means a server-side wrapper rather than a client library call. And on a permission change, delete or re-label the vectors rather than relying on the next query to be careful, because a cached answer and a stale vector both outlive the revocation. Then test it the way an attacker would: ask as a user with no access and confirm the answer is empty.""",
+   "code": r'''def build_query(user, question_vector, collection):
+    """The only place a query is built, so the filter cannot be forgotten."""
+    if not user.get("tenant_id"):
+        raise PermissionError("no tenant on the request")
+
+    return {
+        "collection": collection,
+        "vector": question_vector,
+        "limit": 10,
+        "filter": {
+            "tenant_id": user["tenant_id"],                    # isolation
+            "allowed_groups": {"in": user.get("groups", [])},  # document level
+            "revision_state": "published",                     # no drafts
+        },
+    }
+
+
+def revoke_document(client, collection, document_id, new_groups):
+    """A permission change is a write to the index, not a promise about queries."""
+    client.set_payload(
+        collection=collection,
+        filter={"document_id": document_id},
+        payload={"allowed_groups": new_groups},
+    )
+    client.invalidate_cache(collection=collection, document_id=document_id)''',
+   "lang": "python"},],
  'worked': [{'title': 'Choose an index for a small evaluation corpus',
              'problem': 'A team has a modest set of document chunks and wants to decide whether a '
                         'specialized approximate index is needed. No latency or recall requirement '
@@ -984,7 +1319,31 @@ print({"recall": round(mean_recall, 2), "target": TARGET_RECALL})''', 'lang': 'p
                {'q': 'Why is a similarity score not a probability of answer correctness?',
                 'a': 'It is a ranking metric whose scale depends on model, preprocessing, and '
                      'distance function. It does not establish that the passage supports an answer '
-                     'or that the user may read it.'}],
+                     'or that the user may read it.'},
+  {"q": "How would you cut the memory an index needs without rebuilding everything?",
+   "a": r"""Quantise: scalar int8 first, because the accuracy loss is small and the speedup is real, then product or binary codes if I need more, with a rescoring pass using the original vectors to recover the ranking. Before and after, I measure recall@k on a fixed query set, because compression that is not measured is just a quieter way of returning worse answers."""},
+  {"q": "One collection with a tenant field, or a collection per tenant?",
+   "a": r"""It depends on the number and the size of tenants. A collection per tenant gives clean isolation and a real memory floor per tenant, which is fine for fifty large customers and wrong for five thousand small ones. A shared collection with a partition key or namespace restricts the candidate set physically and is much cheaper. A plain filter is the most flexible and the easiest to forget, so I make it impossible to query without the tenant predicate, ideally in the schema."""},
+  {"q": "How do you know your approximate index is good enough?",
+   "a": r"""I measure recall@k against exact search on a fixed set of real queries: compute the true top ten with a full scan, then compare what the index returned. I do it at the settings I will ship and at the settings I will fall back to under load, because recall is a curve against latency, not a single number. The query set and the ground truth live in the repository so the next parameter change is measured."""},
+  {"q": "A user edits a document and cannot find it in search a second later. Why?",
+   "a": r"""The write was acknowledged before the index was refreshed, which is normal because the index is a separate structure with its own merge. I check the consistency setting and its cost, refresh explicitly on the write path where the product needs it, and fall back to a direct lookup by id so the record just changed is always found. A sleep in the client is not a fix, it is a slower version of the same bug."""},
+  {"q": "When is a vector database the wrong choice?",
+   "a": r"""When the corpus is small enough that a full scan is milliseconds, when the queries are exact terms, codes or names, or when the data already lives in Postgres and a filter would do. A few tens of thousands of vectors do not need a second system to operate. I start from the corpus size, the query shape and the latency budget, and only then pick a product."""},
+  {"q": "How do you scale a vector index past one machine?",
+   "a": r"""Shard the vectors across indexes and route in the application, hashing the id for even spread or routing by tenant when sizes are known. Add replicas for read throughput and availability, and accept the lag they introduce. The thing I watch is skew: if the routing key is uneven, one shard takes most of the traffic while the rest idle, and adding shards makes it worse rather than better."""},
+  {"q": "You need to change the embedding model. What is the plan?",
+   "a": r"""A new index beside the old one, never in place. Create it with the new dimension, backfill from the source of truth, dual-write new and updated records to both, then compare the two on a sample of queries before moving traffic. The cutover is an alias change and the rollback is the same change reversed, with the old index kept warm until the new one has served a full cycle."""},
+  {"q": "What drives the cost of keeping a vector index?",
+   "a": r"""Memory, and memory is vectors times dimensions times bytes per component times replicas, plus the graph overhead. That is why quantisation, a smaller embedding model, keeping the full text outside the vector store and an on-disk index are the usual levers. I do the arithmetic before choosing the embedding model, because changing it later is a full rebuild of every vector."""},
+  {"q": "What id would you give a chunk, and why does it matter?",
+   "a": r"""A deterministic id from the source: document id, chunk index, revision. That makes re-ingestion a replacement rather than a duplicate, a delete a single call, and a re-embedding verifiable by counting. A random or timestamped id is the mistake, because the same paragraph ingested twice then competes with itself in the top ten and retrieval quality drops with no error anywhere."""},
+  {"q": "How do you ingest a hundred thousand chunks without a partial corpus?",
+   "a": r"""In batches sized to the request limit, with the document as the unit of completeness, a retry with backoff per batch, and an ingestion status per document so a failure is visible. Then a reconciliation check: chunks in the source against vectors in the index. The point of stable ids is that the re-run is safe, so the fix for a partial corpus is to run it again rather than to hunt for the missing rows."""},
+  {"q": "What do you monitor on a vector index?",
+   "a": r"""Ingestion lag, recall on a fixed evaluation set, the zero-result and low-score rate per tenant, and memory against the plan. Those four catch the quiet failures: a stale index, a rebuild that lowered recall, a filter that stopped matching a tenant, and a size that turns into latency. A CPU graph does not show any of them."""},
+  {"q": "How does an index leak a document a user should not see?",
+   "a": r"""By filtering after the search, so the top ten are chosen from everything and then trimmed, or by keeping the access labels only in the source system while the index holds a copy without them. The fix is labels written at ingestion from the source, a server-side query builder that always applies the tenant and group filter, and a permission change treated as a write to the index plus a cache invalidation. Then I test it as a user with no access and confirm the answer is empty."""},],
  'practice': [{'task': 'Benchmark exact, graph-based, and clustered approximate search on a '
                        'representative sample.',
                'good': 'Compare recall at the application’s result depth, p50/p95 latency, memory, '
@@ -1433,16 +1792,7 @@ PROJECTS = [{'title': 'Filtered semantic search service',
   'learn': 'A vector collection can be rebuilt like an application artifact when source and '
            'version metadata are preserved.'}]
 
-INTERVIEW_KINDS = ['fundamentals',
- 'fundamentals',
- 'fundamentals',
- 'practical',
- 'system design',
- 'practical',
- 'practical',
- 'debugging',
- 'system design',
- 'fundamentals']
+INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'fundamentals', 'practical', 'system design', 'practical', 'practical', 'debugging', 'system design', 'fundamentals', 'practical', 'system design', 'practical', 'debugging', 'practical', 'system design', 'system design', 'practical', 'practical', 'practical', 'practical', 'system design']
 
 VIDEOS = {
     'Vectors, dimensions, and embedding versions': {
