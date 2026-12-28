@@ -196,6 +196,356 @@ npm ci
 npx jasmine --reporter=jasmine-spec-reporter""",
       'lang': 'json',
     },
+    {
+      'name': 'Focused and excluded specs, and the suite that quietly shrinks',
+      'body': 'fit and fdescribe mark a spec or a suite as focused, xit and xdescribe mark one as excluded, and the pair behaves in a way that can hide a whole suite. When any focused spec exists, Jasmine runs only those, so a leftover fdescribe on a branch turns a thousand-spec run into three green specs and nothing in the output shouts about it. Excluded specs report as pending, which is honest for a deliberate skip with a reason and dishonest as a way to make a red build green. The control that works is a check in CI that fails on a focused spec, not a rule in a document nobody reads. Keep the reason inside the excluded spec description, because a skip without a reason is a decision the next person cannot review.',
+      'code': r"""describe('Pricing', () => {
+  fit('runs alone: every other spec in the run is skipped', () => {
+    expect(priceOf(100, 0.1)).toBe(90);
+  });
+
+  it('does not run while a focused spec exists', () => {
+    expect(priceOf(100, 0)).toBe(100);
+  });
+
+  xit('is pending, and the reason is in the description', () => {
+    expect(priceOf(100, 0.25)).toBe(80);
+  });
+});
+
+// the guard that belongs in CI: a focused spec is a bug, not a convenience
+const fs = require('fs');
+const path = require('path');
+
+describe('suite hygiene', () => {
+  it('has no focused specs', () => {
+    const dir = path.join(__dirname, '..', 'spec');
+    const focused = fs.readdirSync(dir)
+      .filter((f) => f.endsWith('.spec.js'))
+      .filter((f) => /\b(fdescribe|fit)\s*\(/.test(fs.readFileSync(path.join(dir, f), 'utf8')));
+    expect(focused).toEqual([]);
+  });
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'The spec context object, and why arrow functions break it',
+      'body': 'Every spec runs with its own this, a fresh object that the beforeEach hooks and the spec body share. Setting this.cart in a beforeEach and reading it in the spec is the original Jasmine idiom for shared setup, and because the context is per spec, nothing leaks between specs. Arrow functions have no this of their own, so a describe or it written as an arrow reads the enclosing module this, which is undefined in strict mode and an empty exports object in a CommonJS module. The symptom is a TypeError on the first property write, or worse, a property set on a shared object that every spec then sees. Either write function callbacks when you use this, or declare a let in the describe closure, which most teams prefer today because it makes the sharing visible in the code.',
+      'code': r"""describe('with the spec context', function () {
+  beforeEach(function () {
+    this.cart = new Cart();
+    this.cart.add({ sku: 'TEA-01', price: 250 }, 2);
+  });
+
+  it('sees the setup', function () {
+    expect(this.cart.total()).toBe(500);
+  });
+
+  it('gets its own context', function () {
+    expect(this.cart.items.length).toBe(1);   // not 2: the context is per spec
+  });
+});
+
+describe('with an arrow, which is the trap', () => {
+  let cart;
+
+  beforeEach(() => {
+    // this is the module this, so this.cart is shared or undefined
+    cart = new Cart();
+  });
+
+  it('shares a closure variable instead', () => {
+    expect(cart.total()).toBe(0);
+  });
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'beforeAll, shared expensive setup, and the isolation debt',
+      'body': 'beforeEach gives every spec its own state and costs one setup per spec. beforeAll runs once for the suite, which is what you want for a database connection, a compiled template or a fixture that takes a second to build. The price is shared mutable state: a spec that changes the shared object changes it for every later spec, and the failure moves depending on order. The rule that keeps this honest is that beforeAll may create things but a spec may not mutate them; if a spec needs a change, it copies first. A failure inside beforeAll fails every spec in the suite, which is correct, and it is also why a beforeAll that touches the network turns one flaky request into a hundred red specs.',
+      'code': r"""describe('ReportRenderer', () => {
+  let renderer;
+  let template;              // expensive, built once for the suite
+
+  beforeAll(async () => {
+    template = await compileTemplate('report.hbs');
+  });
+
+  beforeEach(() => {
+    renderer = new ReportRenderer(template);   // cheap, per spec
+  });
+
+  it('renders the title', () => {
+    expect(renderer.render({ title: 'Q1' })).toContain('Q1');
+  });
+
+  it('does not mutate the shared template', () => {
+    const copy = { ...template, partials: { ...template.partials } };
+    copy.partials.footer = 'changed';
+    expect(template.partials.footer).not.toBe('changed');
+  });
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'Random order, the seed, and an order-dependent failure',
+      'body': 'Jasmine shuffles spec order by default in current versions and prints the seed it used, so an order-dependent failure can be replayed by passing that seed back. This is the most useful debugging feature in the framework, because order dependence is invisible in a suite that always runs the same way. A suite that passes alone and fails together has hidden shared state: a module-level cache, a fake clock left installed, a spy not restored, or a fixture an earlier spec mutated. The fix is to remove the coupling rather than to pin the order, because pinning the order turns a real bug into a schedule. Put the seed from the failing CI run in the ticket, since it is the only record of the exact sequence that broke.',
+      'code': r"""// spec/support/jasmine.json
+// {
+//   "spec_dir": "spec",
+//   "spec_files": ["**/*.spec.js"],
+//   "helpers": ["helpers/**/*.js"],
+//   "random": true
+// }
+
+// the run prints its seed, and the same seed replays the order
+// npx jasmine --seed=42819
+
+describe('LeakCheck', () => {
+  let cache;
+
+  beforeEach(() => { cache = new Map(); });   // per spec, so order cannot matter
+
+  it('starts empty', () => {
+    expect(cache.size).toBe(0);
+  });
+
+  it('does not see the previous spec', () => {
+    cache.set('a', 1);
+    expect(cache.size).toBe(1);
+  });
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'Partial matching: any, objectContaining, arrayContaining',
+      'body': 'A full toEqual on a large object fails for reasons that have nothing to do with the behaviour under test, so Jasmine ships asymmetric matchers that match a shape. jasmine.any(Number) accepts any number, jasmine.objectContaining accepts an object with at least those keys, jasmine.arrayContaining accepts an array with at least those elements, and jasmine.stringMatching matches a pattern. They compose, so an objectContaining inside an arrayContaining is a readable way to assert that a list contains one entry of a given shape. The trade is precision. A partial match on a response hides a field the caller depends on, so use one where the rest of the value is genuinely irrelevant, such as a timestamp or a generated id, and assert the fields that matter explicitly.',
+      'code': r"""const order = {
+  id: 'ord_42',
+  createdAt: '2026-01-02T03:04:05Z',
+  total: 1250,
+  lines: [{ sku: 'TEA-01', qty: 2 }, { sku: 'MUG-02', qty: 1 }],
+};
+
+expect(order).toEqual(jasmine.objectContaining({ id: 'ord_42', total: 1250 }));
+expect(order.createdAt).toEqual(jasmine.any(String));
+expect(order.lines).toEqual(
+  jasmine.arrayContaining([jasmine.objectContaining({ sku: 'MUG-02' })]));
+expect(order.id).toEqual(jasmine.stringMatching(/^ord_/));
+
+// a partial match still checks the fields it names
+expect(order).toEqual(jasmine.objectContaining({ total: 9999 }));   // fails: 1250
+
+// a full match is what catches a new field the caller depends on
+expect(Object.keys(order).sort()).toEqual(['createdAt', 'id', 'lines', 'total']);""",
+      'lang': 'js',
+    },
+    {
+      'name': 'createSpyObj, spyOnProperty, and spying on a module export',
+      'body': 'spyOn needs an object that already has the property, which is fine for a method on a service and awkward for a getter or an imported function. jasmine.createSpyObj builds a whole double from a list of names or from an object of return values, which is what you want for a dependency with five methods where the spec uses two. spyOnProperty replaces a getter or a setter and returns a spy, which is how you fake a read-only property such as a flag or a computed length. An ES module export imported as a live binding cannot be replaced with spyOn, so the design that stays testable is to pass the dependency in rather than import it inside the function that uses it. A double that needs five methods is usually a class with five responsibilities.',
+      'code': r"""// a whole double, with a return value per method
+const gateway = jasmine.createSpyObj('gateway', {
+  charge: Promise.resolve({ id: 'ch_1' }),
+  refund: Promise.resolve({ id: 're_1' }),
+});
+
+const service = new PaymentService(gateway);
+await service.pay({ amount: 500 });
+
+expect(gateway.charge).toHaveBeenCalledWith({ amount: 500 });
+expect(gateway.refund).not.toHaveBeenCalled();
+
+// a property spy, for a getter you do not control
+class Wallet {
+  get offset() { return 0; }
+}
+const wallet = new Wallet();
+spyOnProperty(wallet, 'offset', 'get').and.returnValue(500);
+expect(wallet.offset).toBe(500);
+
+// a bare spy, when there is no object to attach it to
+const onDone = jasmine.createSpy('onDone');
+run(onDone);
+expect(onDone.calls.count()).toBe(1);""",
+      'lang': 'js',
+    },
+    {
+      'name': 'expectAsync, and the expectation that never runs',
+      'body': 'expectAsync turns a promise into an assertion you can await, which is the only clean way to assert a rejection without a try/catch that can swallow a pass. toBeResolved, toBeResolvedTo, toBeRejected, toBeRejectedWith and toBeRejectedWithError cover the useful cases, and each one fails the spec when the promise settles the other way. The subtler bug is an expectation inside a then callback that never runs: if the spec does not return or await the promise, Jasmine finishes the spec immediately, the callback is still pending, and the spec passes without ever checking anything. Jasmine will not warn you. Either await the promise and assert after it, or hand the promise to expectAsync so the assertion is the thing the spec waits on.',
+      'code': r"""it('rejects an empty order', async () => {
+  await expectAsync(placeOrder({ lines: [] }))
+    .toBeRejectedWithError(ValidationError, /needs a line/);
+});
+
+it('resolves with a total', async () => {
+  await expectAsync(placeOrder({ lines: [{ sku: 'TEA-01', price: 250, qty: 2 }] }))
+    .toBeResolvedTo(jasmine.objectContaining({ total: 500 }));
+});
+
+// the silent pass: nothing returns or awaits the promise
+it('is a spec that cannot fail', () => {
+  placeOrder({ lines: [] }).then(() => {
+    expect(true).toBe(false);      // never runs before the spec ends
+  });
+});
+
+// the same test, written so the failure is visible
+it('is the same test, written so it can fail', async () => {
+  await expectAsync(placeOrder({ lines: [] })).toBeRejected();
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'fail() and pending(): failing on purpose and recording a gap',
+      'body': 'fail takes a message and marks the spec failed, which is what you reach for inside a callback or a catch where an expectation would read badly. pending takes a reason and marks the spec pending, which is the honest way to record work that is not written yet: the suite stays green, the report shows the gap, and the reason appears in the output. The two get confused with each other and with commenting a spec out. A pending spec is a decision someone can review, and a commented-out spec is a decision nobody can see. A spec that has been pending for two years is a feature nobody finished, so the report is also the place to notice that.',
+      'code': r"""it('does not fire the callback early', () => {
+  let called = false;
+  setTimeout(() => { called = true; }, 10);
+  if (called) fail('the timeout should not have fired yet');
+  expect(called).toBe(false);
+});
+
+it('has not been written yet', () => {
+  pending('waiting on the refund API to expose a status field');
+  expect(refundStatus('re_1')).toBe('pending');
+});
+
+// the report shows two pending specs, so the gap is visible
+// npx jasmine
+// Pending:
+//   1) Refunds has not been written yet
+//      waiting on the refund API to expose a status field""",
+      'lang': 'js',
+    },
+    {
+      'name': 'The fake clock: what it replaces and what it does not',
+      'body': 'jasmine.clock().install() replaces setTimeout, setInterval, clearTimeout, clearInterval and Date with fakes, and tick advances the fake time and runs whatever became due. What it does not fake is a promise: microtasks still run, so a spec that mixes tick with await can observe an order it did not expect. Install it in a beforeEach and uninstall it in an afterEach, because a clock left installed makes every later spec in the file see a frozen Date, which is an order-dependent failure with a very confusing symptom. mockDate pins new Date and Date.now without touching timers, which is usually enough for a formatting bug and much less invasive than a full clock.',
+      'code': r"""describe('Debouncer', () => {
+  beforeEach(() => { jasmine.clock().install(); });
+  afterEach(() => { jasmine.clock().uninstall(); });
+
+  it('waits for the quiet period', () => {
+    const calls = [];
+    const debounced = debounce((v) => calls.push(v), 300);
+
+    debounced('a');
+    debounced('ab');
+    jasmine.clock().tick(299);
+    expect(calls).toEqual([]);
+    jasmine.clock().tick(1);
+    expect(calls).toEqual(['ab']);
+  });
+
+  it('pins the date without touching timers', () => {
+    jasmine.clock().mockDate(new Date('2026-01-31T23:59:00Z'));
+    expect(monthEndLabel(new Date())).toBe('31 Jan 2026');
+  });
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'DOM specs: fixtures, resetting the document, and what jsdom cannot tell you',
+      'body': 'Jasmine runs in a browser or in Node with a DOM, and either way the document is shared between the specs in a file. A fixture appended in one spec is still there in the next, so a query that finds two elements in a shuffled run and one in a fresh run is a test bug, not an application bug. Build the fixture in beforeEach, remove it in afterEach, and keep it small enough to read. In a browser runner the fixture is real HTML, so a layout question can be answered; in jsdom it is a parser and an API with no layout, so assert on structure and attributes and measure nothing. Remove the listeners you attached, because a handler holding a detached node keeps it alive for the rest of the run.',
+      'code': r"""describe('OrderList', () => {
+  let root;
+
+  beforeEach(() => {
+    root = document.createElement('div');
+    root.innerHTML = '<ul id="orders"><li data-id="1">One</li></ul>';
+    document.body.appendChild(root);
+  });
+
+  afterEach(() => {
+    root.remove();                 // the document is shared between specs
+  });
+
+  it('marks a row as selected on click', () => {
+    const list = new OrderList(root.querySelector('#orders'));
+    const stop = list.bind();
+
+    root.querySelector('[data-id="1"]').click();
+
+    expect(root.querySelector('[data-id="1"]').className).toContain('selected');
+    stop();
+  });
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'Testing an HTTP call without a network',
+      'body': 'A spec that calls a real server fails when the network does and runs a hundred times slower than one that does not. The better fix is to inject the client: a class that takes a fetch function or an http object can be given a spy, and the spec then asserts on the request the code tried to make. The other is to intercept the transport with jasmine-ajax, which replaces XMLHttpRequest and lets a spec stub a URL with a status and a body. jasmine-ajax does not intercept fetch, so a codebase on fetch needs the injected client or a spy on the global. Either way assert the error path, because a 500 response is the half of the client nobody tests until it happens in production.',
+      'code': r"""class OrdersApi {
+  constructor(http) { this.http = http; }
+  async list() {
+    const res = await this.http('/api/orders');
+    if (!res.ok) throw new Error('orders failed: ' + res.status);
+    return res.json();
+  }
+}
+
+describe('OrdersApi', () => {
+  it('returns the parsed body', async () => {
+    const http = jasmine.createSpy('http').and.returnValue(
+      Promise.resolve({ ok: true, json: () => Promise.resolve([{ id: 1 }]) }));
+
+    await expectAsync(new OrdersApi(http).list()).toBeResolvedTo([{ id: 1 }]);
+    expect(http).toHaveBeenCalledWith('/api/orders');
+  });
+
+  it('turns a 500 into an error', async () => {
+    const http = jasmine.createSpy('http').and.returnValue(
+      Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) }));
+
+    await expectAsync(new OrdersApi(http).list()).toBeRejectedWithError(/500/);
+  });
+});""",
+      'lang': 'js',
+    },
+    {
+      'name': 'Coverage, CI reporting, and what a green suite does not prove',
+      'body': 'Coverage tells you which lines ran, not which behaviours were checked, so a suite at ninety percent can still miss the case that costs money. Use it to find dead code and unvisited error paths, not as a target, because a target produces specs that execute lines and assert nothing. For CI, a reporter is what turns a run into evidence: the spec reporter for a human log, a JUnit XML reporter for the build system, and a summary that names the slowest specs. Watch duration early, because a suite that grows past a few minutes gets skipped, and a skipped suite is worse than a small one. The number worth tracking is how many specs have never failed, not the percentage of lines that ran.',
+      'code': r"""// spec/support/reporter.js: a helper that names the slowest specs
+class SlowSpecReporter {
+  constructor(thresholdMs = 200) {
+    this.thresholdMs = thresholdMs;
+    this.slow = [];
+  }
+  specDone(result) {
+    if (result.status === 'passed' && result.duration > this.thresholdMs) {
+      this.slow.push([result.fullName, result.duration]);
+    }
+  }
+  jasmineDone() {
+    this.slow.sort((a, b) => b[1] - a[1]);
+    for (const [name, ms] of this.slow.slice(0, 5)) {
+      console.log(ms + 'ms  ' + name);
+    }
+  }
+}
+
+// spec/support/jasmine.json
+// { "helpers": ["helpers/**/*.js", "support/reporter.js"], "random": true }
+jasmine.getEnv().addReporter(new SlowSpecReporter(200));""",
+      'lang': 'js',
+    },
+    {
+      'name': 'Jasmine and Jest: the differences that matter in a migration',
+      'body': 'Jest started as a layer over Jasmine and has diverged, so the vocabulary transfers and the details do not. jest.fn() replaces jasmine.createSpy(), jest.spyOn replaces spyOn, useFakeTimers with advanceTimersByTime replaces the clock, and jest.mock replaces a module, which Jasmine has no built in answer for. Jest adds snapshots and a jsdom environment by default; Jasmine adds nothing you did not ask for, which is why Angular still defaults to it. The expectations look alike and behave alike in the common cases: toBe is identity and toEqual is structural in both. The part of a migration that is not mechanical is module mocking, because it changes what a spec is able to reach.',
+      'code': r"""// Jasmine
+const spy = jasmine.createSpy('send').and.returnValue(1);
+spyOn(service, 'send').and.callThrough();
+jasmine.clock().install();
+jasmine.clock().tick(1000);
+await expectAsync(promise).toBeRejectedWithError(/boom/);
+
+// Jest: the same five ideas under different names
+const spy2 = jest.fn(() => 1);
+jest.spyOn(service, 'send');
+jest.useFakeTimers();
+jest.advanceTimersByTime(1000);
+await expect(promise).rejects.toThrow(/boom/);""",
+      'lang': 'js',
+    },
   ],
   'worked': [
     {
@@ -423,6 +773,71 @@ api.fetchUser.and.resolveTo(user);""",
 );""",
       'why': 'A count says a call happened, not that it was correct. Wrong recipient, wrong template, wrong id all pass a count assertion. Assert the arguments that carry the meaning, and let the rest of the object be jasmine.any().',
     },
+    {
+      'title': 'Leaving a focused spec in the branch',
+      'wrong': """fit('works on my machine', () => { ... }) committed and merged""",
+      'right': """no focused specs in the tree, enforced by a spec that greps the suite""",
+      'why': 'One focused spec turns the whole run into that spec, so the build stays green while every other behaviour goes unchecked. You catch it with a hygiene spec in CI rather than with a review habit, because the green build is exactly what stops anyone looking.'},
+    {
+      'title': 'Using an arrow function for a spec that needs the context',
+      'wrong': """beforeEach(() => { this.cart = new Cart(); });""",
+      'right': """beforeEach(function () { this.cart = new Cart(); });""",
+      'why': 'An arrow has no this of its own, so the write lands on the module object or throws on undefined, and the spec that reads this.cart fails for a reason that reads like a missing setup. You catch it by using a closure variable instead, which makes the sharing visible and cannot be broken by an arrow.'},
+    {
+      'title': 'Mutating a beforeAll fixture inside a spec',
+      'wrong': """beforeAll(() => { items = []; }); it('adds', () => { items.push(1); });""",
+      'right': """build the shared object once, copy it in beforeEach, mutate the copy""",
+      'why': 'The mutation survives into every later spec, so the failure depends on order and moves when the suite is shuffled. You catch it by running with a seed that puts the mutating spec first, which is also the fastest way to prove the leak exists.'},
+    {
+      'title': 'Pinning the order to fix a flaky suite',
+      'wrong': """"random": false, because the suite only passes in one order""",
+      'right': """find the shared state the order exposes, and remove it""",
+      'why': 'A suite that needs a fixed order has a real bug that production will find in a different order, and pinning it hides the bug behind a config line. You catch it by running with the seed from the failing CI run and reading which spec ran first.'},
+    {
+      'title': 'Matching a whole response with toEqual',
+      'wrong': """expect(response).toEqual({ id: 'ord_42', createdAt: expect.anything(), total: 1250 });""",
+      'right': """expect(response).toEqual(jasmine.objectContaining({ id: 'ord_42', total: 1250 }));""",
+      'why': 'A full match fails on a timestamp or a generated id, and the fix people reach for is deleting the assertion rather than narrowing it. You catch it by naming the fields the behaviour depends on and matching exactly those.'},
+    {
+      'title': 'Spying on an imported module binding',
+      'wrong': """import * as api from './api.js'; spyOn(api, 'get');""",
+      'right': """pass the client into the function or class, and spy on the argument""",
+      'why': 'A live module binding is read only from the importer, so the spy either throws or replaces a copy nothing calls. You catch it when the spy records zero calls while the real network call clearly happened, and the fix is a constructor parameter rather than a cleverer spy.'},
+    {
+      'title': 'An expectation inside a then callback that never runs',
+      'wrong': """it('checks', () => { load().then(() => { expect(x).toBe(1); }); });""",
+      'right': """it('checks', async () => { await expectAsync(load()).toBeResolved(); expect(x).toBe(1); });""",
+      'why': 'Jasmine finishes the spec as soon as the synchronous body returns, so the callback runs after the report and the assertion never counts. You catch it by making the spec return or await the promise, which is also the only way the failure has somewhere to land.'},
+    {
+      'title': 'Using fail() where an expectation belongs',
+      'wrong': """if (result !== 3) fail('wrong');""",
+      'right': """expect(result).toBe(3);""",
+      'why': 'The failure message carries no expected or actual value, so the next person has to reproduce it to learn anything. You catch it by reserving fail for the branch an expectation cannot express, such as a callback that must never be called.'},
+    {
+      'title': 'Leaving the fake clock installed',
+      'wrong': """jasmine.clock().install() inside one spec, with no uninstall""",
+      'right': """install in beforeEach, uninstall in afterEach""",
+      'why': 'Every later spec in the file sees a frozen Date and pending timers that never fire, which looks like a broken date helper rather than a leaked clock. You catch it by pairing the two calls in the same describe, so the install and the uninstall are impossible to separate in review.'},
+    {
+      'title': 'Leaving a DOM fixture in the document',
+      'wrong': """document.body.appendChild(root) with no cleanup""",
+      'right': """remove the fixture in afterEach, or replace the body content""",
+      'why': 'The next spec queries a document that already contains the previous fixture, so a count is one too high and the failure depends on order. You catch it by asserting a count in a spec that runs after another, which is exactly the case a shuffled run finds for you.'},
+    {
+      'title': 'Letting a unit spec call a real server',
+      'wrong': """await fetch('http://localhost:8080/api/orders') inside a unit spec""",
+      'right': """inject a client, and stub it with a spy that returns a response""",
+      'why': 'The spec needs a server, a port and a network, so it fails on a laptop with nothing running and takes seconds instead of milliseconds. You catch it by grepping the spec directory for a URL, which finds the dependency before it becomes a flaky CI job.'},
+    {
+      'title': 'Chasing a coverage number',
+      'wrong': """specs that call a function and assert nothing, to raise the percentage""",
+      'right': """specs that assert the error paths and the boundaries, whatever the percentage says""",
+      'why': 'Coverage measures lines executed, so a suite can reach a high number while checking almost nothing, and the number makes everyone stop looking. You catch it by reading a few new specs for their assertions rather than their count.'},
+    {
+      'title': 'Assuming a Jest idiom works in Jasmine',
+      'wrong': """jest.fn(), jest.mock() or expect(p).rejects inside a Jasmine suite""",
+      'right': """jasmine.createSpy, an injected dependency, and expectAsync""",
+      'why': 'The globals do not exist, so the spec fails at the first line with a ReferenceError that reads like a config problem. You catch it in review, and in a migration by moving one file at a time rather than renaming across the tree.'},
   ],
   'interview': [
     {
@@ -465,6 +880,45 @@ api.fetchUser.and.resolveTo(user);""",
       'q': 'How do you decide what a custom matcher should look like?',
       'a': 'Name the idea, not the mechanics: toBeWithinRupees says what the domain requires, while three arithmetic expectations say how it is computed. The matcher should return pass plus a message that states actual, expected and the difference, because that message is what someone reads at 2 a.m. Register it in beforeEach so each spec gets a fresh matcher, and keep it in a shared helper file so the whole suite speaks the same vocabulary.',
     },
+    {
+      'q': 'What do fit and xit do, and why is a focused spec dangerous in CI?',
+      'a': 'fit and fdescribe focus the run on those specs, so everything else is skipped while the build reports success. xit and xdescribe exclude a spec and report it as pending. I treat a focused spec as a bug and fail the build on one, because the green tick is what stops anyone noticing that coverage collapsed.'},
+    {
+      'q': 'What is this inside a spec, and why do arrow functions break it?',
+      'a': 'It is a per-spec context object shared by the beforeEach hooks and the spec body, which is how the older Jasmine idiom passes setup along. An arrow function has no this of its own, so it reads the module this instead, which is undefined in strict mode and shared in CommonJS. I use a closure variable in the describe block, which is explicit and immune to that mistake.'},
+    {
+      'q': 'When do you accept a beforeAll instead of a beforeEach?',
+      'a': 'When the setup is expensive and read only, such as a compiled template, a schema migration or a connection. The moment a spec mutates the shared object the isolation is gone, so the rule is that beforeAll creates and specs copy. A failure in beforeAll fails the whole suite, which is correct but also why it should not do network work.'},
+    {
+      'q': 'A spec passes alone and fails in the suite. How do you find the cause?',
+      'a': 'Run with the seed from the failing run, which replays the order, then read which spec ran before the failure. The usual suspects are a module-level cache, an installed fake clock, a spy that was not restored, or a DOM fixture left behind. I fix the leak rather than pinning the order, because a suite that needs an order is a suite hiding a bug.'},
+    {
+      'q': 'When do you use objectContaining instead of toEqual?',
+      'a': 'When part of the value is genuinely not the subject of the test, such as a timestamp, a generated id or a large nested object. I name the fields the behaviour depends on and match those, because a partial match on a response will not notice a field the caller needs going missing.'},
+    {
+      'q': 'What is createSpyObj for, and what does a double with five methods tell you?',
+      'a': 'It builds a whole double from a list of method names or from an object of return values, which saves a chain of spyOn calls for a dependency with several methods. Five methods usually means the class has five responsibilities and the code under test is doing too much, which is a design signal rather than a testing problem.'},
+    {
+      'q': 'How do you assert a rejected promise, and what is the trap?',
+      'a': 'With expectAsync and toBeRejected, toBeRejectedWith or toBeRejectedWithError, awaited so the spec waits for the result. The trap is an expectation inside a then callback on a spec that does not return the promise: the spec finishes first and passes without checking anything. Returning or awaiting the promise is the whole fix.'},
+    {
+      'q': 'What does the fake clock replace, and what does it not?',
+      'a': 'It replaces setTimeout, setInterval, the clear functions and Date, and tick runs whatever became due. It does not fake promises, so microtasks still run and a spec mixing tick with await can see an unexpected order. mockDate is the lighter tool when only the date matters.'},
+    {
+      'q': 'How do you keep DOM specs independent?',
+      'a': 'Build a small fixture in beforeEach, remove it in afterEach, and never rely on what an earlier spec left in the document. In jsdom I assert on structure and attributes and never on layout, because there is no layout engine. Any listener I attach gets removed, since a handler holding a detached node keeps it alive.'},
+    {
+      'q': 'How do you test code that makes an HTTP call?',
+      'a': 'Inject the client and give the spec a spy that returns a response, then assert both the request that was attempted and how the code handles a bad status. That keeps the spec fast and offline, and it forces the error path to be tested. jasmine-ajax is the fallback for code that uses XMLHttpRequest directly, and it does not intercept fetch.'},
+    {
+      'q': 'What does coverage prove, and what does it not?',
+      'a': 'It proves which lines executed. It says nothing about whether an assertion would have caught a change, so a suite can be at ninety percent and still miss the boundary that matters. I use it to find dead code and unvisited error paths, and I never set it as a target, because a target produces specs that run code and assert nothing.'},
+    {
+      'q': 'How do you keep a suite fast as it grows?',
+      'a': 'Report duration per spec, delete or rewrite the slow ones, and keep unit specs free of the network and the filesystem. A suite that takes minutes gets skipped, and a skipped suite is worse than a small one. The other lever is a shared expensive fixture in beforeAll, used read only, so the cost is paid once rather than per spec.'},
+    {
+      'q': 'What changes if the team moves from Jasmine to Jest?',
+      'a': 'Mostly vocabulary: jest.fn for createSpy, spyOn the same, fake timers with advanceTimersByTime, and rejects or resolves instead of expectAsync. The substantive change is module mocking, which Jasmine cannot do, so specs that relied on injection can reach further. I would migrate file by file and keep the assertions, since toBe and toEqual mean the same thing in both.'},
   ],
   'practice': [
     {
@@ -781,6 +1235,9 @@ export const overBudget = (rows, budgetMs = 120000) => rows.reduce((n, r) => n +
 INTERVIEW_KINDS = [
   'fundamentals', 'fundamentals', 'practical', 'debugging', 'practical',
   'debugging', 'practical', 'system design', 'system design', 'practical',
+  'practical', 'fundamentals', 'practical', 'debugging', 'practical',
+  'practical', 'practical', 'debugging', 'practical', 'practical',
+  'practical', 'practical', 'practical',
 ]
 
 DIAGRAMS = {
