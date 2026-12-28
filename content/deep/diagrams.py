@@ -772,3 +772,40 @@ DIAGRAMS["cloud-run"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["bigquery"] = {"concept": {
+  "Partitions and clustering: choosing which files to open": {
+    "svg": chain([
+      {"t": "A query arrives", "s": "SQL plus a cost estimate in bytes", "f": "fails here: no dry run on something unfamiliar, so the price is discovered on the invoice"},
+      {"t": "Partition pruning", "s": "the engine skips blocks the filter excludes", "f": "fails here: the filter wraps the partition column in a function, so nothing is pruned"},
+      {"t": "Clustering", "s": "sorted blocks inside the partition", "f": "fails here: filtering on a column that is not in the cluster key, so the whole partition is read"},
+      {"t": "Column selection", "s": "only the columns named are read", "f": "fails here: SELECT * in a view every consumer uses, so all 200 columns are paid for"},
+      {"t": "Result", "s": "bytes billed and a number on the screen", "f": "fails here: no maximum bytes billed, so a mistake is a bill rather than an error"},
+    ]),
+    "caption": "One query, and the five places the bytes come from.",
+    "steps": steps(
+      ("A query arrives", "is priced by the bytes it will read", "a dry-run estimate", "running an unfamiliar query without a dry run discovers its cost on the invoice: dry run first"),
+      ("Partition pruning", "skips blocks the filter excludes", "a scan of one day instead of four years", "a filter on DATE(ts) instead of the raw ts column cannot prune: compare the partition column directly"),
+      ("Clustering", "sorts rows inside the partition", "less data read within the block", "filtering on a column outside the cluster key reads the whole partition: cluster on what you filter and join on"),
+      ("Column selection", "reads only named columns", "gigabytes instead of terabytes", "SELECT * inside a shared view charges every consumer for columns they never use: name the columns"),
+      ("Result", "closes the query", "a number and a line on the bill", "without maximum bytes billed a bad query succeeds and costs money: cap automated queries and set quotas"),
+    ),
+  },
+  "Cost control you can actually operate": {
+    "svg": chain([
+      {"t": "Read the job history", "s": "top queries by bytes, per day", "f": "fails here: nobody looks, so the same expensive query runs for months"},
+      {"t": "Fix the worst query", "s": "partition filter, columns, clustering", "f": "fails here: fixing the dashboard but not the view behind it, so the cost returns"},
+      {"t": "Cap the automated queries", "s": "maximum bytes billed, quotas", "f": "fails here: no cap, so the next regression is silent and expensive"},
+      {"t": "Expire old partitions", "s": "storage that nobody queries", "f": "fails here: raw events kept forever because deleting feels risky"},
+      {"t": "Check again next week", "s": "the same report, smaller", "f": "fails here: a one-off cleanup, with no habit to catch the next drift"},
+    ]),
+    "caption": "The four habits that keep a BigQuery bill predictable.",
+    "steps": steps(
+      ("Read the job history", "names the queries that cost the money", "a ranked list by bytes billed", "without a weekly look the same query runs for months: one INFORMATION_SCHEMA query is enough"),
+      ("Fix the worst query", "removes the cause", "fewer bytes per run", "fixing the dashboard but leaving the SELECT * view in place moves the cost rather than removing it"),
+      ("Cap the automated queries", "makes a regression fail", "an error instead of an invoice", "no cap means a bad edit is invisible until finance asks: maximum bytes billed and custom quotas"),
+      ("Expire old partitions", "stops paying for storage nobody reads", "a partition expiration policy", "keeping raw events forever feels safe and costs forever: expire what no query touches"),
+      ("Check again next week", "turns it into a habit", "the same report, a smaller number", "a one-off cleanup decays: the habit is what catches the next expensive query"),
+    ),
+  },
+}}
