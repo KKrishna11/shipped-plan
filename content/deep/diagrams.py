@@ -380,3 +380,43 @@ DIAGRAMS["function-calling-and-structured-outputs"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["fine-tuning-lora-and-qlora"] = {"concept": {
+    "How LoRA works: a small update, not a new model": {
+        "svg": chain([
+            {"t": "Frozen base weights", "s": "read-only, 4-bit if QLoRA", "f": "fails here: the base is fine-tuned in place and you lose the original"},
+            {"t": "Adapter A (r x k)", "s": "projects the input down to rank r", "f": "fails here: rank too high for 500 rows, and it memorises"},
+            {"t": "Adapter B (d x r)", "s": "projects back up to the model width", "f": "fails here: B starts at zero and never leaves it, so nothing trains"},
+            {"t": "Scaled by alpha / r", "s": "keeps the update size steady as rank changes", "f": "fails here: alpha left at 1 makes a high rank train far too slowly"},
+            {"t": "Added to the frozen output", "s": "the only thing the forward pass changes", "f": "fails here: the adapter is applied twice at inference"},
+            {"t": "Adapter file, 30MB", "s": "versioned, swappable, mergeable", "f": "fails here: no record of which data trained which adapter"},
+        ]),
+        "caption": "What LoRA trains, in six boxes, and what breaks at each.",
+        "steps": steps(
+            ("Frozen base", "provides the pretrained capability and never changes during training", "activations into the adapter branch", "someone unfreezes the base to 'get better results' and ends up with a full model copy per task: keep the base frozen and version it separately"),
+            ("Adapter A", "compresses the input to a low-rank space, which is the update's bottleneck", "a vector of size r per token", "rank set to 128 on 500 examples fits the training set and fails the held-out one: start at 16 and raise it only if the eval improves"),
+            ("Adapter B", "expands back to the model width so the update can be added", "the update itself, same shape as the frozen output", "B initialised to zeros is correct and necessary, but if the learning rate is zero for that group nothing ever moves: check the first 100 steps actually change the loss"),
+            ("Scaling", "divides by rank and multiplies by alpha, so rank changes do not require a new learning rate", "the scaled update", "alpha left at 1 with rank 64 makes the effective step tiny and the run looks broken: set alpha to twice the rank as a default"),
+            ("Addition", "adds the scaled update to the frozen layer's output", "the layer output the rest of the model sees", "the adapter applied both inside the model and again after merging doubles the update: merge or serve, never both"),
+            ("Adapter file", "is the artifact you version, evaluate and roll back", "a small file plus its dataset hash and score", "twenty adapters with no record of their data, and nobody can say which one is live: name them by date and dataset hash"),
+        ),
+    },
+    "QLoRA: 4-bit base, 16-bit adapters": {
+        "svg": chain([
+            {"t": "Base in 4-bit NF4", "s": "7B is about 4GB instead of 14", "f": "fails here: quantising the base without measuring quality costs accuracy"},
+            {"t": "Dequantise per layer", "s": "compute in bf16, temporarily", "f": "fails here: compute dtype left at fp32 doubles memory"},
+            {"t": "Adapters in bf16", "s": "the only trained parameters", "f": "fails here: adapters also quantised, and training stalls"},
+            {"t": "Gradient checkpointing", "s": "recompute activations instead of storing them", "f": "fails here: disabled to save time, and memory blows up at sequence 2048"},
+            {"t": "Optimiser states", "s": "only for adapter parameters", "f": "fails here: full-model optimiser states allocated anyway, 8x the memory"},
+            {"t": "Peak memory measured", "s": "nvidia-smi at step 50, not estimated", "f": "fails here: the run OOMs on the longest batch, hours in"},
+        ]),
+        "caption": "Where the memory goes in a QLoRA run, and the six settings that decide whether it fits.",
+        "steps": steps(
+            ("Base in 4-bit", "stores the frozen weights in NormalFloat4, roughly a quarter of fp16", "a base small enough to leave room for training", "the quality cost of 4-bit is real on hard tasks: run the same eval on a 16-bit LoRA once and compare before committing"),
+            ("Dequantise per layer", "expands each layer to bf16 just for the computation", "bf16 activations for that layer", "compute dtype left at fp32 doubles the working memory and halves the batch: set bfloat16 explicitly"),
+            ("Adapters in bf16", "are trained at full precision, which is why QLoRA keeps quality", "gradients for a fraction of a percent of parameters", "the adapters are quantised too, and gradients vanish: adapters stay 16-bit even when the base is 4-bit"),
+            ("Gradient checkpointing", "trades compute for memory by recomputing activations in the backward pass", "roughly 40 percent less activation memory", "turned off to save time on a long sequence run, and the job OOMs at step 900: keep it on and accept the 20 percent slower step"),
+            ("Optimiser states", "exist only for the adapter parameters, so they stay small", "two states per trainable parameter", "a full-model optimiser is instantiated out of habit and allocates gigabytes for weights that never change: construct it from trainable parameters only"),
+            ("Peak memory", "is the number you measure, not the number you estimated", "nvidia-smi at step 50 and the longest batch", "the estimate says 18GB and the run dies at 23: measure with the longest sequence in the dataset, not the average"),
+        ),
+    },
+}}
