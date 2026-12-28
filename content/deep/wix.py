@@ -18,7 +18,7 @@ PAGE = {
  },
  "concepts": [
   {"name": "What Wix is, and where Velo fits",
-   "body": "Wix is a hosted platform: the editor builds pages, the platform serves them, and a subscription covers hosting, a domain, SSL and the business features. Velo is the code layer inside that platform. It has three parts: page code, which runs in the browser and talks to the page's own elements through the $w API; backend code, which runs on Wix's servers as web modules you import from the front end; and Wix Data, collections with permissions that both sides can read and write. That split is the whole mental model. Anything the visitor sees or clicks is page code, anything that must not be trusted to the browser is a backend module, and anything that persists is a collection. There is no server to deploy to, no process to keep alive, and no ability to install a package that needs a native binary.",
+   "body": r"""Wix is a hosted platform: the editor builds pages, the platform serves them, and a subscription covers hosting, a domain, SSL and the business features. Velo is the code layer inside that platform. It has three parts: page code, which runs in the browser and talks to the page's own elements through the $w API; backend code, which runs on Wix's servers as web modules you import from the front end; and Wix Data, collections with permissions that both sides can read and write. That split is the whole mental model. Anything the visitor sees or clicks is page code, anything that must not be trusted to the browser is a backend module, and anything that persists is a collection. There is no server to deploy to, no process to keep alive, and no ability to install a package that needs a native binary. In practice the split is decided by who will change it: anything an editor should be able to adjust without you stays in the editor, and anything that has to be correct, such as a price rule or a permission check, goes into Velo where it can be reviewed. The mistake people make is building the layout in code because it feels faster, which hands the client a site they cannot edit and you a job of changing headlines by hand.""",
    "code": r"""// page code: runs in the browser, talks to this page's elements
 $w.onReady(function () {
     $w('#heroTitle').text = 'Welcome back';
@@ -41,7 +41,7 @@ $w.onReady(async function () {
 // the rule: anything that must not be trusted lives in backend/""",
    "lang": "js"},
   {"name": "The editor model: sections, stacks and the mobile layout",
-   "body": "A Wix page is a stack of sections, and each section holds elements positioned on a grid. Classic Wix uses absolute positioning with a separate mobile layout you edit by hand, so an element placed on desktop keeps its own position on the phone until you move it there. Wix Studio changed the model to responsive: sections, containers, stacks and grids that reflow, with breakpoints you can inspect and edit. Both editors let elements be hidden on a breakpoint, which is not the same as removed: a hidden element still loads, still counts towards page weight, and comes back the moment someone changes the visibility setting. The practical discipline is the same in both: build for the narrowest layout you support first, then widen, and check every breakpoint rather than the two the editor previews.",
+   "body": r"""A Wix page is a stack of sections, and each section holds elements positioned on a grid. Classic Wix uses absolute positioning with a separate mobile layout you edit by hand, so an element placed on desktop keeps its own position on the phone until you move it there. Wix Studio changed the model to responsive: sections, containers, stacks and grids that reflow, with breakpoints you can inspect and edit. Both editors let elements be hidden on a breakpoint, which is not the same as removed: a hidden element still loads, still counts towards page weight, and comes back the moment someone changes the visibility setting. The practical discipline is the same in both: build for the narrowest layout you support first, then widen, and check every breakpoint rather than the two the editor previews. The mental model that holds up is a stack per section, with the elements inside it flowing rather than pinned, so the same section can be reordered and reflowed without absolute positions. The mistake people make is laying out desktop first with absolute positioning and then fixing the phone view by dragging, which produces a layout that breaks the moment a longer product name or a translation arrives.""",
    "code": r"""/* classic editor: two layouts, edited separately */
 // desktop: element at x 420, y 180
 // mobile: the same element keeps its own position until you move it
@@ -61,7 +61,7 @@ Section
 // not an accident, so write it down in the handover""",
    "lang": "js"},
   {"name": "Page code and the $w API",
-   "body": "Page code is JavaScript attached to one page. It runs in the browser, it can only reach elements on that page, and every element is addressed by its id through $w. Element types have their own properties: a text element has text, an input has value, a repeater has data and forEachItem, a dataset has filters and navigation. The lifecycle matters more than the API: page code must wait for the page and for any dataset to be ready before reading or writing, or it reads empty values and the bug looks random. Events are wired with onClick, onChange and onReady, and a handler that throws stops the rest of that handler silently unless you catch it. The one design rule worth keeping is to treat page code as presentation: format, validate, show and hide. Anything that decides something important belongs in a backend module where the visitor cannot change it.",
+   "body": r"""Page code is JavaScript attached to one page. It runs in the browser, it can only reach elements on that page, and every element is addressed by its id through $w. Element types have their own properties: a text element has text, an input has value, a repeater has data and forEachItem, a dataset has filters and navigation. The lifecycle matters more than the API: page code must wait for the page and for any dataset to be ready before reading or writing, or it reads empty values and the bug looks random. Events are wired with onClick, onChange and onReady, and a handler that throws stops the rest of that handler silently unless you catch it. The one design rule worth keeping is to treat page code as presentation: format, validate, show and hide. Anything that decides something important belongs in a backend module where the visitor cannot change it. The useful distinction is that $w reaches elements that exist in the DOM now, which is why the same selector inside a repeater item only works inside onItemReady, and why code that runs before onReady silently does nothing. The mistake people make is writing a query at the top level of the file and wondering why the list is empty: the page has not finished loading, so the element exists but the data has not arrived.""",
    "code": r"""$w.onReady(function () {
     // wait for the dataset before touching its data
     $w('#dataset1').onReady(function () {
@@ -90,7 +90,7 @@ Section
    "lang": "js"},
 
   {"name": "Backend modules, HTTP functions and secrets",
-   "body": "Backend code lives in the backend folder and comes in two shapes. A web module, a .jsw file, is a set of exported functions that page code imports and calls, and it runs on Wix's servers with full access to collections and secrets. An HTTP function, in http-functions.js, exposes URLs on the site for outside callers, which is how a payment provider webhook or a third party service reaches your code. Secrets are stored in the Secrets Manager and read with wix-secrets-backend, never in page code, because page code ships to the browser and anyone can read it. Scheduled jobs run backend functions on a timer, which is how a nightly cleanup or a digest email works. The constraints are real: each request has a timeout, the runtime is Node with a fixed set of supported packages, and there is no long running process, so anything that needs to run for minutes has to be split into jobs.",
+   "body": r"""Backend code lives in the backend folder and comes in two shapes. A web module, a .jsw file, is a set of exported functions that page code imports and calls, and it runs on Wix's servers with full access to collections and secrets. An HTTP function, in http-functions.js, exposes URLs on the site for outside callers, which is how a payment provider webhook or a third party service reaches your code. Secrets are stored in the Secrets Manager and read with wix-secrets-backend, never in page code, because page code ships to the browser and anyone can read it. Scheduled jobs run backend functions on a timer, which is how a nightly cleanup or a digest email works. The constraints are real: each request has a timeout, the runtime is Node with a fixed set of supported packages, and there is no long running process, so anything that needs to run for minutes has to be split into jobs. The rule is simple: page code is public because it ships to the browser, so anything that carries a key, a privileged query or a rule that must hold runs in a backend module and the page calls it. The mistake people make is putting a secret in a backend module but exposing the module's response unfiltered, which leaks the privileged data the module was protecting rather than the key.""",
    "code": r"""// backend/members.jsw: called from the page, runs on the server
 import { members } from 'wix-data';
 import { getSecret } from 'wix-secrets-backend';
@@ -114,10 +114,15 @@ export function post_webhook(request) {
 }
 
 // a scheduled job runs a backend function on the platform timer
-export async function nightlyCleanup() { /* ... */ }""",
+export async function nightlyCleanup() {
+    const cutoff = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
+    const stale = await members.query().lt('invited', cutoff).eq('active', false).limit(100).find();
+    for (const item of stale.items) await members.remove(item._id);
+    return { removed: stale.items.length };
+}""",
    "lang": "js"},
   {"name": "Wix Data: collections, queries and permissions",
-   "body": "A collection is a table: fields with types, optional indexes, and permissions that decide who can read, create, update and delete. There are two ways to use it, and mixing them carelessly is a classic source of confusion. A dataset is the editor's binding: you drop one on a page, connect elements to it, and it handles paging and filtering with no code. The wix-data API is code: queries with filters, sorting, limits and counts, usable from page code or backend. Datasets are fast to build and awkward to control; the API is explicit and easy to reason about. The limits that matter are that a query returns at most a page of results at a time, so anything that needs all records must loop, and that permissions are enforced on the server, so a page code query as an anonymous visitor only sees what the collection allows that visitor to see.",
+   "body": r"""A collection is a table: fields with types, optional indexes, and permissions that decide who can read, create, update and delete. There are two ways to use it, and mixing them carelessly is a classic source of confusion. A dataset is the editor's binding: you drop one on a page, connect elements to it, and it handles paging and filtering with no code. The wix-data API is code: queries with filters, sorting, limits and counts, usable from page code or backend. Datasets are fast to build and awkward to control; the API is explicit and easy to reason about. The limits that matter are that a query returns at most a page of results at a time, so anything that needs all records must loop, and that permissions are enforced on the server, so a page code query as an anonymous visitor only sees what the collection allows that visitor to see. The habit that avoids most of the pain is to design the collection as if it were a table in a real database: typed fields, an indexed field for the lookup you will do most, and permissions that match who is allowed to read it rather than what the page needs. The mistake people make is testing a query as an admin, then shipping it to visitors who are blocked by the collection permission the admin session bypassed.""",
    "code": r"""import wixData from 'wix-data';
 
 // a query: filter, sort, page, count
@@ -141,7 +146,7 @@ async function allItems() {
 // dataset1 > settings > filter, sort, page size; elements connected to fields""",
    "lang": "js"},
   {"name": "Performance: what makes a Wix page heavy",
-   "body": "The platform handles hosting and image resizing, so the weight you control is the weight you add: images uploaded far larger than they display, several fonts in several weights, third party apps that inject their own scripts, and hidden elements that still load. Apps are the big one on Wix because they are easy to add and each one is a script you did not write, often with its own fonts and images. The measurement discipline is the same as on any site: load the published page on a throttled phone profile, sort requests by size, and read the largest contentful paint element. On Wix the fixes are usually cropping and compressing the hero image, reducing fonts to the two the design uses, removing an app nobody uses, and turning off animations that run on scroll across a long page.",
+   "body": r"""The platform handles hosting and image resizing, so the weight you control is the weight you add: images uploaded far larger than they display, several fonts in several weights, third party apps that inject their own scripts, and hidden elements that still load. Apps are the big one on Wix because they are easy to add and each one is a script you did not write, often with its own fonts and images. The measurement discipline is the same as on any site: load the published page on a throttled phone profile, sort requests by size, and read the largest contentful paint element. On Wix the fixes are usually cropping and compressing the hero image, reducing fonts to the two the design uses, removing an app nobody uses, and turning off animations that run on scroll across a long page. The measurement that decides the work is the network panel on a throttled 4G profile: the hero image, the app scripts and the fonts usually account for most of the bytes, and the platform bundle is rarely the problem. The mistake people make is adding another app to fix a feature, which adds a script to every page, and then wondering why the page got slower after the fix.""",
    "code": r"""/* the audit, in order of payoff */
 // 1. hero image: view the largest request on a phone profile
 //    upload at roughly twice the display width, cropped to the ratio used
@@ -157,7 +162,7 @@ async function allItems() {
 // LCP before: 6.4s, 5.1MB    after: 2.2s, 1.2MB""",
    "lang": "js"},
   {"name": "SEO on a hosted platform",
-   "body": "Wix renders pages on the server for crawlers, which removes the single biggest SEO objection to a builder, and it gives you the fields that matter: page title, description, slug, social image, and per item fields for blog posts and products. What it does not do is write them for you. The failures are mundane: every page shipping the site name as its title, product pages with duplicate descriptions, a slug changed without a redirect, and structured data left to the default when the page is a local business or an article. The other half is content structure: one heading per page, real text rather than text baked into an image, alt text on every meaningful image, and internal links. A hosted platform makes the technical part easy and leaves the editorial part, which is where most of the ranking actually comes from.",
+   "body": r"""Wix renders pages on the server for crawlers, which removes the single biggest SEO objection to a builder, and it gives you the fields that matter: page title, description, slug, social image, and per item fields for blog posts and products. What it does not do is write them for you. The failures are mundane: every page shipping the site name as its title, product pages with duplicate descriptions, a slug changed without a redirect, and structured data left to the default when the page is a local business or an article. The other half is content structure: one heading per page, real text rather than text baked into an image, alt text on every meaningful image, and internal links. A hosted platform makes the technical part easy and leaves the editorial part, which is where most of the ranking actually comes from. What you control is real and enough: per page title and description, the heading structure, the image alt text, a slug that matches the content, structured data where the platform supports it, and a sitemap that reflects the pages you want indexed. The mistake people make is optimising a page that should not be indexed at all, or letting a filter or a member page be crawlable and then competing with the page that matters.""",
    "code": r"""/* the fields, per page and per item */
 // Page settings > SEO: title, description, slug, social share image
 // Blog post / product: same fields, plus tags and categories
@@ -178,7 +183,7 @@ async function allItems() {
 // one h1 per page, real text not text-in-image, alt text, internal links""",
    "lang": "html"},
   {"name": "Commerce, members, and when to move off Wix",
-   "body": "Wix Stores, Wix Bookings, Wix Members and the checkout are platform features with settings rather than code. You configure products, variants, shipping, taxes, discounts and member roles, and you accept that the checkout flow and its markup are not yours to change. Velo can read and write store data and react to orders, which covers a surprising amount: a custom order confirmation, a members area that filters content by role, a booking flow with extra questions. Where it stops is a checkout that needs its own steps, a payment flow with custom logic at the moment of capture, or a data model that needs real relations and reporting. Those are the signals to move to a platform with an API, or to keep Wix for the marketing site and put the transaction somewhere else.",
+   "body": r"""Wix Stores, Wix Bookings, Wix Members and the checkout are platform features with settings rather than code. You configure products, variants, shipping, taxes, discounts and member roles, and you accept that the checkout flow and its markup are not yours to change. Velo can read and write store data and react to orders, which covers a surprising amount: a custom order confirmation, a members area that filters content by role, a booking flow with extra questions. Where it stops is a checkout that needs its own steps, a payment flow with custom logic at the moment of capture, or a data model that needs real relations and reporting. Those are the signals to move to a platform with an API, or to keep Wix for the marketing site and put the transaction somewhere else. The judgement is about what the business will need in two years: a catalogue with a few products, members-only content and a checkout is well served, while a custom pricing engine, a warehouse integration and a multi-currency contract flow is not. The mistake people make is discovering the ceiling after launch, when the content, the customers and the links are already in a platform whose checkout cannot express the next requirement.""",
    "code": r"""/* what you configure rather than code */
 // Stores: products, variants, shipping, taxes, discounts, checkout settings
 // Members: roles, gated pages, member profiles
@@ -196,7 +201,239 @@ export async function onOrderPaid(orderId) {
 // a data model that needs real relations and reporting
 // a background process that must run for minutes, not seconds""",
    "lang": "js"},
- ],
+  {"name": "Datasets, repeaters and the render loop",
+   "body": r"""Two things connect a collection to the screen. A dataset is the editor object: you bind an element to a field, it loads a page of items, and you filter it with setFilter. A repeater is the list: you set its data, then fill each item in onItemReady, which runs once per item and is where the element ids inside the repeater exist. The trap is that both are asynchronous and neither is instant. Reading the repeater data before the dataset is ready gives you an empty array, and writing to an element outside onItemReady targets the template rather than the item. Use a dataset when a non-coder will maintain the page, and the wix-data API when the page needs logic the dataset cannot express, but never both for the same list.""",
+   "code": r'''// page code: dataset for loading, repeater for rendering
+$w.onReady(() => {
+    $w('#teamDataset').onReady(() => {
+        $w('#teamDataset').setFilter(wixData.filter().eq('published', true));
+    });
+});
+
+$w('#teamRepeater').onItemReady(($item, itemData, index) => {
+    $item('#name').text = itemData.name;
+    $item('#role').text = itemData.role || 'Team member';
+    $item('#photo').src = itemData.photo || 'wix:image://default-avatar.png';
+    $item('#card').onClick(() => {
+        wixLocation.to(`/team/${itemData.slug}`);
+    });
+});''',
+   "lang": "js"},
+  {"name": "URLs: dynamic pages, the router, and links that stay stable",
+   "body": r"""A dynamic page is generated from a collection: the editor picks the collection, the URL pattern, and which fields appear, and every item gets its own address with its own title and description. That is the right tool for anything shaped like a catalogue. The router is the tool for addresses that are not one row: a filtered listing, a nested path, a redirect from an old URL. Both matter for the same reason. The address is the part you cannot change later, because it is in links, ads and search results. Decide the pattern before launch, keep the item id out of the visible path, and add a redirect from the old pattern rather than letting it return a 404.""",
+   "code": r'''// routers.js: the prefix "team" catches every path under /team/ first
+import { ok, notFound, redirect } from 'wix-router';
+import wixData from 'wix-data';
+
+export async function team_Router(request) {
+    const { path } = request;                     // the part after /team/
+    if (path.length === 0) {
+        return ok('team-list', { items: await wixData.query('Team').limit(100).find() });
+    }
+    const slug = path[0];
+    const found = await wixData.query('Team').eq('slug', slug).find();
+    if (found.items.length === 0) return notFound();
+    return ok('team-item', { item: found.items[0] });
+}
+
+// and an old address keeps working instead of returning a 404
+export function team_Sitemap(request) {
+    return redirect('https://example.com/our-team', 301);
+}''',
+   "lang": "js"},
+  {"name": "Lifecycle: what runs when, and in which scope",
+   "body": r"""Page code runs in the browser, once the page is in the DOM, and $w.onReady is the point where elements exist. Site code runs on every page, which makes it the place for the navbar and the cart badge and the wrong place for page logic, because it loads everywhere. Backend modules run on the server, one call at a time, with the caller waiting. The ordering surprises people: a dataset loads after onReady, an element inside a repeater does not exist until onItemReady, and a lightbox opened from page code has its own onReady that runs after the open. If you find yourself adding setTimeout to fix an ordering problem, the code is in the wrong hook, and the delay will be too short on a slow phone.""",
+   "code": r'''// site code (masterPage.js): runs on every page, so keep it small
+$w.onReady(() => {
+    const cart = JSON.parse(localStorage.getItem('cart') || '[]');
+    $w('#cartCount').text = String(cart.length);
+});
+
+// page code: runs after the page's own elements exist
+$w.onReady(async () => {
+    const { items } = await wixData.query('Products').eq('featured', true).limit(3).find();
+    $w('#featuredRepeater').data = items;         // onItemReady fills each card
+});
+
+// a lightbox has its own lifecycle: its elements are not in the page's DOM
+$w('#openCart').onClick(() => wixWindow.openLightbox('Cart'));''',
+   "lang": "js"},
+  {"name": "Debugging: preview, live, console and the site logs",
+   "body": r"""Wix gives you three places to look and they are not the same. Preview runs your site against a sandbox copy of the data, so a query that returns nothing in preview is a query problem, while a query that returns nothing only on the live site is usually a permissions or a published-data problem. The browser console shows page code errors and the calls that failed, which is where a rejected backend promise appears. Site Monitoring in the dashboard keeps the backend logs: which function ran, what it returned, and the stack when it threw. The mistake is testing only in preview, because preview bypasses the permission model that the live site enforces.""",
+   "code": r'''// wrap the call so the console names the step that failed, not just the promise
+import { invite } from 'backend/members.jsw';
+
+$w('#inviteButton').onClick(async () => {
+    $w('#status').text = 'Sending';
+    try {
+        const result = await invite($w('#email').value);
+        $w('#status').text = result.ok ? 'Invited' : result.reason;
+    } catch (err) {
+        console.error('invite failed', err);        // appears in the browser console
+        $w('#status').text = 'Something went wrong, try again.';
+    }
+});''',
+   "lang": "js"},
+  {"name": "Collection permissions, roles and who the code runs as",
+   "body": r"""Every collection has read and write permissions at collection level: anyone, members, or admin, with custom rules per item as the finer option. Page code runs as the visitor, so those rules apply to it, which is why a page that worked for you fails for a logged-out visitor. Backend code can elevate with suppressAuth, and that is the whole reason to move a query to the backend: not to hide it, but to decide the rule yourself and check the role first. Members and roles come from Wix Members, and a role is the right place for a rule like only staff can see unpublished items, because a permission checked in page code can be skipped by anyone with the console open.""",
+   "code": r'''// backend/staff.jsw: the only place that may read drafts
+import { roles } from 'wix-members-backend';
+import wixData from 'wix-data';
+
+export async function draftArticles(memberId) {
+    const memberRoles = await roles.listRoles(memberId);      // the caller's roles
+    const isStaff = memberRoles.some((r) => r.name === 'Staff');
+    if (!isStaff) return { ok: false, reason: 'not staff' };
+
+    const result = await wixData.query('Articles')
+        .eq('published', false)
+        .find({ suppressAuth: true });                        // backend only
+    return { ok: true, items: result.items };
+}''',
+   "lang": "js"},
+  {"name": "Automations, forms and the parts you should not build",
+   "body": r"""A surprising share of a small site is plumbing that already exists: a form submission that emails the owner, an order that creates a task in a sheet, a welcome email on signup. Wix Automations covers those with a trigger and an action, no code, and it keeps working when the site is rebuilt. The judgement is where the boundary sits. An automation is right for a notification, a handoff or a reminder, and wrong for anything that must be transactional, ordered or audited, because you cannot test it, version it or read its logs the way you can a backend function. The interview answer says which one you would build and why, rather than refusing the platform.""",
+   "code": r'''// when the automation is not enough, the collection event is still the trigger:
+// this runs after an item is inserted into Submissions
+import wixData from 'wix-data';
+import { fetch } from 'wix-fetch';
+
+export async function submissions_afterInsert(item, context) {
+    const res = await fetch('https://hooks.example.com/new-lead', {
+        method: 'post',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: item._id, email: item.email, source: 'site-form' }),
+    });
+    if (!res.ok) {
+        console.error('lead handoff failed', res.status, item._id);   // in Site Monitoring
+    }
+    return item;                                                      // must return the item
+}''',
+   "lang": "js"},
+  {"name": "Plan limits: the quotas that become incidents",
+   "body": r"""A hosted platform has limits that are not in your code and do arrive in production: media storage, bandwidth, the number of apps a plan allows, form submission storage, and the row limits of the data quota. The pattern of failure is always the same. The site works, a campaign drives traffic, then images stop loading or forms stop saving, and nobody changed anything. Know the plan the client is on before you build, put large media on a CDN or a video host rather than in the site media manager, and check the quota page in the dashboard during the first busy week. It is also the honest input to the is Wix right conversation: a plan that fits today may not fit after the launch the client is planning.""",
+   "code": r'''// keep the heavy media off the platform's storage: link it, do not upload it
+$w('#heroVideo').src = 'https://cdn.example.com/hero-1080.mp4';
+
+// and measure what the page really pulls before blaming the platform
+const started = Date.now();
+$w.onReady(() => {
+    const ms = Date.now() - started;
+    if (ms > 2500) console.warn(`page ready in ${ms}ms, check the media weight`);
+});''',
+   "lang": "js"},
+  {"name": "Headless Wix: your front end, their back end",
+   "body": r"""Wix can be the back end for a site you build elsewhere: content, products, members and orders stay in Wix, and your own React or Next front end reads them through the SDK with an API key or an OAuth app. That gives you the editor and the commerce plumbing without the page builder, which is the right trade when a client needs a custom front end and a team that will keep updating content. The costs are real: you own hosting, routing, SEO metadata and caching, and every Wix feature you use through the API has to be wired by hand. Use it when the front end is the product. Do not use it to escape a layout problem, because the layout problem is cheaper to fix in the editor.""",
+   "code": r'''// your own app, talking to the Wix back end
+import { createClient, ApiKeyStrategy } from '@wix/sdk';
+import { items } from '@wix/data';
+
+const wixClient = createClient({
+    modules: { items },
+    auth: ApiKeyStrategy({
+        siteId: process.env.WIX_SITE_ID,
+        apiKey: process.env.WIX_API_KEY,        // server side only, never in the browser
+    }),
+});
+
+export async function getProducts() {
+    const { items: rows } = await wixClient.items
+        .query('Products')
+        .eq('published', true)
+        .limit(50)
+        .find();
+    return rows;
+}''',
+   "lang": "js"},
+ 
+  {"name": "Custom elements and iframes: extending past the editor",
+   "body": r"""When the editor cannot express something, Wix gives you two escape hatches with different costs. An HTML component is an iframe: you write your own HTML, CSS and JavaScript, and it talks to the page through postMessage, which means it is isolated from the page's styles and also invisible to its SEO and its accessibility tree. A custom element is your own web component placed on the page, with the Velo API available to it, so it can read the page's data and be styled with the site's tokens. Reach for the custom element when the widget belongs to the page, and the iframe when it is genuinely a separate application, such as a map, a player or a booking flow from another vendor.""",
+   "code": r'''// page code: talk to an HTML component (an iframe) with postMessage
+import wixWindow from 'wix-window';
+
+$w.onReady(() => {
+    const widget = $w('#bookingWidget');
+
+    widget.onMessage((event) => {
+        const msg = event.data;                 // anything the iframe chose to send
+        if (msg.type === 'slot-chosen') {
+            $w('#chosenSlot').text = msg.slot;
+        }
+    });
+
+    widget.postMessage({ type: 'init', locationId: 'bandra', locale: 'en-IN' });
+});
+
+// and inside the iframe's own document
+// window.parent.postMessage({ type: 'slot-chosen', slot: '2027-01-04 11:00' }, '*');
+// window.addEventListener('message', (e) => { if (e.data.type === 'init') init(e.data); });''',
+   "lang": "js"},
+  {"name": "External APIs, integrations and analytics",
+   "body": r"""Most integrations on a Wix site are the same three moves: read something from another service, write something to it, and record that it happened. The read and the write belong in a backend module, because they carry a key and because the response has to be filtered before it reaches the page. The recording is analytics, and it is where the data quietly goes missing: an event fired before consent, a custom event with a name nobody queries, a conversion counted twice because the thank-you page can be refreshed. Decide the event names and their parameters before launch, fire them from one place, and check them in the analytics debug view rather than assuming they arrived.""",
+   "code": r'''// backend/rates.jsw: the key stays here, the page gets a filtered result
+import { fetch } from 'wix-fetch';
+import { getSecret } from 'wix-secrets-backend';
+
+export async function latestRate(currency) {
+    const key = await getSecret('RATES_API_KEY');
+    const res = await fetch(`https://api.example.com/rates/${currency}`, {
+        method: 'get',
+        headers: { Authorization: `Bearer ${key}` },
+    });
+    if (!res.ok) return { ok: false, status: res.status };
+
+    const body = await res.json();
+    return { ok: true, rate: body.rate, asOf: body.timestamp };   // not the whole payload
+}
+
+// page code: one place that records the event, with the parameters you will query
+function track(name, params) {
+    if (!globalThis.dataLayer) globalThis.dataLayer = [];
+    globalThis.dataLayer.push({ event: name, ...params });
+}
+
+$w('#enquiryForm').onSubmit(() => {
+    track('enquiry_submitted', { form: 'contact', location: 'bandra' });
+});''',
+   "lang": "js"},
+  {"name": "Multilingual: one site, several languages",
+   "body": r"""A second language is not a second site. Wix Multilingual keeps one site with a locale per language: the page structure is shared, the text is translated, and the URLs get a locale prefix that search engines can index separately, with the language links between them generated for you. What multilingual does not do is translate your collection content, so a catalogue needs either a field per locale or a separate collection per locale, and that decision is the one to make before the first product is entered. The mistake people make is duplicating pages per language, which doubles the maintenance and splits the ranking between two pages that say the same thing.""",
+   "code": r'''import wixData from 'wix-data';
+import wixWindow from 'wix-window';
+
+// a collection that carries both locales, with a helper that never returns undefined
+function localised(item, locale) {
+    const value = locale === 'hi' ? item.titleHi : item.titleEn;
+    return value && value.trim() ? value : item.titleEn;      // fall back, never blank
+}
+
+$w.onReady(async () => {
+    const locale = wixWindow.locale;                          // 'en' or 'hi'
+    const { items } = await wixData.query('Products').limit(20).find();
+
+    $w('#productRepeater').data = items.map((item) => ({
+        ...item,
+        displayTitle: localised(item, locale),
+    }));
+});''',
+   "lang": "js"},
+  {"name": "Accessibility on a visual builder",
+   "body": r"""A site built by dragging is as accessible as the person who dragged it, and the failures are predictable: an image with no alt text, a button that is a styled box with no keyboard focus, a form whose labels are placeholders, a carousel that moves on its own. Most of the fixes are properties, not code: alt text on every meaningful image, a focus state on every interactive element, contrast checked against the real background, headings used in order. The rest is Velo: an aria label where the visual text is an icon, and a focus order that matches the reading order. Then test it the way a person would, with a keyboard only and a screen reader, because that finds the ones the checklist misses.""",
+   "code": r'''$w.onReady(() => {
+    // alt text is content, not a property to leave empty
+    $w('#heroImage').alt = 'The Bandra atelier entrance at dusk';
+
+    // an icon button has no text, so it needs a label of its own
+    $w('#closeButton').accessibility.ariaLabel = 'Close the gallery';
+    $w('#closeButton').accessibility.ariaHasPopup = 'dialog';
+
+    // a decorative divider should be skipped rather than announced
+    $w('#divider').accessibility.hidden = true;
+
+    // and the carousel should not move on its own
+    $w('#gallery').autoplay = false;
+});''',
+   "lang": "js"},],
  "worked": [
   {"title": "The element that vanished on one breakpoint and overlapped on another",
    "problem": "A call to action button is visible in the editor and missing on the published phone view. On a tablet it sits on top of the heading. Nothing in the code changed.",
@@ -257,7 +494,14 @@ $w.onReady(function () {
      "code": r"""// page code
 import { invite } from 'backend/members.jsw';   // the .jsw extension
 // backend/members.jsw
-export async function invite(email) { /* ... */ }"""},
+import { members } from 'wix-data';
+
+export async function invite(email) {
+    const exists = await members.query().eq('email', email).find();
+    if (exists.items.length) return { ok: false, reason: 'already a member' };
+    await members.insert({ email, active: false, invited: new Date() });
+    return { ok: true };
+}"""},
     {"text": "Check the secrets exist in the live environment, and confirm the call with a deliberate error path so the failure is visible in logs rather than silent.",
      "code": r"""try { await invite(email); } catch (e) {
     console.error('invite failed', e.message);
@@ -270,11 +514,12 @@ export async function invite(email) { /* ... */ }"""},
   "problem": "A services site loads slowly on phones. The images are reasonable and the design is simple, but the page ships more than five megabytes.",
    "steps": [
     {"text": "Sort the network panel by transfer size and read the domains. On Wix the largest requests are often not the site's own assets but scripts and fonts injected by installed apps.",
-     "code": r"""// typical list
-// cdn.wix.com ... platform bundles
-// static.parastorage.com ... app scripts, 3 of them
-// fonts from two apps, 5 weights
-// one 2.4MB hero image"""},
+     "code": r"""// what the network panel showed, heaviest first
+// 2.4 MB  hero image, 4000px wide, displayed at 900px
+// 380 KB  three app scripts from static.parastorage.com
+// 210 KB  platform bundle from cdn.wix.com
+// 140 KB  two font families, five weights
+//  90 KB  two more apps loading on the same page"""},
     {"text": "List the installed apps with the client, name the purpose of each, and remove the ones nobody can justify. This is usually the largest single win.",
      "code": r"""/* the conversation that saves the most bytes */
 // chat widget: used twice last quarter, removed
@@ -312,7 +557,7 @@ export async function invite(email) { /* ... */ }"""},
    "why": "Page ready fires before a dataset has fetched its record, so the read returns nothing and the code throws or renders blank. It works on a fast connection and fails intermittently in the field, which is the worst kind of bug to diagnose. Wait for the dataset, and guard for the missing record rather than assuming one."},
   {"title": "Putting an API key in page code",
    "wrong": r"""// page code
-const key = 'sk_live_51H...';   // shipped to every visitor's browser
+const key = 'sk_live_example_key_do_not_use';   // shipped to every visitor's browser
 fetch('https://api.example.com/v1/customers', { headers: { Authorization: key } });""",
    "right": r"""// backend/members.jsw
 import { getSecret } from 'wix-secrets-backend';
@@ -356,7 +601,31 @@ while (res.hasNext()) { res = await res.next(); items = items.concat(res.items);
    "a": "Real per page titles and descriptions rather than the site name on every page, clean slugs with redirects when they change, alt text and real text instead of text baked into images, one heading per page, and structured data where the page type warrants it. The platform renders pages for crawlers and gives you the fields, so what is left is editorial work, which is where most of the difference is."},
   {"q": "When do you tell a client that Wix is the wrong platform?",
    "a": "When the requirement touches the checkout beyond its settings, needs a data model with real relations and reporting, or needs a background process that runs longer than a request. Also when the design has to transfer later, because content exports and the design does not. Saying it at the start, with the alternative named, is cheaper than discovering it at launch."},
- ],
+  {"q": "How does data get from a collection to a repeater?",
+   "a": r"""The dataset loads a page of items and the repeater renders them: I set the repeater data or bind it in the editor, then fill each card in onItemReady, because the elements inside a repeater item only exist there. If the list needs logic the dataset cannot express I skip the dataset and use the wix-data API, set the repeater data myself, and never run both against the same list."""},
+  {"q": "How would you give every product its own clean URL and make it findable?",
+   "a": r"""A dynamic page on the Products collection with a pattern like /products/{slug}, so each item has a real address with its own title, description and image. The router is for addresses that are not one row, like a filtered listing, and for redirecting an old pattern with a 301. I decide the pattern before launch because the URL ends up in links and search results, and it is the one thing that is expensive to change later."""},
+  {"q": "Your page code reads the dataset before it is ready. What do you do?",
+   "a": r"""Move the read inside the dataset onReady callback rather than adding a delay. onReady fires when the dataset has loaded, and a setTimeout is a guess that fails on a slow phone. If the code needs an element inside a repeater, it belongs in onItemReady, which runs per item after that item exists."""},
+  {"q": "A form works in preview and fails on the live site. Where do you look?",
+   "a": r"""Permissions first, because preview runs against a sandbox and often with my own admin session, so a collection rule that blocks a logged-out visitor does not show up there. Then the browser console for the rejected promise, then Site Monitoring for the backend function and its error. The fix is usually a backend function that checks the role and suppresses auth deliberately, not a looser collection rule."""},
+  {"q": "How do collection permissions interact with page code?",
+   "a": r"""Page code runs as the visitor, so the collection rules apply to it, which is why a query that works for me fails for a visitor. Backend code can bypass them with suppressAuth, and that is the reason to move a query there: not to hide it, but to check the member role myself and then decide. A permission enforced only in page code is not enforced, because the console is open."""},
+  {"q": "What do you use automations for instead of code?",
+   "a": r"""Notifications, handoffs and reminders: email the owner on a form submission, create a task when an order is paid, send a welcome message on signup. They are maintained outside the code and survive a rebuild. I would not use one for anything transactional, ordered or audited, because I cannot test it or read its logs the way I can a backend function."""},
+  {"q": "What plan limits turn into production incidents?",
+   "a": r"""Media storage, bandwidth, app slots, form submission storage and the data quota. The failure looks the same every time: nothing changed in the code, a campaign drives traffic, and images stop loading or forms stop saving. So I check the client plan before building, keep large media on a CDN or a video host instead of the site media manager, and watch the quota page through the first busy week."""},
+  {"q": "When would you use Wix headless with your own front end?",
+   "a": r"""When the front end is the product: a custom React or Next app that needs Wix for content, products, members and orders, with a team that will keep updating content in the editor. I take on hosting, routing, SEO metadata and caching, and every feature has to be wired through the API by hand. It is not a way out of a layout problem, which is cheaper to fix in the editor."""},
+ 
+  {"q": "When would you put a widget in an iframe rather than build it with Velo?",
+   "a": r"""When the widget is genuinely a separate application, such as a map, a player or a vendor's booking flow, because the iframe isolates its styles and its scripts from the page. The costs are that it is invisible to the page's SEO and its accessibility tree, and the only way it talks is postMessage. If the widget belongs to the page, reads its data and should be styled with its tokens, a custom element is the better fit."""},
+  {"q": "Where does a third-party API call belong, and how do you know the analytics fired?",
+   "a": r"""The call belongs in a backend module, because it carries a key and its response has to be filtered before the page sees it. The analytics are the part that silently fails, so I fix the event names and parameters before launch, fire them from one function, and check them in the analytics debug view rather than assuming. A conversion counted twice because a thank-you page can be refreshed is the classic version."""},
+  {"q": "A client wants the site in two languages. What decides the build?",
+   "a": r"""Whether the content lives in a collection. Wix Multilingual handles the page text, the locale URLs and the language links, but it does not translate collection content, so the decision is a field per locale or a collection per locale, made before the first product is entered. Duplicating pages per language is the thing to avoid, because it doubles the maintenance and splits the ranking."""},
+  {"q": "How do you check a visual-builder site is accessible?",
+   "a": r"""Properties first: alt text on every meaningful image, a focus state on every interactive element, contrast against the real background, headings in order. Then Velo for the parts a property cannot express, an aria label on an icon button and a focus order that matches reading order. Then the test that finds what the checklist misses: keyboard only, and a screen reader on the enquiry form."""},],
  "practice": [
   {"task": "Build a members directory: a collection with name, role and photo, a repeater bound to it, a search input that filters with wix-data, and a backend function that counts active members.",
    "good": "The repeater renders one row per record, the search filters on the server rather than in the browser, the count comes from a backend module, and the collection permissions let a visitor read but not write."},
@@ -452,10 +721,7 @@ PROJECTS = [
   "learn": ""},
 ]
 
-INTERVIEW_KINDS = [
- "fundamentals", "practical", "practical", "practical", "debugging",
- "practical", "system design", "practical", "practical", "system design",
-]
+INTERVIEW_KINDS = ['fundamentals', 'practical', 'practical', 'practical', 'debugging', 'practical', 'system design', 'practical', 'practical', 'system design', 'practical', 'practical', 'debugging', 'debugging', 'fundamentals', 'practical', 'practical', 'system design', 'practical', 'practical', 'practical', 'practical']
 
 DIAGRAMS = {
  "concept": {
