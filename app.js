@@ -709,7 +709,7 @@ function viewDeep(slug) {
   main.classList.add("deep-shell");
   store.last = { slug: slug, at: Date.now() };
   save();
-  document.title = p.title + " — Shipped";
+  document.title = p.title + ": what it is, what still matters, and what to build";
   (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=minutes + " min read";})();
   if (window.__pendingJump) {
     var jumpTo = window.__pendingJump;
