@@ -500,3 +500,45 @@ DIAGRAMS["model-selection-and-inference-optimization"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["supervised-and-unsupervised-learning"] = {"concept": {
+    "The supervised workflow, in order": {
+        "svg": chain([
+            {"t": "Business question", "s": "predict churn, flag fraud, route tickets", "f": "fails here: nobody defines the outcome, so the label is invented by whoever writes the query"},
+            {"t": "Label with a date", "s": "a definition and a cutoff", "f": "fails here: the label is retrospective, so the model predicts what already happened"},
+            {"t": "Features at the cutoff", "s": "only what existed before the outcome", "f": "fails here: a post-event column leaks the answer and the score jumps to 0.99"},
+            {"t": "Split by time", "s": "train on the past, test on the future", "f": "fails here: a random split mixes months and hides the leak"},
+            {"t": "Baseline", "s": "predict the majority class", "f": "fails here: skipped, so nobody knows whether the model adds anything"},
+            {"t": "Model, then errors", "s": "the confusion matrix and the rows it got wrong", "f": "fails here: the score is reported and the errors are never read"},
+            {"t": "Threshold and monitor", "s": "chosen from costs, watched for drift", "f": "fails here: threshold left at 0.5 and nobody watches the input distribution"},
+        ]),
+        "caption": "The order of operations, and what goes wrong when a step is skipped.",
+        "steps": steps(
+            ("Business question", "states what decision the model enables and what happens with the answer", "a written outcome and an owner", "the question is 'predict churn' with no definition: the label becomes whatever the first SQL query says, and marketing cannot act on it"),
+            ("Label with a date", "defines the outcome prospectively, with a cutoff the features can respect", "a binary or numeric target with a timestamp", "the label is retrospective (has not ordered) and the model learns to identify customers who already left: the list is useless"),
+            ("Features at the cutoff", "uses only data that existed when the prediction would have been made", "a feature table with a timestamp per column", "a refund or case-closed column is included and encodes the answer: offline AUC goes to 0.99 and production is a coin flip"),
+            ("Split by time", "trains on earlier periods and tests on later ones", "a train set and a genuinely unseen test set", "a random split on time-ordered rows leaks the future and makes every number optimistic: split on the date, always"),
+            ("Baseline", "shows what doing nothing clever achieves", "an accuracy and recall floor", "skipped, so a 94 percent model looks impressive while the baseline was 94 percent: report the baseline beside the model"),
+            ("Model and errors", "produces a score, and the rows it got wrong tell you what to do next", "a confusion matrix and a list of false positives and negatives", "only the score is reported, so nobody notices the misses are all new customers: the error analysis is where the next feature comes from"),
+            ("Threshold and monitor", "turns the score into a decision and watches for drift", "a shipped threshold, plus drift and realised-outcome metrics", "the threshold stays at 0.5 because it is the default, and the flag rate does not match the team's capacity: choose it from costs and capacity"),
+        ),
+    },
+    "Clustering: k-means, DBSCAN, and what k means": {
+        "svg": chain([
+            {"t": "Rows to cluster", "s": "customers, tickets, products", "f": "fails here: unscaled features let revenue dominate distance"},
+            {"t": "Scale and reduce", "s": "standardise, then PCA if needed", "f": "fails here: PCA on unscaled data keeps the wrong variance"},
+            {"t": "Choose k", "s": "from the decision, not from inertia", "f": "fails here: inertia always falls, so k becomes the number of rows"},
+            {"t": "Cluster", "s": "k-means for spheres, DBSCAN for density and noise", "f": "fails here: k-means forces every point into a group it does not belong to"},
+            {"t": "Stability check", "s": "re-run with different seeds", "f": "fails here: clusters that change between runs are presented as segments"},
+            {"t": "Human reads samples", "s": "names the cluster or discards it", "f": "fails here: an unnamed cluster ships as a segment nobody can act on"},
+        ]),
+        "caption": "From rows to a segment you can act on, and the six places it becomes fiction.",
+        "steps": steps(
+            ("Rows to cluster", "are whatever you want groups of: customers, tickets, products", "a matrix of features or embeddings", "features are unscaled, so a revenue column dominates the distance and the clusters are just revenue bands: standardise before clustering"),
+            ("Scale and reduce", "makes features comparable and can compress them", "a standardised matrix, optionally fewer dimensions", "PCA is applied before scaling and the first component is 'how big the numbers are': scale first, then reduce"),
+            ("Choose k", "sets how many groups you will have to act on", "a number you can defend", "inertia falls monotonically, so minimising it picks the number of rows: choose k from what the business can run (three campaigns, not forty)"),
+            ("Cluster", "partitions the rows, or finds dense regions and labels the rest as noise", "a label per row", "k-means assigns a label to an outlier that belongs to nothing: use DBSCAN when 'no group' is a valid answer"),
+            ("Stability check", "re-runs with different seeds to see whether the groups survive", "an agreement score between runs", "the segments change every month and the deck tells a new story each time: keep only clusters that agree across seeds"),
+            ("Human reads samples", "confirms the cluster means something nameable", "a name and a definition, or a discard", "a cluster is shipped unnamed and nobody uses it: read five samples per cluster and discard what you cannot name"),
+        ),
+    },
+}}
