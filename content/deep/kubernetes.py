@@ -66,7 +66,7 @@ kubectl get pod api-7d9f4c8b6-h7lqm -o jsonpath='{.spec.containers[0].image}{"\n
    "body": "A Deployment does not own pods. It owns ReplicaSets, and a ReplicaSet owns pods, and that extra layer is what makes a rollout reversible: each version of the pod template becomes a ReplicaSet, and a rollout is one ReplicaSet scaling up while the other scales down. The knobs are maxSurge, how many extra pods you allow above the desired count, and maxUnavailable, how many can be missing, both 25 percent by default and both rounded up or down in ways that surprise people at small replica counts. A rollout only progresses when new pods become ready, so a bad readiness probe stalls the rollout with the old pods still serving, which is a good failure. The revision history is limited, revisionHistoryLimit defaults to 10, and kubectl rollout undo goes back one revision or to a named one. Two details matter in practice: a change to an image tag that did not actually change the template produces no rollout at all, and pods are replaced, never updated, so anything the old pod held in memory is gone.",
    "code": r"""kubectl set image deploy/api api=registry.example.com/api:1.5.0
 kubectl rollout status deploy/api --timeout=120s
-# Waiting for deployment "api" rollout to finish: 1 out of 3 new replicas have been updated...
+# Waiting for deployment "api" rollout to finish: 1 out of 3 new replicas updated
 # deployment "api" successfully rolled out
 
 kubectl get rs
@@ -77,7 +77,7 @@ kubectl get rs
 kubectl rollout history deploy/api
 # REVISION  CHANGE-CAUSE
 # 1         kubectl apply --filename=deploy.yaml
-# 2         kubectl set image deploy/api api=...:1.5.0
+# 2         kubectl set image deploy/api api=registry.example.com/api:1.5.0
 
 # the rollback, and what it does to the ReplicaSets
 kubectl rollout undo deploy/api
@@ -225,7 +225,7 @@ kubectl describe pod api-5c8b9f7d4-abcde | tail -6
 
 # 2. Image pull: the registry said no
 kubectl describe pod api-5c8b9f7d4-fghij | tail -4
-# Warning  Failed   Failed to pull image "...:1.5.0": not found
+# Warning  Failed   Failed to pull image "registry.example.com/api:1.5.0": not found
 
 # 3. Crash loop: the previous container's output is the evidence
 kubectl logs api-5c8b9f7d4-klmno --previous --tail=20
@@ -241,7 +241,352 @@ kubectl debug -it api-5c8b9f7d4-pqrst --image=busybox --target=app -- sh
 # the whole namespace in one line, ordered by time
 kubectl get events --sort-by=.lastTimestamp -o custom-columns=TIME:.lastTimestamp,REASON:.reason,OBJ:.involvedObject.name,MSG:.message | tail -12""",
    "lang": "bash"},
- ],
+  {'name': 'Ingress and ingress controllers: one entry point for HTTP',
+   'body': 'A Service of type LoadBalancer gives one cloud load balancer per service, which is expensive and unmanageable past a handful. An Ingress is a routing rule set: host and path to Service, plus TLS, evaluated by an ingress controller that is itself a pod with a Service of its own. The controller is the part people forget, because the Ingress object does nothing on its own. Three things to check when traffic does not arrive: the controller is running and is the one the cluster expects, the Ingress class matches it, and the Service it points at has endpoints. TLS lives in a Secret named by the Ingress, and cert-manager is what usually fills that Secret. A missing annotation on the controller, an unready endpoint, or a certificate in the wrong namespace accounts for most of the 503s people blame on Kubernetes.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: api
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: ["api.example.com"]
+      secretName: api-tls          # filled by cert-manager, or by hand
+  rules:
+    - host: api.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api
+                port:
+                  number: 80
+---
+# the two commands that explain most "ingress returns 503"
+# kubectl get ingress api -o wide          -> ADDRESS empty means no controller
+# kubectl get endpoints api                -> no endpoints means no ready pod"""},
+  {'name': 'Autoscaling: HPA on the pod, cluster autoscaler on the node',
+   'body': 'Two autoscalers work at different layers and both are needed. The HorizontalPodAutoscaler changes the replica count of a workload from a metric, and it needs a metrics source such as metrics-server, plus requests set on the containers, because a percentage of nothing is not a target. The cluster autoscaler adds or removes nodes when pods cannot be scheduled or nodes sit idle, which is the layer people forget until a scale up sits Pending. Scaling on CPU is the default and a poor fit for a queue worker, where the right signal is queue depth, exported as a custom metric. Two habits: a minReplicas above zero for anything user facing, so a cold start is not the first user problem, and a scale down policy that does not remove a node a minute after a spike.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300   # do not drop replicas on a 30s dip
+---
+# a pod stuck in Pending with "0/3 nodes available" is a cluster autoscaler
+# question, not an HPA one: the replicas were created and no node can take them"""},
+  {'name': 'RBAC and service accounts: who the pod is',
+   'body': 'Every pod runs as a service account, and the default one is mounted with a token unless you turn that off. RBAC is the authorisation layer: a Role is a set of verbs on resources in a namespace, a ClusterRole is the same across the cluster, and a RoleBinding or ClusterRoleBinding grants one to a subject, which for a workload is a service account. The mistake that matters is a workload that does not call the API at all carrying a token that can list pods, because the token is then a credential for anyone who gets code execution in the container. Set automountServiceAccountToken to false where it is not needed, scope the verbs to the resource names the controller actually touches, and never bind cluster-admin to a service account to make an operator work. Check what a pod can do with kubectl auth can-i, as the service account, before shipping it.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: report-job
+  namespace: prod
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: read-one-configmap
+  namespace: prod
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["report-config"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: report-job-reads-config
+  namespace: prod
+subjects:
+  - kind: ServiceAccount
+    name: report-job
+    namespace: prod
+roleRef:
+  kind: Role
+  name: read-one-configmap
+  apiGroup: rbac.authorization.k8s.io
+---
+# kubectl auth can-i list pods --as=system:serviceaccount:prod:report-job
+# no"""},
+  {'name': 'Network policies: a default deny that is real',
+   'body': 'A cluster network is flat by default: any pod can reach any other pod, which means a compromised front end can talk to the database. A NetworkPolicy is a firewall rule set evaluated by the CNI plugin, and the first one to apply is a default deny for ingress in a namespace, because until a policy selects a pod, all traffic is allowed. Policies are additive, so the allow rules come after. Egress needs its own policy, and it is the one people skip, which leaves a pod free to reach the internet. Two caveats: the policy does nothing if the CNI plugin does not implement it, so test with a real connection rather than reading the manifest, and DNS egress must be allowed explicitly or every name lookup fails and the symptom looks like a broken application.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: prod
+spec:
+  podSelector: {}                    # every pod in the namespace
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: api-from-ingress-only
+  namespace: prod
+spec:
+  podSelector:
+    matchLabels: { app: api }
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports:
+        - port: 8080
+---
+# test it, because a CNI that ignores policy leaves everything open:
+# kubectl run tmp --rm -it --image=busybox -- wget -qO- --timeout=2 http://api:8080"""},
+  {'name': 'Persistent volumes, storage classes and reclaim policy',
+   'body': 'A container filesystem dies with the pod, so anything that must outlive a restart needs a volume. A PersistentVolumeClaim asks for storage with a size, an access mode and optionally a storage class, and a provisioner creates the PersistentVolume behind it. Three fields decide what happens later. The access mode: ReadWriteOnce is one node, not one pod, which surprises people who expect it to mean one writer. The storage class parameters, which decide the disk type and the IOPS you get. And the reclaim policy, because a Delete class destroys the volume when the claim is deleted, which is the difference between a redeploy and a data loss incident. A StatefulSet gives each replica its own claim through a template, which is why databases run as StatefulSets rather than Deployments. Backups are still yours to arrange, since a volume is not a backup.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pg-data
+spec:
+  accessModes: ["ReadWriteOnce"]     # one node at a time, not one pod
+  storageClassName: gp3
+  resources:
+    requests:
+      storage: 50Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pg
+spec:
+  serviceName: pg
+  replicas: 1
+  selector:
+    matchLabels: { app: pg }
+  template:
+    metadata:
+      labels: { app: pg }
+    spec:
+      containers:
+        - name: pg
+          image: postgres:16
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 50Gi
+---
+# deleting the StatefulSet keeps the claim; deleting the claim may delete the
+# disk, depending on the storage class reclaim policy. Check it before you do."""},
+  {'name': 'Scheduling: affinity, taints and tolerations',
+   'body': 'The scheduler places a pod on a node that satisfies its requests and its constraints. nodeSelector is the simple form: a label must match. Node affinity is the expressive form, with required and preferred rules, so a pod can ask for a zone or a GPU and tolerate a fallback. Taints work the other way: a node says it repels pods unless they carry a matching toleration, which is how a GPU node, a spot node or a dedicated team node stays reserved. Pod anti-affinity is what spreads replicas across zones so one zone failure does not take every replica, and topologySpreadConstraints is the newer, clearer way to say the same thing. The failure mode to know is a pod that is Pending with no events beyond a failed scheduling message: read the reason, because it names the constraint that could not be satisfied, and that is usually a request larger than any node.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  nodeSelector:
+    kubernetes.io/arch: amd64
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+          - matchExpressions:
+              - key: topology.kubernetes.io/zone
+                operator: In
+                values: ["ap-south-1a", "ap-south-1b"]
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+        - weight: 100
+          podAffinityTerm:
+            labelSelector:
+              matchLabels: { app: api }
+            topologyKey: kubernetes.io/hostname
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: gpu
+      effect: NoSchedule
+  containers:
+    - name: api
+      image: registry.example.com/api:1.4.0
+---
+# kubectl describe pod api | sed -n '/Events/,$p'   -> why it did not fit"""},
+  {'name': 'Helm and Kustomize: two ways to say the same thing',
+   'body': 'A raw manifest set cannot be reused across environments without editing it, so two tools exist and they disagree about how. Helm is a template engine with a package: values are substituted into templates, releases are versioned in the cluster, and a chart can be shared. Kustomize is an overlay system with no templating: a base directory plus an overlay per environment that patches it, which keeps the output valid YAML and reviewable as a diff. Helm wins when you distribute software to other teams; Kustomize wins when you own the software and want three environments with small differences. Both solve the same problem and both can be read by a person, which is the test: if a reviewer cannot see what will be applied from the pull request, the abstraction is costing more than it saves. Argo CD and Flux render either one, so the choice does not lock you out of GitOps.',
+   'lang': 'yaml',
+   'code': r"""# kustomize: base plus a patch, no templating
+# base/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: api }
+  template:
+    metadata:
+      labels: { app: api }
+    spec:
+      containers:
+        - name: api
+          image: registry.example.com/api:latest
+---
+# overlays/prod/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+patches:
+  - patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 6
+images:
+  - name: registry.example.com/api
+    newTag: 1.4.0
+---
+# kubectl kustomize overlays/prod   -> the exact objects that will be applied"""},
+  {'name': 'Operators and CRDs: extending the API',
+   'body': 'A custom resource definition adds a new kind to the API server, so kubectl can store and validate objects Kubernetes does not know about. An operator is a controller that watches those objects and reconciles the real world to match, which is the same loop as the built in controllers applied to your domain: a Postgres object becomes a StatefulSet, a backup schedule and a Service. The pattern earns its keep when the operational knowledge is genuinely complex and repeatable, such as a database with failover, or a certificate lifecycle. It is overkill for deploying one Deployment. The cost is real: an operator is code you now run with cluster permissions, and a bug in its reconcile loop can delete data, so read what it does on delete and on upgrade before installing it, and pin the version.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: databases.example.com
+spec:
+  group: example.com
+  scope: Namespaced
+  names:
+    kind: Database
+    plural: databases
+    singular: database
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                engine: { type: string, enum: ["postgres", "mysql"] }
+                size: { type: string }
+---
+apiVersion: example.com/v1
+kind: Database
+metadata:
+  name: orders
+spec:
+  engine: postgres
+  size: 50Gi
+---
+# the operator turns this into a StatefulSet, a Service and a backup schedule,
+# and its reconcile loop is what repairs drift"""},
+  {'name': 'Pod disruption budgets: staying up during a drain',
+   'body': 'A node drain, a cluster upgrade and a scale down all evict pods, and without a budget the eviction takes every replica at once because nothing tells the API server how many must stay up. A PodDisruptionBudget says it: minAvailable as a number or a percentage, or maxUnavailable. Only voluntary disruptions respect it, which means a drain waits rather than killing pods, and an eviction that cannot proceed blocks until a pod becomes ready again. Two mistakes are common. A budget with minAvailable equal to the replica count makes every drain hang forever, which is worse than a short outage during maintenance. And a budget on a workload with one replica is a promise the cluster cannot keep, so the fix is more replicas, not a budget. Pair the budget with a readiness probe that is honest, because the budget counts ready pods.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: api
+spec:
+  minAvailable: 75%          # 3 of 4 replicas must stay ready
+  selector:
+    matchLabels: { app: api }
+---
+# the drain that respects it, and what it looks like when the budget blocks
+# kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data
+# evicting pod prod/api-7d9f4c8b6-x2k9p : Cannot evict pod as it would violate
+# the pod disruption budget"""},
+  {'name': 'Pod security: what a container is allowed to do',
+   'body': 'A container that runs as root with a writable root filesystem and the default capabilities is a container that turns an application bug into a node compromise. Pod Security Standards define three levels, privileged, baseline and restricted, and the admission controller enforces them per namespace with a label, which is how a cluster states its policy instead of hoping. The settings that do most of the work are runAsNonRoot, readOnlyRootFilesystem, allowPrivilegeEscalation false, and dropping all capabilities. A read only root filesystem forces the application to declare its writable paths, which is usually a good design conversation. Enforce in a new namespace first, audit in the existing ones, and read the violations before switching to enforce, because a workload that needs a capability will fail closed and loudly.',
+   'lang': 'yaml',
+   'code': r"""apiVersion: v1
+kind: Namespace
+metadata:
+  name: prod
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api
+spec:
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: api
+      image: registry.example.com/api:1.4.0
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: tmp
+      emptyDir: {}"""},
+  {'name': 'Cluster upgrades, and the version skew that breaks them',
+   'body': 'A cluster upgrade is a sequence, not a switch: the control plane first, then the nodes, one at a time, with the workloads drained and rescheduled by the same mechanics as any maintenance. Kubernetes supports a limited version skew between the control plane and the kubelet, and a limited skew between the API server and the client libraries, so the upgrade order is defined by the project rather than by preference. The work that makes it boring is done in advance: every workload has more than one replica and a disruption budget, every manifest is free of removed API versions, and the add-ons, the CNI, the ingress controller and the operators are checked for compatibility with the target version. A deprecated API is the classic failure, because a manifest that applied last month is rejected after the upgrade, and the fix is a migration done before the maintenance window rather than during it.',
+   'lang': 'bash',
+   'code': r"""# 1. what will break: any object using an API version that is going away
+kubectl api-resources --verbs=list --namespaced -o name | while read -r r; do
+  kubectl get "$r" -A -o json 2>/dev/null |
+    jq -r '.items[]? | select(.apiVersion | test("extensions/v1beta1|apps/v1beta")) | .kind + "/" + .metadata.name'
+done | sort -u
+
+# 2. drain one node at a time, respecting disruption budgets
+kubectl drain node-1 --ignore-daemonsets --delete-emptydir-data
+kubectl uncordon node-1
+
+# 3. confirm the skew: the kubelet may be one minor behind the API server,
+#    never ahead, and client libraries follow the same rule
+kubectl version -o json | jq -r '.serverVersion.gitVersion'
+kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.nodeInfo.kubeletVersion}{"\n"}{end}'"""},
+],
 }
 
 PAGE["worked"] = [
@@ -479,6 +824,50 @@ kubectl top pod -l app=api
 ])
 
 PAGE["mistakes"] = [
+{'title': 'A service account with more permission than the pod needs',
+   'wrong': 'bind cluster-admin to the default service account to make an operator work',
+   'right': 'a dedicated service account, automount off where unused, verbs scoped to the resource names',
+   'why': 'The token is a credential inside the container, so any code execution in the app becomes API access to the cluster. You catch it with kubectl auth can-i --as against the service account, and by checking which pods still mount a token they never use.'},
+  {'title': 'Assuming the network is private because it is a cluster',
+   'wrong': 'no NetworkPolicy, so every pod can reach every other pod',
+   'right': 'a default deny per namespace, then explicit allows for the paths that exist',
+   'why': 'The flat network means a compromised front end can talk straight to the database, and nothing in the manifest says so. You catch it by opening a connection from a pod that should not reach the database, and the policy only counts if the CNI enforces it.'},
+  {'title': 'Forgetting egress and DNS in a network policy',
+   'wrong': 'a default deny on ingress and egress with no DNS allow',
+   'right': 'an explicit allow to kube-dns on port 53 and to the endpoints the app calls',
+   'why': 'Every name lookup starts failing, and the application error looks like a broken dependency rather than a firewall. You catch it in the first minute after applying the policy, which is why it is applied in staging first.'},
+  {'title': 'Treating ReadWriteOnce as one writer',
+   'wrong': 'two replicas mounting the same ReadWriteOnce claim for a shared write',
+   'right': 'one writer, or a storage class with the access mode that actually supports many',
+   'why': 'ReadWriteOnce is a node level guarantee, so two pods on the same node can both write and corrupt the file, which is worse than an error. You catch it as corrupted data under a rollout. Use a StatefulSet with a claim per replica, or an object store.'},
+  {'title': 'A storage class that deletes the disk',
+   'wrong': 'deleting the claim to clean up, on a class with a Delete reclaim policy',
+   'right': 'a Retain policy for data, plus a backup that is not the volume',
+   'why': 'The volume goes with the claim, and there is no undelete. You catch it after the fact, once. Check the reclaim policy before the first stateful workload, and test a restore rather than assuming the snapshot works.'},
+  {'title': 'An HPA with no resource requests',
+   'wrong': 'target 70% CPU on a container that declares no requests',
+   'right': 'requests set on every container, and a metric that reflects the work',
+   'why': 'A percentage of an unset request is undefined, so the HPA reports unknown metrics and does nothing while latency climbs. You catch it in kubectl describe hpa, where the target shows as unknown. For a queue worker, scale on queue depth instead.'},
+  {'title': 'Scaling pods without a node autoscaler',
+   'wrong': 'raise maxReplicas and watch the new pods sit Pending',
+   'right': 'a cluster autoscaler, plus node capacity that the requests can actually fit',
+   'why': 'The HPA creates pods and the scheduler has nowhere to put them, so the scale up does nothing and the event says no node had capacity. You catch it in the Pending pod events, and the fix is the layer above the pod.'},
+  {'title': 'A disruption budget that blocks every drain',
+   'wrong': 'minAvailable equal to the replica count',
+   'right': 'a budget with headroom, and at least one replica that can move',
+   'why': 'The drain waits forever, the node upgrade stalls, and the maintenance window is missed for a workload that could have tolerated one pod moving. You catch it in a drain rehearsal. A budget on a single replica workload is a promise the cluster cannot keep.'},
+  {'title': 'Enforcing restricted pod security in one step',
+   'wrong': 'label every existing namespace enforce=restricted on a Friday',
+   'right': 'audit and warn first, read the violations, then enforce per namespace',
+   'why': 'Workloads that need a capability or a writable root filesystem fail closed, and the rollout that would fix them cannot start. You catch it as a wall of rejected pods. Audit mode tells you exactly which workloads will fail before anything stops.'},
+  {'title': 'Upgrading a cluster with deprecated APIs in the manifests',
+   'wrong': 'upgrade the control plane and find half the objects rejected',
+   'right': 'list what uses a removed API version, migrate it, then upgrade',
+   'why': 'A manifest that applied last month fails after the upgrade, and the failure lands inside the maintenance window. You catch it by scanning for removed API versions beforehand, which is a ten minute job that turns the upgrade into a formality.'},
+  {'title': 'Hand editing a live object and calling it configuration',
+   'wrong': 'kubectl edit deployment on the cluster during an incident',
+   'right': 'the change in the repository, applied by the same path as every other change',
+   'why': 'The next apply reverts the edit or, worse, keeps it and nobody knows why the cluster differs from the repository. You catch it in a drift check. Keep kubectl for reading and for break glass, and record the break glass when you use it.'},
  {"title": "No requests, so the scheduler is blind and the kubelet evicts you first",
   "wrong": r"""containers:
   - name: api
@@ -538,6 +927,32 @@ image: registry.example.com/api:1.4.0@sha256:9b2f0c1d...""",
 ]
 
 PAGE["interview"] = [
+{'q': 'What is the difference between an Ingress and an ingress controller?',
+   'a': 'The Ingress is a routing rule object: host and path to a Service, plus TLS. The controller is the pod that watches those objects and configures a real proxy, so an Ingress with no controller does nothing. When traffic does not arrive I check three things in order: the controller is running, the ingress class matches, and the target Service has ready endpoints.'},
+  {'q': 'How does the HPA decide to scale, and what does it need?',
+   'a': 'It compares a metric against a target, for example average CPU utilisation against 65 percent, and changes the replica count. It needs a metrics source and resource requests on the containers, because utilisation is a percentage of the request. For a queue worker I use queue depth as a custom metric, since CPU stays low while the work piles up.'},
+  {'q': 'What does the cluster autoscaler do that the HPA does not?',
+   'a': 'The HPA changes pods, the cluster autoscaler changes nodes. When a scale up leaves pods Pending because no node has room, the cluster autoscaler adds a node, and it removes idle ones when the work is done. A scale up that does nothing is usually this missing layer, and the Pending pod events say so.'},
+  {'q': 'How do you give a workload the least permission it needs?',
+   'a': 'A dedicated service account, the token not automounted if the app never calls the API, and a Role scoped to the verbs and resource names it touches, bound with a RoleBinding in its namespace. I verify with kubectl auth can-i as that service account, and I never bind cluster-admin to make an operator work.'},
+  {'q': 'Why is a NetworkPolicy not enough on its own?',
+   'a': 'It is enforced by the CNI plugin, so a cluster whose plugin ignores policy is a cluster with no firewall, and the manifest reads as if it were protected. It is also additive and default allow, so a policy only means something after a default deny. I test it with a real connection from a pod that should be blocked.'},
+  {'q': 'What does ReadWriteOnce actually mean?',
+   'a': 'It means the volume can be mounted read write by a single node, not by a single pod. Two pods on the same node can both write it and corrupt the data, which is a worse failure than a mount error. For several replicas that each need their own disk, a StatefulSet with a volumeClaimTemplate is the shape.'},
+  {'q': 'What decides whether deleting a claim destroys the data?',
+   'a': 'The reclaim policy on the storage class. Delete removes the backing disk when the claim goes, Retain keeps it. I use Retain for anything with data and still keep a backup, because a volume is not a backup and a snapshot that has never been restored is a hope.'},
+  {'q': 'How do taints and tolerations differ from affinity?',
+   'a': 'Affinity is the pod choosing a node, taints are the node repelling pods unless they tolerate it. Taints are how a GPU node or a dedicated team node stays reserved, and affinity is how a pod asks for a zone or spreads replicas. Both end up in the scheduler decision, and a Pending pod event names the one that failed.'},
+  {'q': 'Helm or Kustomize?',
+   'a': 'Helm when you distribute software to other teams: a chart, values and a versioned release. Kustomize when you own the software and need three environments with small differences: a base plus patches, with no templating. My test is whether a reviewer can see what will be applied from the pull request, because that is what the abstraction is for.'},
+  {'q': 'When is an operator the right answer?',
+   'a': 'When the operational knowledge is complex and repeatable, such as a database with failover, backups and upgrades, or a certificate lifecycle. It is overkill for deploying one Deployment. The cost is real: it runs with cluster permissions, so I read what it does on delete and on upgrade, and I pin its version.'},
+  {'q': 'What does a pod disruption budget protect, and what does it not?',
+   'a': 'It protects against voluntary disruption, so a drain or an upgrade waits instead of taking every replica at once. It does nothing for a node that dies, a bad deploy or an OOM kill. A budget set to the full replica count blocks every drain, so it needs headroom, and it needs more than one replica to mean anything.'},
+  {'q': 'What do you set to make a container safe to run?',
+   'a': 'runAsNonRoot, a fixed uid, readOnlyRootFilesystem with an explicit writable emptyDir, allowPrivilegeEscalation false, all capabilities dropped, and the default seccomp profile. Then the namespace carries the pod security level, so the policy is stated once rather than in every manifest. I enforce in a new namespace first and audit the existing ones before switching.'},
+  {'q': 'How do you plan a cluster upgrade?',
+   'a': 'Scan for objects using removed API versions, check the CNI, ingress controller and operators against the target version, make sure every workload has more than one replica and a disruption budget, then upgrade the control plane and drain nodes one at a time. The order and the allowed version skew are defined by the project, not chosen by preference.'},
  {"q": "What happens between kubectl apply and a pod running?",
   "a": "The API server authenticates the request, runs admission webhooks, validates the object and writes it to etcd. The Deployment controller sees a new template and creates a ReplicaSet, the ReplicaSet controller creates pods, the scheduler binds each pod to a node with enough unallocated requests, and the kubelet on that node pulls the image, starts the containers and reports status back. Nothing in that chain calls the next step directly: each controller watches for the state it cares about, so the process is a series of independent reconciliations rather than one transaction."},
  {"q": "Why is the unit a pod and not a container?",
@@ -824,6 +1239,9 @@ kubectl exec -n data pg-0 -- psql -U postgres -c "select count(*) from t;"
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "fundamentals", "practical", "practical",
  "debugging", "debugging", "debugging", "system design", "system design",
+ "practical", "practical", "practical", "practical", "practical",
+ "practical", "practical", "system design", "system design", "practical",
+ "practical", "practical", "system design",
 ]
 
 DIAGRAMS = {"concept": {
