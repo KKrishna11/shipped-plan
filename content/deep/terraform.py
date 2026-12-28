@@ -18,7 +18,7 @@ PAGE = {
  },
  "concepts": [
   {"name": "What Terraform does: a graph of resources and a file that records it",
-   "body": "A Terraform configuration is a set of resources, and the provider turns each one into API calls. Terraform builds a dependency graph from the references between them, so a subnet is created before the instance that uses it, and resources without a dependency are created in parallel. The graph is why ordering is implicit: you do not write the sequence, you write the references. The other half is the state file, which records the ids the provider returned. Without it, Terraform has no way to know that the resource in the configuration is the resource in the cloud, and the only remaining options are to import everything or to create a second copy.",
+   "body": "A Terraform configuration is a set of resources, and the provider turns each one into API calls. Terraform builds a dependency graph from the references between them, so a subnet is created before the instance that uses it, and resources without a dependency are created in parallel. The graph is why ordering is implicit: you do not write the sequence, you write the references. The other half is the state file, which records the ids the provider returned. Without it, Terraform has no way to know that the resource in the configuration is the resource in the cloud, and the only remaining options are to import everything or to create a second copy. Three consequences follow from that design. Terraform only acts when you run it, so drift accumulates between runs and the next plan is where you discover it. The plan is a diff between three things: the configuration, the state, and what the provider reports when it refreshes. And anything not in the configuration is invisible to Terraform, which is why an object created by hand in the console is either adopted with an import block or silently ignored. The mental model that keeps you out of trouble is that the state is the truth about what Terraform manages, and the configuration is the truth about what it should be.",
    "code": r'''terraform {
   required_providers {
     aws = { source = "hashicorp/aws", version = "~> 5.60" }
@@ -38,7 +38,7 @@ resource "aws_subnet" "app" {
 }''',
    "lang": "hcl"},
   {"name": "State: the file that is the infrastructure",
-   "body": "The state file maps each resource in your configuration to a real object, by id, plus the attributes it had when Terraform last read them. It is how a plan knows that aws_instance.web is i-0abc123 rather than something to create. Three consequences follow. It must be shared, or two engineers will each hold a different idea of what exists. It must be locked, or two applies will race. And it must be backed up, because losing it means Terraform will offer to create duplicates of everything you already own. The state also contains secrets in plain text, which is why it lives in an encrypted bucket and not in git.",
+   "body": "The state file maps each resource in your configuration to a real object, by id, plus the attributes it had when Terraform last read them. It is how a plan knows that aws_instance.web is i-0abc123 rather than something to create. It also stores the dependency graph, the outputs, and any sensitive value the provider returned, in plain text unless the backend encrypts it. Four rules follow. It must be shared, or two engineers hold different ideas of what exists. It must be locked, or two applies race and one overwrites the other's result. It must be backed up with versioning, because losing it means Terraform offers to create duplicates of everything you already own. And it must be treated as secret, because a database password sits in it in clear text. The operations that save an afternoon are state mv to rename a resource without recreating it, state rm to stop managing something without destroying it, and import to adopt an object that already exists. Editing the file by hand is possible and occasionally necessary, but it is a surgery with no undo, so take a copy first and run a plan immediately after.",
    "code": r'''# the state, in S3 with locking, which is the minimum for a team
 terraform {
   backend "s3" {
@@ -55,7 +55,7 @@ terraform state list
 terraform state show aws_instance.web''',
    "lang": "hcl"},
   {"name": "Plan and apply: the diff you approve",
-   "body": "A plan is a prediction: what will be created, changed and destroyed, computed from the configuration, the state and a refresh of the real resources. Read it before applying, and read the summary line first, because the symbols matter: a plus is a creation, a tilde is an in place update, a minus with a plus is a replacement, and a plain minus is a destroy. A replacement of a database is an outage, and it appears as an ordinary line in a plan. `-out` saves the plan so the thing you reviewed is the thing that runs, which is the only way an approval means anything.",
+   "body": "A plan is a prediction: what will be created, changed and destroyed, computed from the configuration, the state and a refresh of the real resources. Read it before applying, and read the summary line first, because the symbols matter: a plus is a creation, a tilde is an in place update, a minus with a plus is a replacement, and a plain minus is a destroy. A replacement of a database is an outage, and it appears as an ordinary line in a plan. `-out` saves the plan so the thing you reviewed is the thing that runs, which is the only way an approval means anything. A plan can also be wrong in ways that matter. Values computed at apply time show as known after apply, so a change that depends on them cannot be fully predicted. A provider that does not refresh properly shows no change where there is drift. And a targeted plan applies part of a change set, which is useful in an incident and dangerous as a habit, because it hides the rest of the diff. `-detailed-exitcode` turns the plan into something CI can gate on, and the destroy count is the number a human has to read.",
    "code": r'''terraform plan -out=tfplan
 # Plan: 3 to add, 1 to change, 1 to destroy.
 
@@ -67,7 +67,7 @@ terraform apply tfplan           # applies what was reviewed, no recompute
 #   ~ engine_version = "15.4" -> "16.1"   # forces replacement''',
    "lang": "bash"},
   {"name": "Resources, providers, variables: the basic vocabulary",
-   "body": "A provider is a plugin that talks to one API, versioned and locked in .terraform.lock.hcl. A resource is one object with a type and a local name, and its arguments are the provider's API in HCL. A variable is an input with a type, a default and a description, and it is how one configuration serves several environments. A data source reads something that already exists without managing it, which is how you refer to an existing VPC or the current AWS account. An output exposes a value to the caller, which is how a module returns something. The vocabulary is small, and most real configurations are those five things plus modules.",
+   "body": "A provider is a plugin that talks to one API, versioned and locked in .terraform.lock.hcl. A resource is one object with a type and a local name, and its arguments are the provider's API in HCL. A variable is an input with a type, a default and a description, and it is how one configuration serves several environments; the same variable can be set by a tfvars file, an environment variable, or the command line, and the order of precedence decides which wins. A local is a named expression, which is how you avoid repeating a concatenation five times. A data source reads something that already exists without managing it, which is how you refer to an existing VPC or the current AWS account. An output exposes a value to the caller, which is how a module returns something. Two habits make the vocabulary hold up: pin provider versions and commit the lock file so every machine resolves the same plugin, and put validation on variables, because a typo in an instance type otherwise reaches the provider's API and fails there with a message about an enum rather than about your input.",
    "code": r'''variable "instance_type" {
   type        = string
   default     = "t3.small"
@@ -92,7 +92,7 @@ resource "aws_instance" "app" {
 output "instance_ids" { value = aws_instance.app[*].id }''',
    "lang": "hcl"},
   {"name": "Modules: reuse without a copy",
-   "body": "A module is a directory of configuration with inputs, which are variables, and outputs, which are the values it returns. Calling it is one block, and the same module with different inputs gives you staging and production from one definition. That is the point: a copy of a directory is a fork, and forks drift. Two habits make modules work. Keep them small enough to read, one concern each, rather than one module that creates an entire platform. And version them, from a git tag or a registry, so a change to the module is an upgrade you choose rather than something that arrives with the next plan.",
+   "body": "A module is a directory of configuration with inputs, which are variables, and outputs, which are the values it returns. Calling it is one block, and the same module with different inputs gives you staging and production from one definition. That is the point: a copy of a directory is a fork, and forks drift. Two habits make modules work. Keep them small enough to read, one concern each, rather than one module that creates an entire platform. And version them, from a git tag or a registry, so a change to the module is an upgrade you choose rather than something that arrives with the next plan. A module should not configure its own provider: the caller passes the provider, which is what lets the same module be applied to two accounts or two regions. Test the module by applying it to a throwaway account and asserting the outputs, because a module that plans cleanly and produces a broken network is the most expensive kind of reusable code. And when a module's interface changes, the consumers need a migration path: a moved block for renamed resources, and a documented breaking change in the tag.",
    "code": r'''# modules/service/main.tf  (inputs: name, instance_type, subnet_ids)
 module "api" {
   source        = "git::https://github.com/acme/tf-modules//service?ref=v1.4.0"
@@ -111,7 +111,7 @@ module "api_staging" {
 # one definition, two environments, and an upgrade is a ref change''',
    "lang": "hcl"},
   {"name": "Remote state, locking and environments",
-   "body": "Every environment needs its own state, because one state that holds staging and production means one apply can change both. There are three common ways to separate them: a directory per environment with its own backend key, workspaces within one configuration, or a separate repository. The directory approach is the least surprising, because the environment is a path and a plan cannot touch another one by accident. Locking is not optional in a team: S3 with DynamoDB, or the native locking in the newer backends, prevents two applies from reading the same state and writing conflicting results. And state access is an authorisation problem: whoever can read the bucket can read every secret in it.",
+   "body": "Every environment needs its own state, because one state that holds staging and production means one apply can change both. There are three common ways to separate them: a directory per environment with its own backend key, workspaces within one configuration, or a separate repository. The directory approach is the least surprising, because the environment is a path and a plan cannot touch another one by accident. Locking is not optional in a team: S3 with DynamoDB, or the native locking in the newer backends, prevents two applies from reading the same state and writing conflicting results. And state access is an authorisation problem: whoever can read the bucket can read every secret in it, so the bucket policy is part of the security model rather than an afterthought. Two more details decide whether the layout survives. Cross-stack references should go through outputs and a remote state data source, with the consuming stack reading only the outputs it needs, because reading a whole state couples two stacks at every attribute. And workspaces look convenient until someone applies production with the staging workspace selected, which is why the workspace name belongs in the plan output and in the apply gate.",
    "code": r'''infra/
   modules/
   envs/
@@ -127,7 +127,7 @@ terraform plan           # uses production/terraform.tfstate
 terraform workspace show && terraform state list | wc -l''',
    "lang": "hcl"},
   {"name": "Structure and practice: how a repository survives a year",
-   "body": "The structure that survives is boring: a directory per environment, a modules directory, and no logic in the environment directories beyond wiring modules together. Formatting and validation run in CI, so style is not a review topic. The lock file is committed, so the provider versions are the same for everyone. Resources are named for what they are rather than for their index, so a plan reads as a sentence. And the two refactors that keep a growing repository sane are `moved` blocks, which record that a resource was renamed so Terraform does not destroy and recreate it, and `for_each` over a map, which adds and removes items without renumbering the ones in the middle.",
+   "body": "The structure that survives is boring: a directory per environment, a modules directory, and no logic in the environment directories beyond wiring modules together. Formatting and validation run in CI, so style is not a review topic. The lock file is committed, so the provider versions are the same for everyone. Resources are named for what they are rather than for their index, so a plan reads as a sentence. And the two refactors that keep a growing repository sane are `moved` blocks, which record that a resource was renamed so Terraform does not destroy and recreate it, and `for_each` over a map, which adds and removes items without renumbering the ones in the middle. Tagging deserves the same discipline: every resource gets the same tags from a local, so cost allocation and ownership questions have an answer. The last habit is the one teams skip: a scheduled plan against production, run daily, so drift is a small diff reviewed in the morning rather than a surprise during an incident.",
    "code": r'''# moved: a rename without a destroy
 moved {
   from = aws_instance.web
@@ -145,7 +145,7 @@ terraform fmt -check -recursive
 terraform validate''',
    "lang": "hcl"},
   {"name": "Plan in CI, apply gated: the workflow",
-   "body": "The workflow that keeps infrastructure reviewable is: a pull request runs format, validate and a plan against the target environment, and the plan is posted for review. Merging does not apply. An apply is a separate, deliberate action, run from the same saved plan or from the merged commit with an approval, and it holds the lock for its duration. That separation is what makes the plan an approval rather than a preview. The details that matter are the credentials, which should be short lived and scoped per environment, the plan artefact, which must be the one that is applied, and a notification when a plan contains a destroy, because that is the line a human must read.",
+   "body": "The workflow that keeps infrastructure reviewable is: a pull request runs format, validate and a plan against the target environment, and the plan is posted for review. Merging does not apply. An apply is a separate, deliberate action, run from the same saved plan or from the merged commit with an approval, and it holds the lock for its duration. That separation is what makes the plan an approval rather than a preview. The details that matter are the credentials, which should be short lived and scoped per environment, the plan artefact, which must be the one that is applied, and a notification when a plan contains a destroy, because that is the line a human must read. Add a policy step that fails on the things the team has agreed to forbid, and a nightly plan that reports drift without applying it. The failure mode of a CI pipeline without the gate is a merge that applies itself, and the first time it destroys something nobody was watching the diff.",
    "code": r'''# the pipeline shape
 # pull request:  fmt -check, validate, plan -out, post the plan as a comment
 # merge:         nothing automatic
@@ -174,15 +174,20 @@ terraform show -json tfplan | jq -r '
      "lang": "hcl"},
     {"text": "Put a guard on the resource, so a plan that would destroy it fails instead of proceeding.",
      "code": r'''resource "aws_db_instance" "main" {
-  # ...
+  identifier        = "main"
+  engine            = "postgres"
+  instance_class    = "db.r6g.large"
+  allocated_storage = 200
+
   lifecycle {
-    prevent_destroy = true      # terraform apply errors instead of destroying
+    prevent_destroy = true               # apply errors instead of destroying
     ignore_changes  = [engine_version]   # upgrades are a deliberate, separate change
   }
 }''',
      "lang": "hcl"},
     {"text": "Make the upgrade a documented procedure: snapshot, change the version, verify, and only then remove the guard.",
-     "code": r'''# 1. snapshot: aws rds create-db-snapshot --db-instance-identifier main ...
+     "code": r'''# 1. snapshot: aws rds create-db-snapshot --db-instance-identifier main \
+#      --db-snapshot-identifier main-pre-16-1-2026-11-20
 # 2. remove ignore_changes, keep prevent_destroy during the change window
 # 3. plan, read it, apply, verify the connection and the schema
 # 4. restore prevent_destroy and the ignore_changes for the next cycle''',
@@ -233,11 +238,11 @@ echo '*.tfstate*' >> .gitignore
     {"text": "Read the error, because a failed apply leaves a partial state and a lock that is held by the run's id.",
      "code": r'''terraform apply
 # Error: Error acquiring the state lock
-# Lock Info: ID: 8f2c..., Operation: OperationTypeApply, Who: ci-runner-7''',
+# Lock Info: ID: 8f2c1a4e-3b7d-4c1e-9a55-2f0e6d8b9c31, Operation: OperationTypeApply, Who: ci-runner-7''',
      "lang": "bash"},
     {"text": "Confirm nothing is running before unlocking, because force unlocking during a real apply corrupts the state.",
      "code": r'''# check the CI job is finished, then
-terraform force-unlock 8f2c1a4e-...''',
+terraform force-unlock 8f2c1a4e-3b7d-4c1e-9a55-2f0e6d8b9c31''',
      "lang": "bash"},
     {"text": "Read the state to see what was created before the failure, so the next apply does not duplicate it.",
      "code": r'''terraform state list | wc -l      # 4 created, 8 missing
@@ -619,3 +624,182 @@ VIDEOS = {
   "why": "A working pipeline with a plan on pull request and an apply behind an approval, which is exactly the separation this concept argues for. Under two thousand views, and it is the most concrete version of the workflow I found.",
  },
 }
+
+PAGE["concepts"].extend([
+ {"name": "Declarative infrastructure and desired state",
+  "body": "Declarative means you describe the end state and the tool works out the steps. Terraform reads the configuration, reads the state, refreshes the real objects, and computes the smallest set of API calls that turns one into the other. That is why the same configuration can be applied twice with no effect the second time, which is the property a provisioning script does not have: a shell script that creates a bucket fails the second time or creates a second bucket, and every script accumulates conditionals until it becomes a program nobody can reason about. The cost of the model is that Terraform is not a controller. Kubernetes reconciles continuously; Terraform reconciles when you run it, so a resource changed by hand stays changed until the next plan, and a resource deleted by hand is recreated on the next apply rather than instantly. Two practical consequences. Anything that must be enforced continuously belongs in a policy or a controller, not in Terraform. And the configuration has to describe the whole object, because a declarative tool does not know what you meant to leave alone unless you tell it with ignore_changes.",
+  "code": r"""# imperative: a script that only converges the first time
+# aws s3 mb s3://acme-reports        # fails the second time, or makes a second bucket
+
+# declarative: the same file describes the state, and apply is idempotent
+resource "aws_s3_bucket" "reports" {
+  bucket = "acme-reports"
+}
+
+resource "aws_s3_bucket_versioning" "reports" {
+  bucket = aws_s3_bucket.reports.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+# first apply: creates both. second apply: no changes.
+# a hand deletion of the bucket: the next plan offers to create it again.
+# a hand change to versioning: the next plan offers to set it back.""",
+  "lang": "hcl"},
+ {"name": "Provisioners, and why to avoid them",
+  "body": "A provisioner runs a script on a machine during create or destroy. It looks convenient and it breaks the model in four ways: the script is not part of the state, so Terraform cannot tell whether it ran or what it changed; a failure leaves the resource created and marked tainted, which means destroy and recreate; it runs only at create time, so nothing re-runs it when the machine changes; and it needs network access and credentials on the instance, which is a security decision made by accident. The alternatives are better in every case that matters. For bootstrapping, user_data or cloud-init, which the provider manages and the instance runs once. For anything longer, build an image with Packer and start from it, so the machine is identical every time and the build is a pipeline step. For configuration that must be maintained, a configuration management tool or a system that pulls its config. For one-off commands against an existing instance, a session manager rather than a provisioner. Keep provisioners for the last resort they are documented as, and if you use one, use `on_failure = fail` so a broken script fails the apply instead of leaving a half-configured machine that looks healthy.",
+  "code": r"""# the pattern that looks fine and is not: a script in the resource
+resource "aws_instance" "app" {
+  ami           = data.aws_ami.ubuntu.id
+  instance_type = "t3.small"
+
+  provisioner "remote-exec" {
+    inline = ["apt-get update", "systemctl start app"]   # runs once, never again
+  }
+}
+
+# the alternative: the instance boots from an image that already works
+resource "aws_instance" "app" {
+  ami           = data.aws_ami.app.id     # built by Packer in the pipeline
+  instance_type = "t3.small"
+  user_data     = file("cloud-init.yaml") # first boot only, and it is in the state
+}
+
+# and if a provisioner is genuinely the last resort, fail loudly
+#   provisioner "local-exec" { command = "./register.sh"
+#     on_failure = fail }""",
+  "lang": "hcl"},
+ {"name": "Multi-account and multi-region patterns",
+  "body": "Separate accounts are the strongest isolation boundary a cloud offers, and Terraform's shape follows from that: one state per account and environment, and a provider that assumes a role in that account. The configuration stays one repository, with a directory per environment that sets the role and region, so a plan against production cannot touch staging because it cannot authenticate to it. Multi-region is the same idea with provider aliases: one provider block per region, aliased, and each resource says which one it uses. Two rules keep this readable. Modules take the provider from the caller rather than configuring their own, so the same module can be applied to two regions or two accounts. And cross-account references go through outputs and remote state, with the consuming stack reading only the outputs it needs, because reading a whole state couples the stacks at every attribute. The guardrails belong above the configuration: organisation-level policies that deny the things no account should do, budget alerts per account, and a naming convention that puts the account and region in every tag so a bill or an alert can be traced back to a plan.",
+  "code": r"""# one provider per account and region, assumed from a role in that account
+provider "aws" {
+  alias  = "prod_ap_south"
+  region = "ap-south-1"
+  assume_role { role_arn = "arn:aws:iam::111122223333:role/terraform" }
+}
+
+provider "aws" {
+  alias  = "prod_eu_west"
+  region = "eu-west-1"
+  assume_role { role_arn = "arn:aws:iam::111122223333:role/terraform" }
+}
+
+module "api" {
+  source    = "../../modules/service"
+  providers = { aws = aws.prod_ap_south }
+  name      = "api"
+}
+
+module "api_eu" {
+  source    = "../../modules/service"
+  providers = { aws = aws.prod_eu_west }
+  name      = "api-eu"
+}
+
+# and the rule: a module never declares its own provider, it receives one""",
+  "lang": "hcl"},
+ {"name": "Policy as code",
+  "body": "A plan is a machine readable description of what is about to happen, which makes it the right place to enforce the rules a team has agreed on. Policy as code turns those rules into a check that runs on every plan: no public buckets, no unencrypted volumes, every resource tagged with an owner, no instance type above the agreed size, no deletion of a database without an approval label. The tools differ, Open Policy Agent with conftest, Checkov, tfsec, or a vendor's own policy engine, but the shape is the same: `terraform show -json tfplan` produces the document, the policy engine evaluates it, and a violation fails the pipeline before anything is applied. Three rules make this useful rather than decorative. Policies must be reviewed like code, with a reason and an owner. Every policy needs an escape hatch that is explicit and logged, or people will work around the whole pipeline. And start with a handful of rules that would have prevented real incidents, because a hundred generic rules produce a wall of warnings that everyone learns to scroll past.",
+  "code": r"""# policy/deny_public_bucket.rego  (Open Policy Agent)
+package terraform
+
+import input.resource_changes
+
+deny[msg] {
+  rc := resource_changes[_]
+  rc.type == "aws_s3_bucket_public_access_block"
+  rc.change.after.block_public_acls == false
+  msg := sprintf("%s allows public ACLs", [rc.address])
+}
+
+deny[msg] {
+  rc := resource_changes[_]
+  rc.type == "aws_instance"
+  not rc.change.after.tags.Owner
+  msg := sprintf("%s has no Owner tag", [rc.address])
+}
+
+# in the pipeline, against the saved plan
+# terraform show -json tfplan > plan.json
+# conftest test plan.json --policy policy/""",
+  "lang": "hcl"},
+ {"name": "Cost estimation before the apply",
+  "body": "Terraform changes the bill as well as the infrastructure, and the plan is the only place where the change is visible before it is paid for. Cost estimation tools read the plan and price the resources in it, which turns an infrastructure pull request into a number a reviewer can see: this change adds about this much a month, or removes it. The number is an estimate, and the two reasons it is wrong are worth knowing: usage-based resources, where the price depends on traffic or storage that the plan does not know, and anything with a free tier or a committed-use discount. So use it for direction and for the outliers, not for accounting. What makes it work in practice is tags, because a bill can only be attributed to a team or a service if every resource carries the tag that says so, and a plan that adds a resource without tags is a cost that will be unattributed within a month. Pair the estimate with a budget alert per account, so the thing that actually catches a runaway is a threshold rather than a review.",
+  "code": r"""# the plan becomes a cost diff in the pull request
+terraform plan -out=tfplan
+terraform show -json tfplan > plan.json
+infracost breakdown --path plan.json --format table
+
+# what a reviewer sees
+# + aws_instance.app         $15.33/mo  (t3.small, on demand, ap-south-1)
+# + aws_db_instance.main    $182.50/mo  (db.r6g.large, 200 GB gp3)
+# ~ aws_ebs_volume.data      +$8.00/mo  (100 -> 200 GB)
+# Monthly cost change: +$205.83
+
+# and the part the estimate cannot know: usage-based lines are marked
+# "usage-based" and priced from the last month's actuals, not from the plan.
+
+# the tags that make the bill attributable
+# default_tags { tags = { Owner = "platform", Service = "api", Env = "prod" } }""",
+  "lang": "bash"},
+ {"name": "Provider authentication with OIDC",
+  "body": "Long lived access keys in CI are the most common way a cloud account leaks: they sit in a secret store, they are copied to a laptop once, and they are valid until someone remembers to rotate them. The alternative is workload identity federation: the CI provider issues a signed token describing the job, the cloud provider trusts that issuer for a specific repository and branch, and the job exchanges the token for credentials that last an hour. In GitHub Actions the job asks for an id token, the AWS action assumes a role with a trust policy that checks the repository and the ref, and Terraform then runs with short lived credentials and no secret in the repository at all. The trust policy is the security boundary, so it has to be narrow: the audience, the repository, and the branch or environment that is allowed to assume the role. A trust policy that accepts any token from the issuer is the same as a public role. One role per environment, and the production role only assumable from the protected environment, is the shape that survives an audit.",
+  "code": r"""# the workflow: no secret, just a token the job is allowed to mint
+permissions:
+  id-token: write          # required to request the OIDC token
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/tf-plan
+          aws-region: ap-south-1
+      - run: terraform init && terraform plan -out=tfplan
+
+# the trust policy that makes it safe: this repo, this branch, this audience
+# Condition:
+#   StringEquals: { token.actions.githubusercontent.com:aud: sts.amazonaws.com }
+#   StringLike:   { token.actions.githubusercontent.com:sub: repo:acme/infra:ref:refs/heads/main }""",
+  "lang": "yaml"},
+ {"name": "Lifecycle rules: prevent_destroy, ignore_changes, create_before_destroy",
+  "body": "Three lifecycle arguments each prevent a specific kind of accident, and each has a cost. `prevent_destroy` makes an apply fail if the plan would destroy the resource, which is the right guard on a database, a bucket with data, or a DNS zone. It does not stop a replacement, so pair it with a habit of reading the replacement symbol, and remember that removing the guard is itself a change that needs review. `ignore_changes` tells Terraform not to act on an attribute that something else manages, such as an autoscaling group's desired count or an image tag updated by a deploy pipeline; the cost is that the configuration no longer describes that attribute, and a real drift in it is invisible. `create_before_destroy` reverses the default order so a replacement creates the new object first and destroys the old one after, which is what you need for a certificate or an instance behind a load balancer, and what you cannot use when the name must be unique. `replace_triggered_by` is the newer and sharper tool: it recreates a resource when a specific other resource changes, which is how you force an instance to be replaced when its launch template changes without touching the instance resource by hand.",
+  "code": r"""resource "aws_db_instance" "main" {
+  identifier        = "main"
+  engine            = "postgres"
+  instance_class    = "db.r6g.large"
+  allocated_storage = 200
+  lifecycle {
+    prevent_destroy = true            # an apply fails rather than deleting the database
+  }
+}
+
+resource "aws_autoscaling_group" "app" {
+  desired_capacity = 4
+  lifecycle {
+    ignore_changes = [desired_capacity]   # the autoscaler owns this, not Terraform
+  }
+}
+
+resource "aws_instance" "app" {
+  ami           = data.aws_ami.app.id
+  instance_type = "t3.small"
+  lifecycle {
+    create_before_destroy = true          # new instance healthy before the old one goes
+  }
+}
+
+# recreate the instance when the launch template changes, without touching it by hand
+resource "aws_instance" "worker" {
+  launch_template { id = aws_launch_template.worker.id }
+  lifecycle {
+    replace_triggered_by = [aws_launch_template.worker.latest_version]
+  }
+}""",
+  "lang": "hcl"}
+])
