@@ -214,6 +214,51 @@ def main():
                  (q.get("q") or "") + " " + (q.get("a") or ""))
         for pr in (dpage.get("projects") or []):
             srow(dslug, dtitle, "Project: " + (pr.get("title") or ""), "projects", (pr.get("brief") or ""))
+    # role paths: which skills a role needs, at which depth, and which concepts inside them
+    def page_words(obj):
+        if isinstance(obj, str):
+            return len(obj.split())
+        if isinstance(obj, list):
+            return sum(page_words(x) for x in obj)
+        if isinstance(obj, dict):
+            return sum(page_words(v) for v in obj.values())
+        return 0
+
+    try:
+        import roles as ROLES_MOD
+        role_out, role_problems = [], []
+        for r in ROLES_MOD.ROLES:
+            rskills = []
+            for entry in r["skills"]:
+                rslug, tier, concept_names = entry[0], entry[1], entry[2]
+                dpage = deep.get(rslug)
+                if not dpage:
+                    role_problems.append("%s: no page for %s" % (r["slug"], rslug))
+                    continue
+                have = [c.get("name") for c in (dpage.get("concepts") or [])]
+                keep = []
+                for cname in concept_names:
+                    if cname not in have:
+                        role_problems.append("%s / %s: concept not found: %s" % (r["slug"], rslug, cname))
+                        continue
+                    keep.append({"name": cname, "id": "c-" + slug(cname)})
+                w = page_words(dpage)
+                hours = max(2.0, round((w / 200.0) * 4 / 60 * 2) / 2)
+                rskills.append({"slug": rslug, "title": dpage.get("title") or rslug, "tier": tier,
+                                "hours": hours, "words": w, "concepts": keep})
+            total_hours = sum(x["hours"] for x in rskills)
+            core = sum(1 for x in rskills if x["tier"] == "core")
+            role_out.append({"slug": r["slug"], "name": r["name"], "blurb": r["blurb"],
+                             "hours": total_hours, "core": core, "skills": rskills})
+        roles_blob = json.dumps(role_out, ensure_ascii=False, separators=(",", ":"))
+        with open(os.path.join(ROOT, "data", "roles.js"), "w", encoding="utf-8") as f:
+            f.write("window.ROLES = " + roles_blob + ";\n")
+        print("roles", len(role_out), "problems", len(role_problems))
+        for prob in role_problems:
+            print("ROLE PROBLEM:", prob)
+    except Exception as e:  # noqa: BLE001
+        print("roles skipped:", e)
+
     search_blob = json.dumps(srows, ensure_ascii=False, separators=(",", ":"))
     with open(os.path.join(ROOT, "data", "search.js"), "w", encoding="utf-8") as f:
         f.write("window.SEARCH_INDEX = " + search_blob + ";\n")
@@ -231,7 +276,7 @@ def main():
         except Exception:
             sha = ""
     h = hashlib.sha1()
-    for asset in ("app.js", "app.css", "data/deep.js", "data/skills.js", "data/search.js"):
+    for asset in ("app.js", "app.css", "data/deep.js", "data/skills.js", "data/search.js", "data/roles.js"):
         with open(os.path.join(ROOT, asset), "rb") as f:
             h.update(f.read())
     ver = (sha[:8] + "-" if sha else "") + h.hexdigest()[:8]
@@ -239,11 +284,12 @@ def main():
     with open(idx, encoding="utf-8") as f:
         html_idx = f.read()
     html_idx = re.sub(r'(app\.(?:js|css))\?v=[0-9a-z-]*', r'\1?v=' + ver, html_idx)
-    html_idx = re.sub(r'(data/(?:deep|skills)\.js)(\?v=[0-9a-z-]*)?', r'\1?v=' + ver, html_idx)
+    html_idx = re.sub(r'(data/(?:deep|skills|roles)\.js)(\?v=[0-9a-z-]*)?', r'\1?v=' + ver, html_idx)
     with open(idx, "w", encoding="utf-8") as f:
         f.write(html_idx)
     SHELL_V = (SHELL.replace('app.css"', 'app.css?v=' + ver + '"').replace('app.js"', 'app.js?v=' + ver + '"')
-               .replace('data/deep.js"', 'data/deep.js?v=' + ver + '"').replace('data/skills.js"', 'data/skills.js?v=' + ver + '"'))
+               .replace('data/deep.js"', 'data/deep.js?v=' + ver + '"').replace('data/skills.js"', 'data/skills.js?v=' + ver + '"')
+               .replace('data/roles.js"', 'data/roles.js?v=' + ver + '"'))
 
     made = 0
     for c in cats:
@@ -315,6 +361,7 @@ SHELL = """<!doctype html>
 </footer>
 <script src="../../data/skills.js"></script>
 <script src="../../data/deep.js"></script>
+<script src="../../data/roles.js"></script>
 <script src="../../app.js"></script>
 </body>
 </html>
