@@ -21,10 +21,10 @@ PAGE = {
    "body": "The managed side is a list you can check: the operating system and its patches, the database engine's minor versions, the automated backup and its retention window, the standby copy in a second availability zone, the failover, the monitoring hooks into CloudWatch, and the hardware underneath. The unmanaged side is longer and it is where the work is: the schema and its migrations, the indexes, the queries, the connection pool, the size of the instance, the security groups and IAM, and the data model itself. Two consequences follow. First, you cannot log into the host, so any diagnosis has to come from the engine's own views, the performance insights and the logs, which is a different skill from reading a top output. Second, the managed features only cover failures of the infrastructure, not failures of the design, and a missing index on a table with ten million rows is a design failure. The practical habit is to write the split on a whiteboard before an incident, because the argument about whose problem a slow query is always happens at the worst time.",
    "code": r"""-- yours
 CREATE TABLE orders (
-  id bigint primary key,
-  customer_id bigint not null,
-  placed_at timestamptz not null,
-  status text not null
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  customer_id bigint NOT NULL,
+  total_cents bigint NOT NULL,
+  placed_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_orders_customer_placed ON orders (customer_id, placed_at DESC);
 ALTER SYSTEM SET max_connections = 400;
@@ -85,194 +85,6 @@ aws rds restore-db-instance-to-point-in-time \
 
 # then: point the app at the new endpoint, verify, rename, and only then delete""",
    "lang": "bash"},
-  {"name": "The three doors: network, credentials, disk",
-   "body": "Security on RDS is three separate things and an interview will ask about all three. The network door is the security group and the subnet: the instance lives in a private subnet, and only the application's security group may reach the database port, never a CIDR that includes the office. The credential door is the master user and whatever the application uses, which should be a short-lived token or a secret that is rotated, not a password in an environment file. The disk door is encryption at rest with a KMS key, plus TLS required in transit. Each one is checked by a different person, so write down which check proves each door is closed.",
-   "code": r'''# the instance: private subnet group, one security group, encryption, IAM auth on
-aws rds create-db-instance \
-  --db-instance-identifier orders \
-  --db-instance-class db.r6g.large \
-  --engine postgres \
-  --allocated-storage 100 \
-  --storage-type gp3 \
-  --db-subnet-group-name orders-private \
-  --vpc-security-group-ids sg-0a1b2c3d \
-  --storage-encrypted \
-  --kms-key-id alias/rds-orders \
-  --enable-iam-database-authentication \
-  --manage-master-user-password \
-  --backup-retention-period 14
-
-# only the application security group may connect, and only on 5432
-aws ec2 authorize-security-group-ingress --group-id sg-0a1b2c3d \
-  --protocol tcp --port 5432 --source-group sg-0appsg
-
-# require TLS for every session, so a misconfigured client fails loudly
-ALTER SYSTEM SET rds.force_ssl = 1;
-SELECT pg_reload_conf();
-
-# prove it, do not assume it
-SELECT s.client_addr, s.ssl FROM pg_stat_ssl s WHERE NOT s.ssl;   -- must return no rows''',
-   "lang": "bash"},
-  {"name": "The four numbers you watch, and where the query plan lives",
-   "body": "CloudWatch gives you the infrastructure story and the engine gives you the query story, and an interview answer needs both. Watch CPU utilisation, database connections against the limit, read and write IOPS against the volume's baseline, and replica lag if you have replicas. Then use the engine's own views for the slow query: pg_stat_statements ordered by total time, pg_stat_activity for what is running now and what is waiting on a lock. Performance Insights answers the question CloudWatch cannot, which is which SQL was responsible for the load at that minute, so enable it before you need it rather than during the incident.",
-   "code": r'''-- what is running, and what is waiting
-SELECT pid, state, wait_event_type, wait_event,
-       now() - query_start AS running_for, left(query, 80) AS query
-FROM pg_stat_activity
-WHERE state <> 'idle'
-ORDER BY running_for DESC
-LIMIT 10;
-
--- which statements cost the most in total, not per call
-SELECT calls, round(total_exec_time) AS total_ms,
-       round(mean_exec_time, 2) AS mean_ms, rows,
-       left(query, 90) AS query
-FROM pg_stat_statements
-ORDER BY total_exec_time DESC
-LIMIT 10;
-
--- a lock queue, which looks like a slow database and is not
-SELECT blocked.pid AS blocked_pid, blocking.pid AS blocking_pid,
-       left(blocking.query, 60) AS blocking_query
-FROM pg_stat_activity blocked
-JOIN pg_stat_activity blocking ON blocking.pid = ANY(pg_blocking_pids(blocked.pid));''',
-   "lang": "sql"},
-  {"name": "Replica lag and read-your-writes",
-   "body": "A read replica is asynchronous, so it is behind by however long the primary took to ship and replay the write. That is fine for a report and wrong for the page a customer sees one second after paying. Measure the lag rather than trusting a dashboard, and route by intent: reads that follow a write in the same request go to the primary, everything that tolerates staleness goes to a replica. When a feature needs the best of both, keep a session pin for a few seconds after a write, or return the written row in the response so the next read is not on the critical path.",
-   "code": r'''LAG_SQL = "select now() - pg_last_xact_replay_timestamp() as replica_lag"
-
-class Router:
-    """After a write, send this session to the primary for a few seconds."""
-    def __init__(self, primary, replicas, pin_seconds=5.0):
-        self.primary, self.replicas, self.pin_seconds = primary, replicas, pin_seconds
-        self.pinned_until = {}
-
-    def wrote(self, session_id, now):
-        self.pinned_until[session_id] = now + self.pin_seconds
-
-    def reader(self, session_id, now):
-        if now < self.pinned_until.get(session_id, 0):
-            return self.primary
-        return self.replicas
-
-r = Router(primary="db-primary", replicas="db-replica-pool")
-r.wrote("sess-7", now=100.0)
-print(r.reader("sess-7", now=102.0))     # db-primary
-print(r.reader("sess-7", now=106.0))     # db-replica-pool
-print(LAG_SQL)                           # the query that measures the RPO, run on the replica''',
-   "lang": "python"},
-  {"name": "Maintenance windows, minor versions and major upgrades",
-   "body": "RDS patches the engine for you, inside a window you choose, and the choice is a trade between surprise and staleness. Turn on auto minor version upgrade so security fixes land without a ticket, and set the window in your quietest hour, because a minor upgrade restarts the instance even in Multi-AZ. Major versions are a different job: they change behaviour, extensions and query plans, so treat them as a project with a rehearsal, a rollback plan and a test against a restored copy. Read the release notes for the version you are moving to before you schedule it, because the one removed function is always in your code.",
-   "code": r'''# keep minor versions current, inside a window you chose
-aws rds modify-db-instance \
-  --db-instance-identifier orders \
-  --auto-minor-version-upgrade \
-  --preferred-maintenance-window "sun:18:30-sun:19:30" \
-  --apply-immediately
-
-# see what the engine will do next, before it does it
-aws rds describe-pending-maintenance-actions \
-  --resource-identifier arn:aws:rds:ap-south-1:123456789012:db:orders
-
-# rehearse a major upgrade on a restored copy, never on the primary
-aws rds restore-db-instance-to-point-in-time \
-  --source-db-instance-identifier orders \
-  --target-db-instance-identifier orders-rehearsal \
-  --restore-time 2026-12-20T02:00:00Z
-aws rds modify-db-instance \
-  --db-instance-identifier orders-rehearsal \
-  --engine-version 16.4 \
-  --apply-immediately''',
-   "lang": "bash"},
-  {"name": "Zero-downtime schema changes",
-   "body": "A migration is a lock, and a lock on a hot table is an outage. The pattern that works is expand and contract: add the new column or table with a nullable or defaulted shape that old code ignores, deploy code that writes both and reads the new one, backfill in batches, then drop the old shape in a later release. On MySQL use an online DDL clause or an external tool for a large table rather than a plain ALTER, and on Postgres set a short lock_timeout so a blocked migration fails instead of queuing every query behind it. Every migration should be runnable twice, because the deploy that runs it will be retried.",
-   "code": r'''-- expand: safe to run while the old code is live
-ALTER TABLE orders ADD COLUMN IF NOT EXISTS fulfilment_state text;
-
--- backfill in batches, with a pause, so the primary keeps up
-DO $$
-DECLARE batch int := 0;
-BEGIN
-  LOOP
-    UPDATE orders SET fulfilment_state = status
-    WHERE fulfilment_state IS NULL AND id IN (
-      SELECT id FROM orders WHERE fulfilment_state IS NULL LIMIT 1000
-    );
-    GET DIAGNOSTICS batch = ROW_COUNT;
-    EXIT WHEN batch = 0;
-    PERFORM pg_sleep(0.05);
-  END LOOP;
-END $$;
-
--- a migration that would lock the table should fail fast, not queue the world
-SET lock_timeout = '3s';
-ALTER TABLE orders ALTER COLUMN fulfilment_state SET NOT NULL;
-
--- contract, one release later, after no code reads the old column
-ALTER TABLE orders DROP COLUMN status;''',
-   "lang": "sql"},
-  {"name": "Cross-region: RPO, RTO and what promotion really costs",
-   "body": "A cross-region read replica is a disaster recovery tool, and its value is bounded by its lag: your recovery point objective is roughly the replication lag at the moment of failure, not the backup window. Write the two numbers down before the incident: how much data you can lose, and how long you can be down. Promotion is a command, but recovery is a sequence: promote the replica, repoint the application's secret or endpoint, warm the caches, confirm writes, and only then reopen traffic. Rehearse the sequence on a schedule, because the runbook you have never run is a hypothesis.",
-   "code": r'''# the replica that makes the RPO real
-aws rds create-db-instance-read-replica \
-  --db-instance-identifier orders-ap-southeast \
-  --source-db-instance-identifier arn:aws:rds:ap-south-1:123456789012:db:orders \
-  --db-instance-class db.r6g.large \
-  --region ap-southeast-1
-
-# lag is the RPO: measure it, do not infer it from a green dashboard
-SELECT now() - pg_last_xact_replay_timestamp() AS replica_lag;
-
-# recovery: promote, then repoint, then verify, then open traffic
-aws rds promote-read-replica --db-instance-identifier orders-ap-southeast --region ap-southeast-1
-# 1. update the endpoint the application reads from (secret or parameter, never code)
-# 2. run one write and read it back from the new primary
-# 3. warm the cache, then shift traffic
-# 4. keep the old region's instance read-only until the postmortem closes''',
-   "lang": "bash"},
-  {"name": "Parameter groups: the few that matter, and which restart",
-   "body": "A parameter group is where the database's behaviour is configured, and the interview trap is not knowing which changes need a restart. In Postgres, work_mem, statement_timeout, idle_in_transaction_session_timeout, log_min_duration_statement and pg_stat_statements settings can be changed and reloaded; max_connections and shared_buffers are postmaster settings, so they need a reboot. On a default parameter group the settings you most need, the slow query log and pg_stat_statements, are often off, which is why the first hour of an incident has no evidence. Change them on a custom group before you need them, and record the change with the reason.",
-   "code": r'''# a custom group, so a change is reviewable and reversible
-aws rds create-db-parameter-group \
-  --db-parameter-group-name orders-pg16 \
-  --db-parameter-group-family postgres16 \
-  --description "orders: slow query log on, statement timeout set"
-
-# dynamic: apply with a reload, no restart
-aws rds modify-db-parameter-group --db-parameter-group-name orders-pg16 \
-  --parameters "ParameterName=log_min_duration_statement,ParameterValue=500,ApplyMethod=immediate" \
-               "ParameterName=statement_timeout,ParameterValue=15000,ApplyMethod=immediate" \
-               "ParameterName=idle_in_transaction_session_timeout,ParameterValue=30000,ApplyMethod=immediate"
-
-# static: these need a reboot, so schedule it
-aws rds modify-db-parameter-group --db-parameter-group-name orders-pg16 \
-  --parameters "ParameterName=max_connections,ParameterValue=400,ApplyMethod=pending-reboot"
-
-# prove the setting is live rather than assumed
-SHOW log_min_duration_statement;
-SHOW statement_timeout;''',
-   "lang": "bash"},
-  {"name": "Blue/green and the upgrade you can reverse",
-   "body": "For a major version or a big parameter change, RDS offers a blue/green deployment: it builds a green copy with the new engine or settings, replicates from blue, and switches the endpoints when you say so. The value is the rehearsal and the reversal, not the switch: you can test the green environment with real traffic shape before the cutover, and the old environment still exists if the switch is wrong. The guardrail is lag, because replication has to catch up before the switch is safe, and a write-heavy table may never let it. Check the replication lag, run the smoke test, switch, then watch errors for the length of a business cycle.",
-   "code": r'''# build the green environment with the new engine version
-aws rds create-blue-green-deployment \
-  --blue-green-deployment-name orders-pg16-cutover \
-  --source arn:aws:rds:ap-south-1:123456789012:db:orders \
-  --target-engine-version 16.4 \
-  --target-db-parameter-group-name orders-pg16
-
-# wait for it, then check the one number that decides whether the switch is safe
-aws rds describe-blue-green-deployments \
-  --blue-green-deployment-identifier bg-0a1b2c3d
-
-# switch over only when replication lag is near zero and the smoke test passes
-aws rds switchover-blue-green-deployment \
-  --blue-green-deployment-identifier bg-0a1b2c3d \
-  --switchover-timeout 300 \
-  --no-delete-source
-
-# rollback path: switch back to blue, which still exists because of --no-delete-source''',
-   "lang": "bash"},
  ],
 }
 
@@ -289,7 +101,7 @@ pool = psycopg_pool.ConnectionPool(conninfo, min_size=2, max_size=10)
 aws rds create-db-proxy \
   --db-proxy-name orders-proxy \
   --engine-family POSTGRESQL \
-  --auth '[{"AuthScheme":"SECRETS","SecretArn":"arn:aws:secretsmanager:ap-south-1:123456789012:secret:orders-proxy"}]' \
+  --auth '[{"AuthScheme":"SECRETS","SecretArn":"arn:aws:secretsmanager:ap-south-1:123456789012:secret:orders-db-creds-AbCdEf"}]' \
   --role-arn arn:aws:iam::123456789012:role/rds-proxy \
   --vpc-subnet-ids subnet-1 subnet-2
 
@@ -391,7 +203,7 @@ aws rds describe-events --source-identifier orders --source-type db-instance \
 # node: keep default dns lookup, do not cache the resolved IP yourself
 for attempt in range(3):
     try:
-        return conn.execute("select id, status from orders where id = %s", (order_id,)).fetchone()
+        return query(sql, params)
     except OperationalError:
         time.sleep(0.2 * 2 ** attempt)"""},
    {"text": "Test it deliberately with a reboot with failover, and measure the gap end to end rather than trusting the console.",
@@ -416,8 +228,8 @@ aws rds restore-db-instance-to-point-in-time \
    {"text": "Verify the data before touching production traffic: the column exists, the row counts match, the reporting query runs.",
     "code": r"""SELECT count(*) FROM orders;                    -- matches the 10:40 snapshot
 SELECT * FROM orders LIMIT 1;                   -- the dropped column is back
-EXPLAIN ANALYZE SELECT customer_id, count(*) FROM orders
-  WHERE placed_at >= now() - interval '30 days' GROUP BY 1;   -- the reporting query plan"""},
+EXPLAIN ANALYZE SELECT customer_id, sum(total_cents)
+  FROM orders GROUP BY customer_id;              -- the reporting query plan"""},
    {"text": "Write the runbook step that was missing, so the next restore is one command and not a search through the console.",
     "code": r"""# runbook: restore-orders.md
 # 1. time = migration start minus one minute
@@ -433,8 +245,8 @@ EXPLAIN ANALYZE SELECT customer_id, count(*) FROM orders
     "code": r"""SELECT now() - pg_last_xact_replay_timestamp() AS replica_lag;
 -- 0.4s at idle, 1.9s under a write burst"""},
    {"text": "Find every read that follows a write in the same request, because those are the only ones that must be consistent.",
-    "code": r"""# after INSERT INTO orders (id, customer_id, placed_at, status) VALUES (%s, %s, now(), 'new')
-# RETURNING id, the next read in the same request is:
+    "code": r"""# after INSERT INTO orders (customer_id, total_cents) VALUES (%s, %s) RETURNING id,
+# the next read is the one that must hit the primary:
 #   read_replica.get_order(order_id)   <- wrong
 #   primary.get_order(order_id)        <- right"""},
    {"text": "Route by intent rather than by habit: a small primary client for read after write, replicas for everything that tolerates staleness.",
@@ -501,18 +313,6 @@ PAGE["interview"] = [
   "a": "When read fan out or failover time is the real constraint: Aurora has a distributed volume, replicas that read the same storage, faster failover and more replicas. It also bills per I/O and has a higher minimum, so a small or write heavy scanning workload is often cheaper on plain RDS."},
  {"q": "What is the first thing you check when RDS is slow?",
   "a": "The queries, not the instance. Performance Insights or pg_stat_statements for the top statements by total time, then the plan for the worst one, then whether an index would remove a scan. Only after that is a bigger instance the answer, and only with CPU and memory metrics showing saturation."},
-  {"q": "What are the three security doors on an RDS instance, and how do you prove each is closed?",
-   "a": "Network: a private subnet and a security group that only the application's group can reach on the database port. Credentials: a rotated secret or a short-lived IAM token rather than a password in a file. Disk: encryption at rest with a KMS key plus TLS required for every session, which you prove by querying the connections that are not encrypted."},
-  {"q": "Which numbers do you put on a dashboard for RDS, and which tool answers which question?",
-   "a": "CloudWatch for CPU, connections against the limit, IOPS against the volume baseline and replica lag; the engine for query-level facts through pg_stat_statements, pg_stat_activity and lock waits. Performance Insights answers which SQL caused the load at a given minute, which CloudWatch cannot."},
-  {"q": "A customer reads an empty page right after paying. What went wrong and how do you fix it?",
-   "a": "The read after the write went to an asynchronous replica that was behind. Measure the lag, route reads that follow a write to the primary (or pin the session for a few seconds), and keep replicas for reads that tolerate staleness."},
-  {"q": "How do you run a schema change on a hot table without downtime?",
-   "a": "Expand and contract: add the new shape so old code still works, deploy code that writes both and reads the new one, backfill in batches, then drop the old shape a release later. Set a short lock_timeout so a blocked migration fails instead of queuing every query, and make the migration safe to run twice."},
-  {"q": "What is your RPO with a cross-region read replica?",
-   "a": "Roughly the replication lag at the moment of failure, so measure the lag rather than the backup window. Recovery is promote, repoint the endpoint, verify a write, warm caches, then open traffic, and it is only real if you have rehearsed it."},
-  {"q": "Which parameter changes need a reboot, and why does it matter?",
-   "a": "In Postgres, max_connections and shared_buffers are postmaster settings and need a reboot; work_mem, statement_timeout and the slow query log apply on reload. It matters because teams schedule a change, assume it is live, and diagnose an incident against settings that never took effect."},
 ]
 
 PAGE["practice"] = [
@@ -717,3 +517,203 @@ VIDEOS = {
   "why": "A practical comparison from someone who has migrated both ways, including the cost shape rather than only the feature list. The most useful seven minutes in the pool on when Aurora is the wrong answer.",
  },
 }
+C = []
+
+C.append({
+ "name": "Performance Insights and the slow query log",
+ "lang": "python",
+ "body": "Two different instruments, and they answer different questions. Performance Insights samples the active sessions and shows database load split by wait event, so you can see whether the time went to CPU, to disk reads, to locks or to waiting on the client. It shows you what the database was doing even when no individual statement was slow, which is how you catch a fleet of two millisecond queries saturating a box. The slow query log records individual statements that crossed log_min_duration_statement, which is the right tool for the tail: the one query that takes nine seconds and runs twice a day. Neither gives you totals, so enable pg_stat_statements and sort by total execution time. That sort is the one that finds the real cost, because a cheap query called a million times owns the total while the slow log points you at something that costs nothing overall. Send the logs to CloudWatch with a retention period rather than keeping them forever, and alert on database load and on replica lag, not on CPU alone, since a box waiting on IO can sit at thirty percent CPU while every request queues. The mistake people make is tuning the single slowest query and calling the incident closed while the actual total time sits in a query called from a loop.",
+ "code": """# the slow log tells you about the tail; totals tell you about the cost
+import re
+from collections import defaultdict
+
+LOG = '''2026-03-01 09:00:01 UTC:LOG:  duration: 2100.442 ms  statement: SELECT * FROM orders WHERE id = 841233
+2026-03-01 09:00:02 UTC:LOG:  duration: 2.100 ms  statement: SELECT * FROM order_items WHERE order_id = 841233
+2026-03-01 09:00:03 UTC:LOG:  duration: 1.900 ms  statement: SELECT * FROM order_items WHERE order_id = 841234
+2026-03-01 09:00:04 UTC:LOG:  duration: 2.300 ms  statement: SELECT * FROM order_items WHERE order_id = 841235
+2026-03-01 09:00:05 UTC:LOG:  duration: 900.000 ms  statement: SELECT count(*) FROM orders WHERE created_at::date = '2026-03-01'
+'''
+
+line = re.compile(r"duration: ([0-9.]+) ms  statement: (.+)")
+stats = defaultdict(lambda: {"calls": 0, "total": 0.0})
+
+def normalize(sql):
+    # collapse the parts that vary so the same query shape groups together
+    return re.sub(r"= [0-9]+", "= ?", re.sub(r"'[^']*'", "?", sql)).strip()
+
+for entry in LOG.strip().splitlines():
+    m = line.search(entry)
+    if not m:
+        continue
+    ms, sql = float(m.group(1)), normalize(m.group(2))
+    stats[sql]["calls"] += 1
+    stats[sql]["total"] += ms
+
+print("%-72s %6s %10s %10s" % ("query", "calls", "total_ms", "mean_ms"))
+for sql, s in sorted(stats.items(), key=lambda kv: -kv[1]["total"])[:3]:
+    print("%-72s %6d %10.1f %10.1f" % (sql[:72], s["calls"], s["total"], s["total"] / s["calls"]))""",
+})
+
+C.append({
+ "name": "Vertical versus horizontal scaling",
+ "lang": "bash",
+ "body": "Vertical scaling means a bigger instance: more vCPU, more memory, more IOPS, one endpoint, and no application change at all. It is almost always the first move, because it is a console change, and it is usually the right one up to a point, because a database that fits its working set in memory is dramatically faster than one that does not. The costs are a maintenance window or a failover while the instance class changes, a hard ceiling at the largest class, and a price curve that is not linear, so the last doubling costs far more than the first. Horizontal scaling splits into two very different things. Read replicas add read capacity, but replication is asynchronous, so every query that cannot tolerate stale data still has to go to the primary, and the app has to be told which endpoint to use. Sharding adds write capacity, and it is a data model change with application routing, cross shard queries and rebalancing to go with it. The order of operations that avoids pain is: fix the index, fix the query, pool the connections, cache what is hot, archive what is cold, then scale up, then scale reads out, and only then shard. The mistake people make is sharding for a write problem that turned out to be an unindexed update touching the whole table.",
+ "code": """# vertical: one instance class change, one short failover
+aws rds modify-db-instance \\
+  --db-instance-identifier orders \\
+  --db-instance-class db.r6g.4xlarge \\
+  --apply-immediately
+
+# horizontal for reads: an asynchronous replica with its own endpoint
+aws rds create-db-instance \\
+  --db-instance-identifier orders-replica-1 \\
+  --source-db-instance-identifier orders \\
+  --db-instance-class db.r6g.2xlarge \\
+  --availability-zone ap-south-1b \\
+  --no-publicly-accessible
+
+# how far behind is the replica, and is that acceptable for the read you route there
+aws cloudwatch get-metric-statistics \\
+  --namespace AWS/RDS --metric-name ReplicaLag \\
+  --dimensions Name=DBInstanceIdentifier,Value=orders-replica-1 \\
+  --start-time "$(date -u -d '1 hour ago' +%Y-%m-%dT%H:%M:%SZ)" \\
+  --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \\
+  --period 60 --statistics Maximum
+
+# the headroom check before buying a bigger box
+aws cloudwatch get-metric-statistics \\
+  --namespace AWS/RDS --metric-name CPUUtilization \\
+  --dimensions Name=DBInstanceIdentifier,Value=orders \\
+  --start-time "$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)" \\
+  --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \\
+  --period 300 --statistics Average Maximum""",
+})
+
+C.append({
+ "name": "Sharding and partitioning",
+ "lang": "python",
+ "body": "Partitioning and sharding are not the same thing and interviewers use them to check whether you know it. Partitioning splits one table into physical children inside one database, which buys pruning, cheap retention and smaller indexes, and buys no write capacity at all, because every partition still lives on the same primary. Sharding splits rows across independent databases, each with its own primary, which does add write capacity and adds a list of problems: the shard key has to spread load, routing has to happen in the application or a router service, a query without the key becomes a scatter gather across every shard, a transaction that touches two shards needs two phase commit or a saga, and a hot tenant still lands on one shard no matter how many you add. Pick the shard key from the dominant access pattern, usually tenant or customer, keep it immutable, and accept that cross tenant reporting moves to a warehouse. Rebalancing has to be planned before the first hot shard, because moving rows later means dual writes or downtime. The mistake people make is sharding on an auto increment id, which spreads inserts but makes every read that is not by id a scatter gather, and leaves the newest rows all on one shard.",
+ "code": """# a shard router: the key decides the shard, and a query without the key fans out
+import hashlib
+
+SHARDS = ["orders-0", "orders-1", "orders-2", "orders-3"]
+
+def shard_for(tenant_id):
+    digest = hashlib.sha256(str(tenant_id).encode()).digest()
+    return SHARDS[digest[0] % len(SHARDS)]
+
+def get_order(tenant_id, order_id):
+    # one shard: the tenant is in the key, so this is a single lookup
+    return (shard_for(tenant_id), "SELECT * FROM orders WHERE id = %s", (order_id,))
+
+def count_all_orders():
+    # no tenant in the query: this is a scatter gather, one query per shard plus a merge
+    return [(s, "SELECT count(*) FROM orders", ()) for s in SHARDS]
+
+# where the tenants actually land, and the whale that makes one shard hot
+tenants = list(range(1, 21)) + [7] * 40          # tenant 7 is ten times the others
+load = {s: 0 for s in SHARDS}
+for t in tenants:
+    load[shard_for(t)] += 1
+print("rows per shard:", load)
+print("hottest shard carries", max(load.values()), "of", len(tenants), "tenants")
+print("single lookup:", get_order(7, 841233))
+print("scatter gather shards:", [s for s, _sql, _args in count_all_orders()])""",
+})
+
+C.append({
+ "name": "Aurora versus RDS: the decision",
+ "lang": "bash",
+ "body": "RDS runs a database on an instance with EBS storage behind it. Aurora keeps the same engines but replaces the storage layer with a distributed volume that replicates across three availability zones, and that single change drives everything else. Replicas read the same storage pages instead of replaying a log, so replica lag is a fraction of what an RDS read replica shows, and adding a replica does not copy the data again. Storage grows on its own, so you stop provisioning IOPS and capacity, and failover is handled by the cluster endpoint, which means the application must use the writer endpoint for writes and the reader endpoint for reads rather than a single address. What you pay for that is a higher price per hour, a smaller set of instance classes, engine versions that trail the community release, and a few extension and feature gaps that matter to some workloads. RDS is the better answer for a small database where cost dominates, for a workload pinned to a specific engine version or extension, and for teams who want the most predictable bill. Aurora is the better answer for spiky read heavy traffic, for fast failover with many replicas, and for storage that grows faster than you want to plan for. The mistake people make is migrating to Aurora for the failover story and then pointing the whole application at the writer endpoint, which throws away the reader capacity they are paying for.",
+ "code": """# what each one gives you, in the shape the API returns
+aws rds describe-db-instances --db-instance-identifier orders \\
+  --query 'DBInstances[0].{class:DBInstanceClass, multiAZ:MultiAZ, storage:AllocatedStorage,
+                           endpoint:Endpoint.Address, replicas:ReadReplicaDBInstanceIdentifiers}'
+
+aws rds describe-db-clusters --db-cluster-identifier orders-aurora \\
+  --query 'DBClusters[0].{engine:Engine, version:EngineVersion, members:DBClusterMembers,
+                          writer:Endpoint, reader:ReaderEndpoint, storage:AllocatedStorage}'
+
+# the application needs both endpoints, not one
+export WRITER="orders-aurora.cluster-abc123.ap-south-1.rds.amazonaws.com"
+export READER="orders-aurora.cluster-ro-abc123.ap-south-1.rds.amazonaws.com"
+
+# replica lag on the engine you chose, measured rather than assumed
+psql "host=$WRITER dbname=orders user=app" -c \\
+  "SELECT client_addr, state, sent_lsn, replay_lsn,
+          pg_wal_lsn_diff(sent_lsn, replay_lsn) AS lag_bytes
+   FROM pg_stat_replication;" """,
+})
+
+C.append({
+ "name": "Serverless v2",
+ "lang": "bash",
+ "body": "Aurora Serverless v2 sizes itself in Aurora Capacity Units, and you set a floor and a ceiling instead of an instance class. Capacity moves in small steps as load changes, which suits a workload with long quiet periods and sharp bursts: a staging environment, an internal tool, an application whose traffic is concentrated in one window. Two numbers decide the experience. The ceiling caps what a burst can reach, so a query that needs more memory than the top ACU will still spill and slow down. The floor decides how fast a burst is served, because scaling is quick but not instant, and a cold low floor means the first seconds of a burst run on too little capacity. A floor of half an ACU is cheap and fine for idle development, and wrong for anything with a latency budget. It is not a way to make an idle database free: the floor is billed continuously, and while newer engine versions can scale to zero after a long idle period, that behaviour depends on the version and the configuration, so do not design a cost model around it without checking the current documentation. The mistake people make is setting the ceiling low to control cost and then debugging slow queries that are actually starved for memory.",
+ "code": """# a v2 cluster: the floor is your latency insurance, the ceiling is your blast radius
+aws rds create-db-cluster \\
+  --db-cluster-identifier orders-aurora \\
+  --engine aurora-postgresql \\
+  --engine-version 16.4 \\
+  --master-username app_admin \\
+  --manage-master-user-password \\
+  --serverless-v2-scaling-configuration MinCapacity=2,MaxCapacity=32 \\
+  --enable-cloudwatch-logs-exports postgresql
+
+aws rds create-db-instance \\
+  --db-instance-identifier orders-aurora-1 \\
+  --db-cluster-identifier orders-aurora \\
+  --db-instance-class db.serverless \\
+  --engine aurora-postgresql
+
+# change the envelope without recreating anything
+aws rds modify-db-cluster \\
+  --db-cluster-identifier orders-aurora \\
+  --serverless-v2-scaling-configuration MinCapacity=4,MaxCapacity=64 \\
+  --apply-immediately
+
+# did the envelope actually fit the workload, or was it pinned at the ceiling
+aws cloudwatch get-metric-statistics \\
+  --namespace AWS/RDS --metric-name ACUUtilization \\
+  --dimensions Name=DBClusterIdentifier,Value=orders-aurora \\
+  --start-time "$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)" \\
+  --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \\
+  --period 300 --statistics Maximum Average""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Tuning the slowest query and missing the total",
+  "wrong": "The slow query log shows one statement at two seconds, so that statement gets an index and the incident is closed, while a two millisecond query called a million times still owns most of the load.",
+  "right": "Sort pg_stat_statements by total execution time, then use Performance Insights to see which wait event the load actually sits on.",
+  "why": "Cost is calls multiplied by time. The slow log is a tail detector, not a cost model, and the query that hurts is usually the one that looks cheap.",
+ },
+ {
+  "title": "Sharding to fix a write problem that is not one",
+  "wrong": "Writes are slow, so the team shards the orders table across four databases, then finds the same slow writes on every shard.",
+  "right": "Check the index, the lock and the transaction length first. Shard only when one primary has genuinely run out of write capacity after the cheaper fixes.",
+  "why": "An unindexed update or a long transaction follows you to every shard, and now you have four databases and a router to debug as well.",
+ },
+ {
+  "title": "Pointing the whole app at the Aurora writer endpoint",
+  "wrong": "The cluster is migrated for the failover and the read scaling, and every service keeps its single connection string pointing at the writer endpoint.",
+  "right": "Writes and read-your-writes go to the writer endpoint, everything tolerant of a few milliseconds of lag goes to the reader endpoint, and the app is explicit about which is which.",
+  "why": "The reader endpoint is where the replica capacity lives. Using one address for everything means paying for replicas that serve no traffic.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "Performance Insights shows high load but no query in the slow log. How is that possible?",
+  "a": "Because load is sessions multiplied by time, and a fleet of fast queries can saturate a box without any single one crossing the slow log threshold. Performance Insights samples active sessions and splits them by wait event, so you see whether the time is CPU, IO, locks or client wait, then pg_stat_statements sorted by total time tells you which statement shape is responsible."},
+ {"q": "When do you scale up and when do you scale out?",
+  "a": "Scale up while the working set still fits in memory and the biggest class is still affordable, because it is a single change with no application work. Scale out reads with replicas when reads dominate and the queries can tolerate replication lag. Shard only when a single primary cannot take the write rate after indexes, pooling and archiving have been fixed, because sharding is a data model change."},
+ {"q": "What is the difference between partitioning and sharding?",
+  "a": "Partitioning splits one table into children inside one database, which helps pruning, retention and index size but adds no write capacity. Sharding puts rows on separate databases with separate primaries, which does add write capacity and brings routing, scatter gather queries, cross shard transactions, rebalancing and per shard operations with it."},
+ {"q": "Give me the case for RDS over Aurora, and the case against.",
+  "a": "For: lower hourly price, the widest set of instance classes and engine versions, extensions the community has, and a bill that is easy to predict. Against: slower failover, asynchronous replicas that copy the data and lag, and storage and IOPS you have to size yourself. Aurora wins on fast failover, many replicas with minimal lag and storage that grows itself, at a higher price and with some engine and extension lag."},
+ {"q": "How do you size an Aurora Serverless v2 floor?",
+  "a": "From the latency budget, not the bill. The floor is what a burst runs on before scaling catches up, so it has to cover the smallest load you must serve without spilling, and the ceiling has to cover the peak or the burst gets capped. Then watch ACUUtilization: if it sits at the ceiling, the ceiling is the bottleneck, and if it never leaves the floor, you are paying for headroom you are not using."},
+])
+
+INTERVIEW_KINDS.extend(["debugging", "system design", "fundamentals", "practical", "practical"])
