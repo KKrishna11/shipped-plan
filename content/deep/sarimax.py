@@ -86,7 +86,9 @@ print(sorted(best, key=lambda t: t[2])[:3])
    "lang": "python"},
   {"name": "Seasonality: the seasonal orders and the period",
    "body": "The seasonal orders are the same three ideas at a longer lag. P is seasonal AR, D seasonal differencing, Q seasonal MA, and s is the period: 12 for monthly data with a yearly cycle, 4 for quarterly, 7 for daily with a weekly cycle. The airline model (0,1,1)(0,1,1,12) is the default starting point for monthly series with a yearly shape and it is remarkable how often it is close to the best you can do. The mistake that costs most is setting s to the wrong number: s=12 on weekly data treats a 12 week cycle as the season, and s=52 on weekly data needs years of history to estimate. The other is forgetting D, which leaves the seasonal pattern in the residuals, where it shows up as a Ljung-Box failure at lag 12 rather than as a bad forecast, because the short term terms absorb it for a few steps.",
-   "code": r'''# the airline model, and its close relatives
+   "code": r'''import pandas as pd
+
+# the airline model, and its close relatives
 air = SARIMAX(y, order=(0, 1, 1), seasonal_order=(0, 1, 1, 12),
               simple_differencing=False).fit(disp=False)
 print(air.aic, air.mae)          # 1802.4, 12.9 on the fitted sample
@@ -153,7 +155,10 @@ res.plot_diagnostics(figsize=(10, 6))   # histogram, Q-Q, correlogram''',
    "lang": "python"},
   {"name": "Forecasting: intervals, dynamic prediction and refits",
    "body": "get_forecast returns the mean and an interval for each step ahead, and the interval widens because uncertainty compounds through the AR terms, which is the behaviour you want and the number the business should plan against. get_prediction is the other method and it does something different: it can give in sample one step ahead predictions, which are useful for a residual check, or dynamic predictions from an origin, which is what a backtest uses. Three practical points. The interval from SARIMAX includes parameter uncertainty, unlike a naive ARIMA plugin forecast, which is one reason to prefer it. Every refit re-estimates everything, so for a weekly job the cheap path is to refit on a schedule and use res.append or res.extend to add new observations between refits. And a forecast from a differenced model is a level forecast after integration, so a mistake in the differencing shows up as a level offset that never corrects itself.",
-   "code": r'''# a 12 month forecast with an interval
+   "code": r'''import numpy as np
+import pandas as pd
+
+# a 12 month forecast with an interval
 fc = res.get_forecast(steps=12, exog=X_future)
 out = pd.DataFrame({"mean": fc.predicted_mean,
                     "lo": fc.conf_int().iloc[:, 0],
@@ -197,7 +202,44 @@ if mae > 75:
     raise SystemExit(f"gate: mae {mae:.1f} above 75, keeping yesterday's forecast")
 res.save("sarimax.pkl")                  # or store the orders and refit on load''',
    "lang": "python"},
- ],
+ 
+  {'name': "Backtesting: a date split and a walk forward",
+   'body': "A time series cannot be split at random, because the model would be trained on the future it is supposed to predict. The split is a date: everything before it is training, everything after is the test, and the only honest score comes from predicting forward from a point the model has not seen. A single split is one sample, so the number that matters comes from a walk forward backtest: train on everything up to a date, predict the next step, move the date by one, refit or update, and repeat. That produces a distribution of errors per horizon, which is what you report, and it is the only way to answer how the model behaves when the world moves. The cost is that it is slower than one fit, so the usual compromise is to refit monthly and update the filter daily. The mistake: a single 80/20 split on a seasonal series, where the test window happens to be the December peak and the model looks excellent or terrible for a reason that has nothing to do with its quality.",
+   'code': "import numpy as np\nimport pandas as pd\nfrom statsmodels.tsa.statespace.sarimax import SARIMAX\n\n# monthly series, and the split is a date, never a shuffle\nrng = np.random.default_rng(7)\nidx = pd.date_range(\"2020-01-01\", periods=72, freq=\"MS\")\ny = pd.Series(100 + np.arange(72) * 1.5 + rng.normal(0, 3, 72), index=idx)\n\ntrain, test = y.iloc[:-12], y.iloc[-12:]\n\n# walk forward: refit as each month arrives, predict one step ahead\nerrors = []\nfor i in range(len(test)):\n    history = y.iloc[: len(train) + i]\n    fit = SARIMAX(history, order=(1, 1, 0), seasonal_order=(0, 0, 0, 12)).fit(disp=False)\n    forecast = float(fit.forecast(steps=1).iloc[0])\n    errors.append(float(test.iloc[i]) - forecast)\n\nprint(len(errors), round(float(np.mean(np.abs(errors))), 2))",
+   'lang': "python"},
+  {'name': "Baselines you must beat, and error metrics that survive zeros",
+   'body': "The first model in any forecast review is the seasonal naive one: next month equals the same month last year. It is free, it is hard to beat on a stable seasonal series, and any model that loses to it is not ready. Add the plain naive and the drift line for a series with a trend, and report all three next to the model, because a 12 percent improvement over a bad baseline means nothing. The metric matters as much as the baseline. MAE is in units and reads well to a business; RMSE punishes large misses; MAPE is intuitive and undefined at a zero actual, which is exactly what a new product's first months look like. For a series that can be zero, use a symmetric or scaled error instead of MAPE. The mistake: reporting MAPE on a series with zeros by quietly dropping those rows, which removes the hardest cases from the score and makes the model look better the more it misses.",
+   'code': "import numpy as np\nimport pandas as pd\n\n\ndef seasonal_naive(y: pd.Series, horizon: int, period: int = 12) -> np.ndarray:\n    last = y.iloc[-period:].to_numpy()\n    return np.resize(last, horizon)\n\n\ndef mae(actual, predicted) -> float:\n    return float(np.mean(np.abs(np.asarray(actual) - np.asarray(predicted))))\n\n\ndef mape(actual, predicted) -> float:\n    actual = np.asarray(actual, dtype=float)\n    if (actual == 0).any():\n        raise ValueError(\"MAPE is undefined when an actual is zero\")\n    predicted = np.asarray(predicted, dtype=float)\n    return float(np.mean(np.abs((actual - predicted) / actual)) * 100)\n\n\nhistory = pd.Series([100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210])\nactual = [220, 232, 238]\n\nprint(seasonal_naive(history, 3).tolist())\nprint(round(mae(actual, [218, 230, 236]), 2), round(mape(actual, [218, 230, 236]), 2))\n\n# a model that cannot beat the seasonal naive on a backtest is not a model\n# you can defend in a review, whatever its AIC says",
+   'lang': "python"},
+  {'name': "Choosing orders with AIC, BIC and a search",
+   'body': "AIC and BIC both reward fit and punish parameters, and the difference is how hard they punish: BIC charges more per parameter, so it tends to pick the smaller model and AIC tends to pick the better fitting one. In practice you fit a grid of small orders, sort by one of them, and then look at the diagnostics of the top few rather than trusting the winner. Keep the grid small, because a search over a large space finds a model that fits the noise in your particular sample and generalises worse. The seasonal orders are usually chosen from the period and the strength of the seasonal pattern, not from the search, and the differencing order comes from a unit root test rather than from AIC. The mistake: reporting the best AIC from a search over hundreds of combinations and calling it the model, when the winner's residuals are autocorrelated and a one parameter simpler model backtests better.",
+   'code': "import numpy as np\nimport pandas as pd\nfrom statsmodels.tsa.statespace.sarimax import SARIMAX\n\nrng = np.random.default_rng(3)\nidx = pd.date_range(\"2018-01-01\", periods=96, freq=\"MS\")\ny = pd.Series(50 + np.arange(96) * 0.8 + rng.normal(0, 2, 96), index=idx)\n\nrows = []\nfor p in range(3):\n    for q in range(3):\n        fit = SARIMAX(y, order=(p, 1, q), seasonal_order=(0, 0, 0, 12),\n                      trend=\"n\").fit(disp=False)\n        rows.append((p, q, round(float(fit.aic), 2), round(float(fit.bic), 2)))\n\nby_aic = sorted(rows, key=lambda row: row[2])[0]\nby_bic = sorted(rows, key=lambda row: row[3])[0]\nprint(\"aic:\", by_aic, \"bic:\", by_bic)\n\n# BIC charges more per parameter, so it picks the smaller model.\n# A lower AIC is a candidate, not a decision: check the residuals first.",
+   'lang': "python"},
+  {'name': "Logs, Box-Cox and the bias of a back-transformed forecast",
+   'body': "A series whose spread grows with its level is a candidate for a log transform, which stabilises the variance and turns a multiplicative seasonal pattern into an additive one. The transform has a consequence people miss: a forecast on the log scale is a forecast of the median, and exponentiating it gives a number that is systematically below the mean. The correction is half the residual variance, added before exponentiating, and it matters most when the model is noisy and the horizon is long. Box-Cox generalises the log with a fitted lambda, and the rule is that the same lambda used to transform must be used to invert, because a lambda of zero is the log and the arithmetic differs. The mistake: fitting on logs and reporting the exponentiated forecast as if it were unbiased, which understates every forecast and makes the intervals look optimistic in exactly the units the business cares about.",
+   'code': "import numpy as np\nimport pandas as pd\n\ny = pd.Series([10, 12, 15, 19, 24, 30, 38], dtype=float)\n\n# a spread that grows with the level is the signal for a log\nlog_y = np.log(y)\nprint(round(float(log_y.diff().std()), 4), round(float(y.diff().std()), 2))\n\n# a forecast on the log scale is a forecast of the median, so exponentiating\n# it under-predicts the mean; half the residual variance is the correction\nsigma2 = float(log_y.diff().dropna().var())\npoint = float(np.exp(log_y.iloc[-1] + 0.1))     # 0.1 is the model's log step\ncorrected = point * float(np.exp(sigma2 / 2))\nprint(round(point, 3), round(corrected, 3))\n\n# Box-Cox generalises the log: fit a lambda, and invert with the same lambda\ndef boxcox_inverse(z: float, lam: float) -> float:\n    if lam == 0.0:\n        return float(np.exp(z))\n    return float((lam * z + 1.0) ** (1.0 / lam))\n\nprint(round(boxcox_inverse(2.0, 0.0), 3), round(boxcox_inverse(2.0, 0.5), 3))",
+   'lang': "python"},
+  {'name': "Unit roots: ADF, KPSS and overdifferencing",
+   'body': "The d in ARIMA is the number of times the series is differenced, and the decision is a test rather than a habit. The augmented Dickey-Fuller test has a null of a unit root, so a low p-value is evidence for stationarity; the KPSS test has a null of stationarity, so a low p-value is evidence against it. They are complements, which is why a careful answer runs both: a series that fails to reject ADF and rejects KPSS needs differencing, and one that rejects both is trend stationary and needs a trend term instead. Differencing more than necessary is not harmless: it injects a moving average unit root, makes the model harder to fit, and widens every prediction interval. The mistake: differencing a seasonal series once more each time the residuals look wrong, which fixes the symptom and buries the real problem, a missing seasonal term or a level shift in the history.",
+   'code': "import numpy as np\nimport pandas as pd\nfrom statsmodels.tsa.stattools import adfuller, kpss\n\nrng = np.random.default_rng(11)\nidx = pd.date_range(\"2015-01-01\", periods=120, freq=\"MS\")\ntrend = pd.Series(100 + np.arange(120) * 1.2 + rng.normal(0, 2, 120), index=idx)\n\nadf_p = float(adfuller(trend, autolag=\"AIC\")[1])\nkpss_p = float(kpss(trend, regression=\"c\", nlags=\"auto\")[1])\nprint(\"adf p:\", round(adf_p, 4), \"kpss p:\", round(kpss_p, 4))\n\n# the two tests have opposite nulls, which is why you run both:\n# ADF's null is a unit root, KPSS's null is stationarity\nd1 = trend.diff().dropna()\nprint(\"after one difference, adf p:\", round(float(adfuller(d1, autolag=\"AIC\")[1]), 4))\n\n# and the second difference is usually one too many: overdifferencing\n# injects a moving average unit root and widens every interval\nd2 = d1.diff().dropna()\nprint(\"after two differences, adf p:\", round(float(adfuller(d2, autolag=\"AIC\")[1]), 4))",
+   'lang': "python"},
+  {'name': "The state space form and the Kalman filter",
+   'body': "SARIMAX is estimated as a linear state space model, and that is the fact behind most of its behaviour. The Kalman filter walks the series once, computing the likelihood of the data given the parameters, which is what the optimiser maximises; it also produces a filtered state at each step that uses only the past, and a smoothed state that uses the whole series. Two practical consequences follow. Missing observations are handled exactly, because a step with no observation updates nothing and the filter carries the state forward. And the model's forecast is a projection of the state, so an intervention such as a holiday effect is a term added to the observation equation rather than a patch applied afterwards. The mistake: treating the fit as a black box and re-fitting on a filled series, which throws away the one mechanism that handles gaps correctly and adds an invented value to the likelihood.",
+   'code': "import numpy as np\nimport pandas as pd\nfrom statsmodels.tsa.statespace.sarimax import SARIMAX\n\nrng = np.random.default_rng(5)\nidx = pd.date_range(\"2021-01-01\", periods=48, freq=\"MS\")\ny = pd.Series(np.linspace(10, 30, 48) + rng.normal(0, 1, 48), index=idx)\n\n# a SARIMAX model is a linear state space model: the Kalman filter computes\n# the likelihood the fit maximises, and the same filter handles gaps\nfit = SARIMAX(y, order=(1, 1, 1), seasonal_order=(0, 0, 0, 12)).fit(disp=False)\n\nprint(fit.states.shape)      # (state dimension, observations)\nprint(round(float(fit.llf), 2))\n\n# filtering uses the past only; smoothing uses every observation\nprint(fit.filtered_states.shape == fit.smoothed_states.shape)\nprint(round(float(fit.smoothed_states[0, -1]), 3))",
+   'lang': "python"},
+  {'name': "Missing values, irregular timestamps and resampling",
+   'body': "Two data problems account for most failed forecasts, and neither is a modelling problem. The first is a gap: a day or a month the pipeline missed, which SARIMAX accepts as NaN and the Kalman filter handles properly. Filling it first is the common instinct and the wrong one, because a forward fill flattens the series, understates the variance, and makes the model confident about a period it never saw. The second is an irregular index: events that arrive when they arrive, with two on one day and none the next, which a model with a fixed period cannot use until it is resampled. Resampling is a decision about meaning, so it has to be explicit: a sum for counts, a mean for rates, the last value for a level, and a reindex with zero for days that genuinely had no activity. The mistake: resampling by taking the mean of a count and then modelling a rate that nobody asked for, so the forecast is in the wrong units and every downstream total is wrong.",
+   'code': "import numpy as np\nimport pandas as pd\nfrom statsmodels.tsa.statespace.sarimax import SARIMAX\n\nidx = pd.date_range(\"2024-01-01\", periods=24, freq=\"D\")\ny = pd.Series(np.arange(24, dtype=float), index=idx)\ny.iloc[5] = np.nan          # a day the pipeline missed\n\n# SARIMAX accepts NaN as a missing observation, which the Kalman filter\n# handles without inventing a value\nfit = SARIMAX(y, order=(1, 0, 0), seasonal_order=(0, 0, 0, 7)).fit(disp=False)\nprint([round(v, 2) for v in fit.forecast(steps=2).tolist()])\n\n# what not to do: fill it and then model the fill, which flattens the series\nfilled = y.ffill()\nprint(round(float(filled.diff().std()), 3), round(float(y.diff().std()), 3))\n\n# irregular timestamps: resample first, and say whether a bucket is a sum,\n# a mean or the last value\nirregular = pd.Series([1.0, 2.0, 3.0],\n                      index=pd.to_datetime([\"2024-01-01\", \"2024-01-03\", \"2024-01-10\"]))\nprint(irregular.resample(\"D\").sum().head(3).tolist())",
+   'lang': "python"},
+  {'name': "Prediction intervals, and whether they are calibrated",
+   'body': "A point forecast without an interval hides the only thing a planner needs: how wrong it might be. SARIMAX produces an interval from the model's own variance, and it widens with the horizon, which is the shape you want. The interval is only as good as the model, though: it assumes the residuals are the noise the model says they are, so a series with a structural break or an unmodelled holiday produces intervals that are too narrow exactly where the error is largest. The check is empirical and cheap: on the backtest, count how often the truth fell inside the band, and compare that with the nominal level. An 80 percent interval that contains the truth 55 percent of the time is a promise the model cannot keep. The mistake: publishing a 95 percent band from a model whose backtest coverage was never measured, which reads as precision and behaves as a coin flip at the horizon that matters.",
+   'code': "import numpy as np\nimport pandas as pd\nfrom statsmodels.tsa.statespace.sarimax import SARIMAX\n\nrng = np.random.default_rng(21)\nidx = pd.date_range(\"2019-01-01\", periods=72, freq=\"MS\")\ny = pd.Series(200 + np.arange(72) * 0.5 + rng.normal(0, 4, 72), index=idx)\n\nfit = SARIMAX(y, order=(1, 1, 1), seasonal_order=(0, 0, 0, 12)).fit(disp=False)\npred = fit.get_forecast(steps=6)\ninterval = pred.conf_int(alpha=0.05)\n\nwidths = (interval.iloc[:, 1] - interval.iloc[:, 0]).round(1).tolist()\nprint(widths)      # the band widens with the horizon, which is the point\n\n\n# calibration: on the backtest, count how often the truth fell inside\ndef coverage(actual, lower, upper) -> float:\n    inside = ((actual >= lower) & (actual <= upper)).sum()\n    return round(float(inside) / len(actual), 3)\n\n\nprint(coverage(np.array([1.0, 2.0, 3.0]), np.array([0.0, 1.0, 1.0]),\n               np.array([2.0, 3.0, 2.0])))",
+   'lang': "python"},
+  {'name': "Many series: per series, pooled, and reconciled",
+   'body': "A real forecast problem is usually thousands of series, not one, and the choice is between a model per series, one model on the pooled data, or something between the two. A per series fit captures each series' own dynamics and needs enough history per series to estimate them; a pooled fit shares the shape across series and works when the histories are short or the series are similar, at the cost of blurring the ones that differ. The practical middle is a global model with per series features, which is what the machine learning libraries do and what a SARIMAX per series cannot. Whatever the choice, the totals have to reconcile: the sum of the forecasts of the parts should equal the forecast of the total that someone published, and if two models produced them it will not. The mistake: forecasting every SKU separately and then reporting a company total that is the sum of ten thousand independently fitted models, which is both expensive and inconsistent with the total anyone else is using.",
+   'code': "import numpy as np\nimport pandas as pd\nfrom statsmodels.tsa.statespace.sarimax import SARIMAX\n\nrng = np.random.default_rng(31)\nidx = pd.date_range(\"2022-01-01\", periods=36, freq=\"MS\")\npanel = pd.DataFrame(\n    {name: 100 + np.arange(36) * (i + 1) * 0.2 + rng.normal(0, 2, 36)\n     for i, name in enumerate([\"sku_a\", \"sku_b\", \"sku_c\"])},\n    index=idx,\n)\n\n# a few series: one model each, so a different shape gets a different order\nfits = {col: SARIMAX(panel[col], order=(1, 1, 0),\n                     seasonal_order=(0, 0, 0, 12)).fit(disp=False)\n        for col in panel.columns}\nprint(sorted(fits))\n\n# many series: pool them when they share a shape, and check the total\n# against the sum of the parts before anything is published\ntotal = panel.sum(axis=1)\nprint(round(float(total.iloc[-1]), 2), len(panel.columns))",
+   'lang': "python"}
+  ],
  "worked": [
   {"title": "The model that would not converge",
    "problem": "A monthly revenue series with 42 observations is fitted with order (2,1,2) and seasonal (1,1,1,12). Statsmodels prints a convergence warning, the run takes four minutes, and the coefficients change completely between two runs of the same script.",
@@ -261,7 +303,9 @@ print(X_future.promo.mean(), X_train.promo.mean())
 # a promotion week should be about 215 units above the base, times 0.23 of weeks''',
      "lang": "python"},
     {"text": "Build the future exog from the plan, and make the pipeline refuse a frame whose exog has the wrong shape or all zeros for a column that is never zero in history.",
-     "code": r'''def future_exog(calendar: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+     "code": r'''import pandas as pd
+
+def future_exog(calendar: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
     X = calendar[columns].astype(float)
     for c in columns:
         if X[c].abs().sum() == 0 and history[c].abs().sum() > 0:
@@ -286,13 +330,17 @@ fc = res.get_forecast(steps=len(X_future), exog=X_future)''',
 # 12 months is 2.4x the first 24: the model assumes constant variance''',
      "lang": "python"},
     {"text": "Test whether the misses cluster, which is what a variance change produces.",
-     "code": r'''out = pd.DataFrame({"y": y_test, "lo": ci.iloc[:, 0], "hi": ci.iloc[:, 1]})
+     "code": r'''import pandas as pd
+
+out = pd.DataFrame({"y": y_test, "lo": ci.iloc[:, 0], "hi": ci.iloc[:, 1]})
 out["miss"] = (out.y > out.hi) | (out.y < out.lo)
 print(out.miss.sum(), out.miss.tail(6).tolist())
 # 4 True, and all four are in the last six months''',
      "lang": "python"},
     {"text": "Model the variance instead of ignoring it: a log transform for a series whose level and spread move together.",
-     "code": r'''ly = np.log(y)
+     "code": r'''import numpy as np
+
+ly = np.log(y)
 res = SARIMAX(ly, order=(1, 1, 1), seasonal_order=(0, 1, 1, 12)).fit(disp=False)
 fc = res.get_forecast(steps=12)
 mean = np.exp(fc.predicted_mean)
@@ -356,7 +404,17 @@ assert res.mle_retvals["converged"], "did not converge"''',
    "a": "When there are hundreds or thousands of related series, because it is a per series maximum likelihood fit and the cost and the failure modes multiply. When the drivers are nonlinear or interacting, where a gradient boosted model with lag features does better. When the frequency is sub daily and the seasonal period is large. And when the series is too short to estimate the orders, where a simple seasonal naive or a Prophet model is a better bet."},
   {"q": "How would you run a SARIMAX model in production?",
    "a": "Fit on a schedule, gate the publish on a rolling backtest at the decision horizon, save the orders and the coefficients rather than a pickle if you need portability, and use append or extend to add observations between refits. Feed the exogenous columns from a real plan, assert that a column which varies in history is not constant in the future, monitor the error and the bias per horizon as actuals arrive, and keep a naive seasonal baseline in the comparison so a regression is obvious."},
- ],
+ 
+  {'q': "How do you split a time series for validation?", 'a': "By date, never at random: train on the past, test on the future. A single split is one sample, so the number you report comes from a walk forward backtest that predicts one step, moves the window, and repeats, giving an error distribution per horizon. Refit monthly and update the filter daily if a full walk forward is too slow."},
+  {'q': "What baseline would you insist on before accepting a forecast model?", 'a': "The seasonal naive, plus a plain naive and a drift line for a trending series, scored on the same backtest. A model that cannot beat next month equals the same month last year is not ready, and reporting the improvement over the baseline is the only way a reader can judge the result."},
+  {'q': "AIC or BIC for order selection?", 'a': "Both reward fit and penalise parameters; BIC penalises more per parameter, so it picks smaller models and AIC picks better fitting ones. Fit a small grid, sort, then read the diagnostics of the top few. A large search wins by fitting the noise in your sample, and the differencing order should come from a unit root test rather than from either criterion."},
+  {'q': "Why does a forecast from a log-transformed model come out low?", 'a': "Because a forecast on the log scale is a forecast of the median, and exponentiating it gives the median rather than the mean. The correction is to add half the residual variance before exponentiating. Without it every forecast is biased low, most visibly when the residuals are large and the horizon is long."},
+  {'q': "How do you decide the d in ARIMA?", 'a': "With tests, not habit: ADF has a null of a unit root, KPSS has a null of stationarity, so run both. Fail to reject ADF and reject KPSS means difference once; reject both means the series is trend stationary and wants a trend term. Overdifferencing injects a moving average unit root and widens the intervals."},
+  {'q': "Why does SARIMAX handle missing observations better than a filled series?", 'a': "Because it is a state space model estimated with the Kalman filter: a step with no observation simply updates nothing and the state carries forward, so the gap contributes no invented data to the likelihood. A forward fill flattens the series, understates the variance, and makes the model confident about a period it never saw."},
+  {'q': "How do you check that a prediction interval is honest?", 'a': "Measure its coverage on the backtest: the share of actuals that fell inside the band should match the nominal level. An 80 percent interval that holds 55 percent of the time is miscalibrated, which usually means an unmodelled break, a missing holiday term, or residuals that are not the noise the model assumed."},
+  {'q': "You have ten thousand SKUs to forecast. Per series or pooled?", 'a': "Per series when each has enough history and its own dynamics, pooled when histories are short and the shapes are shared, and a global model with per series features when both matter. Whatever you choose, reconcile: the sum of the parts should equal the published total, and two separately fitted models will not agree."},
+  {'q': "Why is MAPE a poor choice for a new product line?", 'a': "Because it divides by the actual, and a new line has months at or near zero, which makes the metric undefined or enormous. Dropping those rows hides the hardest cases and flatters the model. Use MAE for units, RMSE if large misses matter more, or a scaled error that does not divide by the actual."}
+  ],
  "practice": [
   {"task": "Take a public monthly series with a yearly shape, run ADF and KPSS, choose d and D, then fit three candidate models and choose one on a rolling backtest rather than on AIC.",
    "good": "The test output for the level, the first difference and the seasonal difference, three models with their AIC and their backtest MAE, and a recommendation that explains why the AIC winner was not chosen. A good answer includes the Ljung-Box p value for the chosen model at lag 12."},
@@ -377,7 +435,9 @@ COMPANY = [{
  "context": "A services company with 6,000 invoices a month forecasts cash collected, monthly, for a 13 week cash plan. The series has a yearly shape from client billing cycles, a level shift after payment terms changed from 30 to 45 days, and a marketing spend column that the finance team already plans. The model is SARIMAX because the team wants a coefficient on the terms change, not just a curve, and because 60 months is too short for anything heavier.",
  "flow": [
   {"step": "Define the series from the ledger, at the frequency the decision uses, and check the calendar is complete",
-   "code": r'''collected = (payments.set_index("paid_on").resample("MS").amount.sum()
+   "code": r'''import pandas as pd
+
+collected = (payments.set_index("paid_on").resample("MS").amount.sum()
              .reindex(pd.date_range(start, end, freq="MS"), fill_value=0))
 # 60 months, no gaps, and a zero month is a real zero, not missing data''',
    "lang": "python"},
@@ -387,7 +447,9 @@ adfuller(collected.diff().dropna())[1]    # 0.01  -> d=1
 kpss(collected.diff(12).dropna())[1]      # 0.10  -> D=1 for the yearly shape''',
    "lang": "python"},
   {"step": "The exogenous columns are the two things the finance team already argues about: marketing spend, and a terms change dummy",
-   "code": r'''X = pd.DataFrame({"marketing_spend": spend / 1e5,     # scaled to the series
+   "code": r'''import pandas as pd
+
+X = pd.DataFrame({"marketing_spend": spend / 1e5,     # scaled to the series
                   "terms_45": (collected.index >= "2025-07-01").astype(float)})
 res = SARIMAX(collected, exog=X, order=(1, 1, 1),
               seasonal_order=(0, 1, 1, 12)).fit(disp=False)
@@ -395,7 +457,9 @@ print(res.summary().tables[1])
 # marketing_spend 0.183 (p 0.004), terms_45 412.9 (p 0.000)''',
    "lang": "python"},
   {"step": "Backtest on rolling origins at the decision horizon, which is 13 weeks, and publish the error in rupees",
-   "code": r'''for origin in pd.date_range("2025-01-01", "2026-06-01", freq="3MS"):
+   "code": r'''import pandas as pd
+
+for origin in pd.date_range("2025-01-01", "2026-06-01", freq="3MS"):
     r = SARIMAX(collected[:origin], exog=X[:origin], order=(1, 1, 1),
                 seasonal_order=(0, 1, 1, 12)).fit(disp=False)
     p = r.get_forecast(steps=3, exog=X[origin:origin + 3]).predicted_mean
@@ -403,7 +467,9 @@ print(res.summary().tables[1])
 # mae 5.8 crore at 1 month, 9.4 at 3 months, against a monthly mean of 41 crore''',
    "lang": "python"},
   {"step": "The forecast is published as a range with the coefficients beside it, because the coefficient is what the meeting is about",
-   "code": r'''out = {"forecast": fc.predicted_mean.round(0).to_dict(),
+   "code": r'''import json
+
+out = {"forecast": fc.predicted_mean.round(0).to_dict(),
        "interval": fc.conf_int().round(0).to_dict(),
        "coefficients": res.params.round(4).to_dict(),
        "backtest_mae": 9.4, "run": run_id}
@@ -550,7 +616,9 @@ if mae > 78.4:
     raise SystemExit(f"gate: mae {mae:.1f} worse than the naive baseline")''',
    "lang": "python"},
   {"text": "Publish everything needed to audit the run later.",
-   "code": r'''json.dump({"run": run_id, "orders": [0,1,1,0,1,1,12], "mae": mae,
+   "code": r'''import json
+
+json.dump({"run": run_id, "orders": [0,1,1,0,1,1,12], "mae": mae,
            "aic": r.aic, "coef": r.params.round(4).to_dict(),
            "forecast": fc.predicted_mean.round(1).to_dict()},
           open(f"out/{run_id}.json", "w"))''',
