@@ -14,122 +14,7 @@ PAGE = {
         'before': 'Before this style of framework, a Node codebase grew by accretion: a middleware here, a helper there, and three different ways to get a database connection. The structure was whatever the first developer chose, and every new service reinvented it. Angular made the module-and-container idea normal on the frontend, and Nest brought it to the server.',
         'aside': 'Learn it as a discipline rather than a library. The pieces (controllers, services, guards, interceptors) map onto problems you already have in Express; the framework just refuses to let you solve them in nine different places.',
     },
-    'concepts': [
-        {'name': 'Modules: the unit of structure',
-         'body': 'A module is a class with a decorator that lists what it owns and what it exposes. Controllers handle HTTP, providers hold logic, imports bring in other modules, exports decide what other modules may use. That last part is the whole point: a provider that is not exported cannot be reached from another module, so the dependency graph is explicit. Feature modules per domain, one shared module for the database and config, and a root module that imports them. If two modules need each other, the design is usually wrong.',
-         'code': '''@Module({
-  imports: [DatabaseModule, AuthModule],
-  controllers: [OrdersController],
-  providers: [OrdersService, OrdersRepository],
-  exports: [OrdersService],      // only this is reachable from outside
-})
-export class OrdersModule {}
-
-@Module({ imports: [OrdersModule, TenantsModule] })
-export class AppModule {}''', 'lang': 'ts'},
-        {'name': 'Providers and the container',
-         'body': 'A provider is a class the container constructs and injects where it is asked for. The default scope is a singleton: one instance per process, created at boot, shared by every request. That is the right default for a service, a repository or a client, and it is why you must not keep per-request state on a singleton. Injection is by constructor type, or by a token when the dependency is an interface or a value. Custom providers exist for exactly that: a token mapped to a factory, a value, or an existing class.',
-         'code': '''@Injectable()
-export class OrdersService {
-  constructor(
-    private readonly repo: OrdersRepository,
-    @Inject("PAYMENTS") private readonly payments: PaymentsClient,
-  ) {}
-
-  async create(dto: CreateOrderDto, userId: string) { ... }
-}
-
-@Module({
-  providers: [
-    OrdersService,
-    { provide: "PAYMENTS", useFactory: (cfg: ConfigService) => new PaymentsClient(cfg.get("PAY_KEY")), inject: [ConfigService] },
-  ],
-})
-export class OrdersModule {}''', 'lang': 'ts'},
-        {'name': 'Controllers, DTOs and validation',
-         'body': 'A controller maps a route to a method and should do three things: take the validated input, call one provider, return the result. Validation belongs in a DTO class with decorators, enforced by a global ValidationPipe with whitelist and transform on, so unknown fields are stripped and types are converted. The pipe returns a 400 with the failing fields, which is the Nest equivalent of a 422 in other stacks. Keep the response out of the controller when it needs shaping: a serializer or an interceptor is the place.',
-         'code': '''export class CreateOrderDto {
-  @IsArray() @ArrayMinSize(1) items: ItemDto[];
-  @IsOptional() @IsString() @MaxLength(40) coupon?: string;
-}
-
-@Controller("orders")
-export class OrdersController {
-  constructor(private readonly orders: OrdersService) {}
-
-  @Post()
-  @HttpCode(201)
-  create(@Body() dto: CreateOrderDto, @CurrentUser() user: User) {
-    return this.orders.create(dto, user.id);      // one call, no logic here
-  }
-}
-
-// main.ts
-app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));''', 'lang': 'ts'},
-        {'name': 'The request lifecycle: guards, pipes, interceptors, filters',
-         'body': 'A request passes through middleware, then guards, then interceptors, then pipes, then the handler, then interceptors again, and an exception filter catches anything thrown. Each has one job: a guard answers yes or no before the handler runs, a pipe transforms or validates a value, an interceptor wraps the call so it can time it, log it or map the result, and a filter turns an exception into a response. Putting logic in the wrong one is the most common structural mistake: authorisation in an interceptor runs after the guard should have rejected, and validation in a controller bypasses the pipe.',
-         'code': '''@Injectable()
-export class TenantGuard implements CanActivate {
-  constructor(private readonly tenants: TenantsService) {}
-  async canActivate(ctx: ExecutionContext): Promise<boolean> {
-    const req = ctx.switchToHttp().getRequest();
-    const tenant = await this.tenants.bySlug(req.headers["x-tenant"]);
-    if (!tenant) throw new NotFoundException("tenant");
-    req.tenant = tenant;                 // available to every provider downstream
-    return true;
-  }
-}
-
-@UseGuards(JwtGuard, TenantGuard)
-@Controller("orders")
-export class OrdersController {}''', 'lang': 'ts'},
-        {'name': 'Scopes: why the request scope is a trap',
-         'body': 'Three scopes: singleton (default), request and transient. A request-scoped provider is constructed per request, and everything that injects it becomes request-scoped too, which means a new instance of the whole chain on every request. That is fine for a per-request tenant context and expensive for a service that wraps a database pool. The usual fix is to keep singletons and pass request data as arguments, or use AsyncLocalStorage for context that genuinely has to travel. Reach for the request scope when the alternative is threading a value through fifteen signatures, not before.',
-         'code': '''@Injectable({ scope: Scope.REQUEST })
-export class TenantContext {
-  constructor(@Inject(REQUEST) private readonly req: Request) {}
-  get tenantId() { return this.req.tenant.id; }
-}
-
-// everything that injects TenantContext is now request-scoped too:
-// one instance per request, all the way down the chain''', 'lang': 'ts'},
-        {'name': 'Config, database and the boot order',
-         'body': 'Config is a provider, not a global read of process.env scattered through the code. Validate it at boot so a missing variable fails the deploy rather than the first request, and inject it where it is needed. The database module exports one connection or one client, and every repository injects it, so there is a single pool with a known size. Anything that must run before the server accepts traffic belongs in a lifecycle hook, and anything that must close on shutdown belongs in one too, so a rolling deploy does not cut a query in half.',
-         'code': '''@Module({
-  imports: [ConfigModule.forRoot({ isGlobal: true, validate: validateEnv })],
-  providers: [
-    {
-      provide: "DB",
-      useFactory: async (cfg: ConfigService) => {
-        const pool = new Pool({ connectionString: cfg.getOrThrow("DATABASE_URL"), max: 10 });
-        return pool;
-      },
-      inject: [ConfigService],
-    },
-  ],
-  exports: ["DB"],
-})
-export class DatabaseModule {}''', 'lang': 'ts'},
-        {'name': 'Testing with the testing module',
-         'body': 'The container is what makes testing pleasant: `Test.createTestingModule` builds a module graph with the providers you choose, and `.overrideProvider(token).useValue(fake)` replaces a dependency without touching the code under test. Unit tests build the provider alone; integration tests build the module with a real database or a container; end-to-end tests drive the HTTP layer with supertest. The habit that pays is overriding the token rather than monkey-patching, because a token is a seam the framework already gives you.',
-         'code': '''const moduleRef = await Test.createTestingModule({
-  providers: [OrdersService, { provide: OrdersRepository, useValue: fakeRepo }],
-}).compile();
-
-const service = moduleRef.get(OrdersService);
-
-// e2e: the whole app, real HTTP
-const app = moduleRef.createNestApplication();
-await app.init();
-await request(app.getHttpServer()).post("/orders").send(body).expect(201);''', 'lang': 'ts'},
-        {'name': 'Deployment: what changes in production',
-         'body': 'Nest compiles to plain JavaScript, so production runs `node dist/main.js` behind a process manager or in a container. Three settings decide whether it behaves: trust proxy so client IPs and rate limits are correct, a body size limit, and a shutdown hook that stops accepting connections and closes the pool. Health checks should test the database, not just return 200. And the number of instances multiplies every singleton, which matters for anything holding state in memory: a cache that lives in one process is a bug the moment there are two.',
-         'code': '''const app = await NestFactory.create(AppModule);
-app.set("trust proxy", 1);
-app.use(json({ limit: "100kb" }));
-app.enableShutdownHooks();
-await app.listen(3000, "0.0.0.0");''', 'lang': 'ts'},
-    ],
+    'concepts': [],
     'worked': [
         {'title': 'A multi-tenant request that cannot leak another tenant data',
          'problem': 'A SaaS backend serves several companies from one database. The first version passed the tenant id from the client in a header and used it in queries. A reviewer found that any authenticated user could read another tenant rows by changing the header, and that three services had forgotten to filter at all.',
@@ -162,7 +47,9 @@ export class TenantGuard implements CanActivate {
          'steps': [
              {'text': 'Find what became request-scoped: the dependency graph shows the chain, and the connection count confirms it.', 'code': '''// TenantContext (REQUEST) -> OrdersService -> OrdersRepository -> DB
 // 200 concurrent requests, 200 pools'''},
-             {'text': 'Keep the pool a singleton and pass the tenant id into the methods that need it.', 'code': '''async create(dto: CreateOrderDto, tenantId: string) { ... }'''},
+             {'text': 'Keep the pool a singleton and pass the tenant id into the methods that need it.', 'code': '''async create(dto: CreateOrderDto, tenantId: string) {
+  return this.repo.insert({ ...dto, tenantId });
+}'''},
              {'text': 'Where threading the value is genuinely painful, use AsyncLocalStorage instead of the request scope, so singletons stay singletons.', 'code': '''const als = new AsyncLocalStorage<Tenant>();
 // guard: als.run(tenant, () => next.handle())'''},
          ],
@@ -172,7 +59,12 @@ export class TenantGuard implements CanActivate {
          'steps': [
              {'text': 'Build the provider under test with fakes injected through tokens.', 'code': '''const m = await Test.createTestingModule({ providers: [OrdersService, { provide: OrdersRepository, useValue: fake }] }).compile();'''},
              {'text': 'Override the database token for e2e tests, so the HTTP layer is real and the database is not.', 'code': '''.overrideProvider("DB").useValue(fakeDb)'''},
-             {'text': 'Keep one integration test against a real database, tagged, for the SQL a fake cannot prove.', 'code': '''describe.skipIf(!process.env.PG)("integration", () => { ... })'''},
+             {'text': 'Keep one integration test against a real database, tagged, for the SQL a fake cannot prove.', 'code': '''describe.skipIf(!process.env.PG)("integration", () => {
+  it("runs the real SQL", async () => {
+    const rows = await db.query("select count(*)::int as n from orders");
+    expect(rows[0].n).toBeGreaterThanOrEqual(0);
+  });
+})'''},
          ],
          'final': 'The unit and e2e suites run in seconds with no infrastructure, and one tagged test covers the SQL. That is the whole benefit of the container: the seams already exist, so tests do not need to invent them.'},
     ],
@@ -180,7 +72,7 @@ export class TenantGuard implements CanActivate {
         {'title': 'Business logic in a controller',
          'wrong': '''@Post()
 async create(@Body() dto: CreateOrderDto) {
-  const stock = await this.db.query("select ...");   // logic and SQL in the controller
+  const stock = await this.db.query("select available from stock where sku = $1", [dto.sku]);   // logic and SQL in the controller
   if (!stock.ok) throw new ConflictException();
   return this.repo.insert(dto);
 }''',
@@ -325,7 +217,7 @@ PROJECTS = [
         "steps": [
             {"text": "Unit test a provider alone with its dependencies overridden.", "code": "Test.createTestingModule({ providers: [OrdersService, { provide: OrdersRepository, useValue: fake }] })"},
             {"text": "e2e test through HTTP with the database token overridden.", "code": ".overrideProvider(\"DB\").useValue(fakeDb)"},
-            {"text": "Keep one integration test against a real database, tagged and skipped without a connection string.", "code": "describe.skipIf(!process.env.PG)(...)"},
+            {"text": "Keep one integration test against a real database, tagged and skipped without a connection string.", "code": "describe.skipIf(!process.env.PG)(\"integration\", () => { /* real database tests */ })"},
             {"text": "Time the suite and keep it under five seconds as a rule.", "code": "jest --silent"},
         ],
         "done": [
@@ -450,3 +342,903 @@ VIDEOS = {
         "why": "The deployment path end to end: a Dockerfile for a compiled Nest app, a reverse proxy, and a CI pipeline. Long, so treat it as a reference for the section you are on.",
     },
 }
+C = []
+
+C.append({
+ "name": "Modules: the unit of structure",
+ "lang": "ts",
+ "body": "A module is a boundary, not a folder. Everything a module provides is private unless it is in its exports array, so the imports and exports lists are the public surface of that part of the application, and a provider that is not exported cannot be injected anywhere else. That is the enforcement you get for free: if the orders module wants the payments service, it has to import the payments module, and a code review can see the dependency in one line. Feature modules per domain beat a technical split, because a change to an order touches one module rather than four layers. Use a global module for the things every module needs and nobody wants to import forty times, config and a database connection being the usual two, and use a dynamic module with forRoot and forRootAsync when the module needs configuration at registration time. Circular imports between modules are a design smell that forwardRef papers over, and they usually mean two modules should be one or a third module should own the shared piece. The mistake people make is exporting everything from every module to make the imports compile, which turns the boundary into decoration and lets any module reach into any other.",
+ "code": """// the boundary is the exports array: unexported providers are private
+import { Module, Global } from "@nestjs/common";
+import { OrdersController } from "./orders.controller";
+import { OrdersService } from "./orders.service";
+import { OrdersRepository } from "./orders.repository";
+import { PaymentsModule } from "../payments/payments.module";
+
+@Global()
+@Module({
+  imports: [PaymentsModule],
+  controllers: [OrdersController],
+  providers: [OrdersService, OrdersRepository],
+  exports: [OrdersService],          // the only thing other modules may inject
+})
+export class OrdersModule {}
+
+// a module that needs orders must import it; nothing else can reach OrdersRepository
+@Module({
+  imports: [OrdersModule],
+  providers: [CheckoutService],
+})
+export class CheckoutModule {}
+
+// a dynamic module: configuration arrives at registration time
+import { DynamicModule } from "@nestjs/common";
+
+@Module({})
+export class ReportsModule {
+  static forRoot(endpoint: string): DynamicModule {
+    return {
+      module: ReportsModule,
+      providers: [{ provide: "REPORTS_ENDPOINT", useValue: endpoint }, ReportsService],
+      exports: [ReportsService],
+    };
+  }
+}
+
+class ReportsService {
+  constructor(@Inject("REPORTS_ENDPOINT") private readonly endpoint: string) {}
+}""",
+})
+
+C.append({
+ "name": "Providers and the container",
+ "lang": "ts",
+ "body": "The container is a map from a token to an instance, and a class provider is just the common case where the token is the class itself. Everything else is a token you write down: useValue for a constant, useClass to swap an implementation, useFactory when the instance needs async setup, and useExisting to alias one token to another so a single instance serves both. That flexibility is how you test: override the token in the testing module and the real dependency never runs. Providers are singletons by default, created once per application, which is why a provider that holds request state is a bug rather than a feature. Lifecycle hooks are the other half: onModuleInit and onApplicationBootstrap run in order and are where you open a connection or warm a cache, and onModuleDestroy and beforeApplicationShutdown are where you close them, provided shutdown hooks are enabled. Circular constructor dependencies need forwardRef on both sides and are a sign the responsibilities are tangled. The mistake people make is reaching for the request scope to give a provider per request state, which rebuilds the dependency graph on every request instead of passing the value as an argument.",
+ "code": """// tokens, factories and overrides: the container is a map from token to instance
+import { Injectable, Inject, Module } from "@nestjs/common";
+
+export interface Clock {
+  now(): Date;
+}
+
+@Injectable()
+export class SystemClock implements Clock {
+  now(): Date {
+    return new Date();
+  }
+}
+
+@Injectable()
+export class OrderNumberService {
+  constructor(
+    @Inject("CLOCK") private readonly clock: Clock,
+    @Inject("REGION") private readonly region: string,
+  ) {}
+
+  next(): string {
+    const stamp = this.clock.now().toISOString().slice(0, 10).replace(/-/g, "");
+    return `\${this.region}-\${stamp}-\${Math.floor(Math.random() * 1e6)}`;
+  }
+}
+
+@Module({
+  providers: [
+    { provide: "REGION", useValue: "in-south" },
+    { provide: "CLOCK", useClass: SystemClock },
+    {
+      provide: "ORDER_NUMBERS",
+      useFactory: async (region: string) => ({ region, ready: true }),
+      inject: ["REGION"],
+    },
+    { provide: Clock, useExisting: "CLOCK" },   // one instance, two tokens
+    OrderNumberService,
+  ],
+  exports: [OrderNumberService, "ORDER_NUMBERS"],
+})
+export class NumberingModule {}""",
+})
+
+C.append({
+ "name": "Controllers, DTOs and validation",
+ "lang": "ts",
+ "body": "A controller is a routing table and nothing else: it takes a request, hands the work to a service, and returns a result. The DTO is where the shape of the input is declared, and the ValidationPipe is what makes the declaration real. Register it globally with whitelist and forbidNonWhitelisted so a field the DTO does not mention is rejected rather than silently passed through, and with transform so a string from the query string becomes a number before it reaches your handler. Without those flags, class-validator only checks the fields it knows about, and an extra property travels straight into your service, which is how mass assignment bugs happen. Declare the response shape too, either with a second DTO or a serializer, so the entity never leaves the process with fields the client should not see. Keep validation rules in the DTO and business rules in the service: the DTO can say an amount is a positive integer, only the service can say the order is allowed to be refunded. The mistake people make is validating in the controller with hand written if statements, which drifts from the DTO, is not reflected in the generated documentation, and misses the one endpoint somebody added in a hurry.",
+ "code": """// the DTO declares the shape, the global pipe enforces it and strips the rest
+import { Controller, Post, Body, Get, Param, ParseUUIDPipe } from "@nestjs/common";
+import { IsInt, IsOptional, IsString, Min, MaxLength, IsArray } from "class-validator";
+import { Type } from "class-transformer";
+
+export class CreateOrderDto {
+  @IsString()
+  @MaxLength(64)
+  customerId!: string;
+
+  @IsArray()
+  @IsString({ each: true })
+  skus!: string[];
+
+  @IsInt()
+  @Min(1)
+  @Type(() => Number)
+  quantity!: number;
+
+  @IsOptional()
+  @IsString()
+  couponCode?: string;
+}
+
+export class OrderResponse {
+  id!: string;
+  status!: string;
+  totalCents!: number;
+}
+
+@Controller("orders")
+export class OrdersController {
+  constructor(private readonly orders: OrdersService) {}
+
+  @Post()
+  async create(@Body() dto: CreateOrderDto): Promise<OrderResponse> {
+    const order = await this.orders.create(dto);
+    return { id: order.id, status: order.status, totalCents: order.totalCents };
+  }
+
+  @Get(":id")
+  async findOne(@Param("id", new ParseUUIDPipe()) id: string): Promise<OrderResponse> {
+    const order = await this.orders.byId(id);
+    return { id: order.id, status: order.status, totalCents: order.totalCents };
+  }
+}
+
+class OrdersService {
+  constructor(private readonly repo: { insert(d: CreateOrderDto): Promise<any>; find(id: string): Promise<any> }) {}
+  create(dto: CreateOrderDto) { return this.repo.insert(dto); }
+  byId(id: string) { return this.repo.find(id); }
+}
+
+// main.ts: reject unknown fields, coerce types, do not leak the entity
+import { ValidationPipe } from "@nestjs/common";
+const app = {} as any;
+app.useGlobalPipes(
+  new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }),
+);""",
+})
+
+C.append({
+ "name": "The request lifecycle: guards, pipes, interceptors, filters",
+ "lang": "ts",
+ "body": "Every request walks the same path, and knowing the order is what lets you put a concern in the right place. Middleware runs first, has no access to the handler's metadata, and is the right place for raw request work such as a request id. Guards run next and decide whether the request proceeds at all, which is where authentication and authorisation belong, because a guard can read the handler's decorators and can be applied per route. Interceptors wrap the handler, so they see the result and the timing, which makes them the place for logging, caching, serialisation and mapping errors into a shape. Pipes run on the parameters, before the handler, and validate or transform the input. Exception filters catch anything thrown from guards, pipes, interceptors or the handler, and turn it into a response, which is why an unhandled rejection should never reach the client as a stack trace. The order matters in practice: a guard that needs the validated body is in the wrong place, and a filter that wants to log the validated DTO will not have it because the pipe ran after the guard but before the handler. The mistake people make is doing authorisation in an interceptor, which runs after the guard and therefore cannot stop the request cheaply.",
+ "code": """// the order: middleware, guard, interceptor, pipe, handler, interceptor, filter
+import {
+  Injectable, CanActivate, ExecutionContext, NestInterceptor, CallHandler,
+  ExceptionFilter, Catch, ArgumentsHost, HttpException, HttpStatus,
+} from "@nestjs/common";
+import { Observable, tap, catchError, throwError } from "rxjs";
+
+@Injectable()
+export class TenantGuard implements CanActivate {
+  canActivate(context: ExecutionContext): boolean {
+    const req = context.switchToHttp().getRequest();
+    const tenant = req.headers["x-tenant-id"];
+    if (!tenant) return false;              // 403 before any work happens
+    req.tenantId = tenant;
+    return true;
+  }
+}
+
+@Injectable()
+export class TimingInterceptor implements NestInterceptor {
+  intercept(context: ExecutionContext, next: CallHandler): Observable<unknown> {
+    const started = Date.now();
+    return next.handle().pipe(
+      tap(() => {
+        const ms = Date.now() - started;
+        if (ms > 500) console.warn("slow handler", context.getClass().name, ms);
+      }),
+    );
+  }
+}
+
+@Catch()
+export class AllExceptionsFilter implements ExceptionFilter {
+  catch(exception: unknown, host: ArgumentsHost) {
+    const res = host.switchToHttp().getResponse();
+    const status = exception instanceof HttpException
+      ? exception.getStatus()
+      : HttpStatus.INTERNAL_SERVER_ERROR;
+    const message = exception instanceof HttpException
+      ? exception.message
+      : "internal error";                   // never leak the stack to the client
+    res.status(status).json({ status, message });
+  }
+}""",
+})
+
+C.append({
+ "name": "Scopes: why the request scope is a trap",
+ "lang": "ts",
+ "body": "Providers are singletons by default, request scoped providers are created per request, and transient ones per injection. The trap is that scope bubbles up: a singleton that injects a request scoped provider becomes request scoped itself, and so does everything that injects it, until a large part of the graph is rebuilt on every request. That is a real cost in allocation and garbage collection, and it is invisible in code review because the annotation is one line in one file. The legitimate need behind most request scoped providers is per request context, a tenant id, a correlation id, the current user, and the better tool for that is AsyncLocalStorage: one singleton store, set in a middleware or interceptor, read anywhere without threading a parameter through every function. Nest exposes the same idea through a custom provider that reads from the store, or through a small library that wraps it. Use request scope deliberately for the rare case where the provider genuinely holds per request state that cannot live in a store, and never for a database connection, since connections come from a pool and a per request instance defeats it. The mistake people make is annotating a repository as request scoped to get the tenant filter, which rebuilds the repository, the service and the controller for every request.",
+ "code": """// per request context without rebuilding the graph: one singleton store
+import { Injectable, Module, Global, MiddlewareConsumer, NestModule } from "@nestjs/common";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+
+export interface RequestContext {
+  requestId: string;
+  tenantId?: string;
+  userId?: string;
+}
+
+@Injectable()
+export class ContextStore {
+  private readonly als = new AsyncLocalStorage<RequestContext>();
+
+  run<T>(ctx: RequestContext, fn: () => T): T {
+    return this.als.run(ctx, fn);
+  }
+
+  get(): RequestContext {
+    const ctx = this.als.getStore();
+    if (!ctx) throw new Error("no request context on this call path");
+    return ctx;
+  }
+
+  tenantId(): string {
+    return this.get().tenantId ?? "unknown";
+  }
+}
+
+@Injectable()
+export class OrdersRepository {
+  // singleton, and still tenant aware, because the tenant comes from the store
+  constructor(private readonly ctx: ContextStore) {}
+
+  async list(): Promise<string[]> {
+    const tenant = this.ctx.tenantId();
+    return [`select * from orders where tenant_id = '\${tenant}'`];
+  }
+}
+
+@Global()
+@Module({ providers: [ContextStore, OrdersRepository], exports: [ContextStore, OrdersRepository] })
+export class ContextModule implements NestModule {
+  constructor(private readonly ctx: ContextStore) {}
+
+  configure(consumer: MiddlewareConsumer) {
+    consumer
+      .apply((req: any, _res: any, next: () => void) => {
+        this.ctx.run({ requestId: randomUUID(), tenantId: req.headers["x-tenant-id"] }, next);
+      })
+      .forRoutes("*");
+  }
+}""",
+})
+
+C.append({
+ "name": "Config, database and the boot order",
+ "lang": "ts",
+ "body": "Configuration is a boundary: everything the application needs from outside arrives through it, is validated once at boot, and is injected afterwards so no service reads process.env directly. ConfigModule with a validation schema is the cheap version of that, and it fails the process at startup rather than at three in the morning when a missing variable is first used. The database module then consumes that config through forRootAsync, which is what makes the connection settings come from the validated config rather than from a hard coded default. Boot order follows from the module graph: modules are instantiated in dependency order, onModuleInit runs for each, onApplicationBootstrap runs once all of them are ready, and only then does the HTTP server start listening. That ordering is why a warm cache or a queue consumer belongs in onApplicationBootstrap and a connection pool belongs in the module that owns it. Enable shutdown hooks, or a container stop will kill in flight requests instead of draining them. The mistake people make is reading process.env in a service, which makes the dependency invisible, untestable, and different in each environment in a way nothing validates.",
+ "code": """// config validated once at boot, then injected; the database built from it
+import { Module } from "@nestjs/common";
+import { ConfigModule, ConfigService } from "@nestjs/config";
+import { TypeOrmModule } from "@nestjs/typeorm";
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({
+      isGlobal: true,
+      cache: true,
+      validate: (raw: Record<string, string | undefined>) => {
+        const required = ["DATABASE_URL", "JWT_SECRET", "PORT"];
+        const missing = required.filter((k) => !raw[k]);
+        if (missing.length) throw new Error(`missing config: \${missing.join(", ")}`);
+        const port = Number(raw.PORT);
+        if (!Number.isInteger(port) || port <= 0) throw new Error("PORT must be a positive integer");
+        return { ...raw, PORT: port };
+      },
+    }),
+    TypeOrmModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => ({
+        type: "postgres" as const,
+        url: config.getOrThrow<string>("DATABASE_URL"),
+        synchronize: false,                 // migrations own the schema
+        migrationsRun: false,
+        extra: { max: config.get<number>("DB_POOL_MAX", 10) },
+      }),
+    }),
+  ],
+})
+export class AppModule {}
+
+// main.ts: drain instead of dying, and only listen once the graph is ready
+import { NestFactory } from "@nestjs/core";
+import { ValidationPipe } from "@nestjs/common";
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  app.enableShutdownHooks();
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
+  await app.listen(Number(process.env.PORT ?? 3000));
+}
+void bootstrap();""",
+})
+
+C.append({
+ "name": "Testing with the testing module",
+ "lang": "ts",
+ "body": "The testing module is the same container with a smaller graph, which is why Nest tests feel like the application: you declare the providers under test, override the ones you do not want to run, and get real dependency injection instead of a pile of mocks wired by hand. Unit tests should override the boundary, meaning the repository or the HTTP client, and keep the service real, because the service is what you are testing. Integration tests should keep the database and override nothing except the clock and the network. End to end tests boot the whole application with the real pipes and guards and drive it over HTTP, which is the only place the lifecycle is exercised. overrideProvider with useValue is the lever, and overrideGuard is the shortcut when a guard is not the subject. Keep one test file per unit and let the compiler fail you when a constructor changes, which is the argument for not typing mocks loosely. The mistake people make is mocking the ORM so thoroughly that the test passes while the query is wrong, and then discovering the join is broken in production because nothing ever executed it.",
+ "code": """// unit: real service, overridden boundary, and the container wires it
+import { Test, TestingModule } from "@nestjs/testing";
+import { OrdersService } from "./orders.service";
+import { OrdersRepository } from "./orders.repository";
+
+describe("OrdersService", () => {
+  let service: OrdersService;
+  let repo: { insert: jest.Mock; find: jest.Mock };
+
+  beforeEach(async () => {
+    repo = { insert: jest.fn(), find: jest.fn() };
+    const moduleRef: TestingModule = await Test.createTestingModule({
+      providers: [
+        OrdersService,
+        { provide: OrdersRepository, useValue: repo },
+        { provide: "CLOCK", useValue: { now: () => new Date("2026-03-01T00:00:00Z") } },
+      ],
+    }).compile();
+
+    service = moduleRef.get(OrdersService);
+  });
+
+  it("returns the created order", async () => {
+    repo.insert.mockResolvedValue({ id: "o-1", status: "new", totalCents: 4200 });
+    const order = await service.create({
+      customerId: "c-1",
+      skus: ["sku-1"],
+      quantity: 1,
+    });
+    expect(order.id).toBe("o-1");
+    expect(repo.insert).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails when the repository fails, rather than returning a fake order", async () => {
+    repo.insert.mockRejectedValue(new Error("unique violation"));
+    await expect(
+      service.create({ customerId: "c-1", skus: ["sku-1"], quantity: 1 }),
+    ).rejects.toThrow("unique violation");
+  });
+});""",
+})
+
+C.append({
+ "name": "Deployment: what changes in production",
+ "lang": "ts",
+ "body": "In production the process is a compiled artifact run by node, behind a proxy, with a health check, a shutdown path and logs that go somewhere. Four things change from development. The build: nest build emits dist, and the container runs node dist/main.js with production dependencies only, so the TypeScript compiler and the dev dependencies never ship. The proxy: behind a load balancer you need trust proxy so the request ip and protocol are the real ones, and the client ip is not the balancer. The signals: a SIGTERM has to drain in flight requests, which means enableShutdownHooks and a container grace period long enough for the slowest request, otherwise every deploy drops traffic. The observability: structured logs with a request id, a health endpoint that checks the database rather than just returning 200, and readiness separate from liveness so a rolling deploy does not send traffic to a process that cannot serve it. Then the boring parts that decide incidents: memory limits set above the real working set, one process per container rather than a cluster module inside it, and migrations run as a separate step before the new version starts. The mistake people make is shipping the development start command with a watcher, which restarts the process on file changes and hides a memory leak until the container is killed.",
+ "code": """// production bootstrap: proxy aware, draining, with health that checks the database
+import { NestFactory } from "@nestjs/core";
+import { Logger } from "@nestjs/common";
+import { AppModule } from "./app.module";
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  const logger = new Logger("bootstrap");
+
+  app.set("trust proxy", 1);                 // the load balancer is one hop away
+  app.enableShutdownHooks();                 // SIGTERM drains instead of dropping
+  app.enableCors({
+    origin: ["https://app.example.com"],
+    credentials: true,
+    methods: ["GET", "POST", "PATCH", "DELETE"],
+  });
+
+  const port = Number(process.env.PORT ?? 3000);
+  await app.listen(port);
+  logger.log(`listening on \${port} as \${process.env.NODE_ENV ?? "development"}`);
+
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.on(signal, async () => {
+      logger.log(`\${signal} received, closing`);
+      await app.close();
+      process.exit(0);
+    });
+  }
+}
+
+void bootstrap();
+
+// health controller: liveness is cheap, readiness checks the dependency
+import { Controller, Get, ServiceUnavailableException } from "@nestjs/common";
+import { DataSource } from "typeorm";
+
+@Controller()
+export class HealthController {
+  constructor(private readonly db: DataSource) {}
+
+  @Get("healthz")
+  live() {
+    return { status: "ok" };
+  }
+
+  @Get("readyz")
+  async ready() {
+    try {
+      await this.db.query("select 1");
+      return { status: "ready" };
+    } catch {
+      throw new ServiceUnavailableException("database unreachable");
+    }
+  }
+}""",
+})
+
+C.append({
+ "name": "Migrations",
+ "lang": "ts",
+ "body": "A schema change is a deployment, and it needs the same discipline: a file in version control, a review, a run in the pipeline, and a way back. With TypeORM the rule that matters is synchronize false in production, always, because synchronize diffs the entities against the database and applies whatever it thinks is right, which includes dropping a column it no longer sees in an entity. Migrations are explicit files with an up and a down, generated from the entity diff and then edited by a person, and they run as a step before the new application version starts rather than inside the boot of every replica. Zero downtime changes follow expand and contract: add the new column as nullable, deploy code that writes both, backfill in batches, switch reads, then drop the old column in a later release. Never combine a rename with a deploy, since the old and new versions run at the same time during a rolling update and each expects a different schema. Seed data belongs in a migration only when the application cannot start without it. The mistake people make is letting synchronize run in staging, where it hides the missing migration until production is the first place the migration is ever needed.",
+ "code": """// an explicit migration with a real down, and a pipeline step that runs it first
+import { MigrationInterface, QueryRunner, TableColumn } from "typeorm";
+
+export class AddOrderChannel1709300000000 implements MigrationInterface {
+  name = "AddOrderChannel1709300000000";
+
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    // expand: nullable, so the old version keeps working during the rolling deploy
+    await queryRunner.addColumn(
+      "orders",
+      new TableColumn({ name: "channel", type: "varchar", length: "32", isNullable: true }),
+    );
+    await queryRunner.query(
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS orders_channel_idx ON orders (channel)",
+    );
+    // backfill in batches, so a large table does not lock for minutes
+    await queryRunner.query(
+      "UPDATE orders SET channel = 'web' WHERE channel IS NULL AND id IN " +
+        "(SELECT id FROM orders WHERE channel IS NULL LIMIT 10000)",
+    );
+  }
+
+  public async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query("DROP INDEX CONCURRENTLY IF EXISTS orders_channel_idx");
+    await queryRunner.dropColumn("orders", "channel");
+  }
+}
+
+// the contract step comes in a later release, once nothing reads the old column
+export class DropLegacyChannel1709390000000 implements MigrationInterface {
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.dropColumn("orders", "legacy_channel");
+  }
+  public async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.addColumn(
+      "orders",
+      new TableColumn({ name: "legacy_channel", type: "varchar", isNullable: true }),
+    );
+  }
+}
+
+// pipeline, before the new version starts:
+// npx typeorm migration:run -d dist/data-source.js
+// and never: synchronize: true in production""",
+})
+
+C.append({
+ "name": "Microservices transport",
+ "lang": "ts",
+ "body": "Nest's microservice layer is a transport abstraction: the same handler decorators work over TCP, Redis, NATS, RabbitMQ, Kafka and gRPC, and the transport is a configuration choice at bootstrap. There are two shapes of message and they mean different things. A message pattern is request and response, where the caller waits for a reply, which fits a command such as reserve stock. An event pattern is fire and forget, where the producer does not wait and the consumer may be one of many, which fits a fact such as order placed. Choosing the wrong one is the classic mistake: an event pattern where the caller needed an answer means the caller assumes success and the failure is discovered later. Nest handles serialisation and routing but it does not give you retries, idempotency or ordering guarantees, so those are yours, and a consumer must be idempotent because most transports deliver at least once. Validation does not run automatically on the microservice side, so the same ValidationPipe has to be registered there, and exceptions need a filter that translates them into something the caller can receive. A hybrid application runs HTTP for clients and a microservice listener for internal traffic in one process. The mistake people make is building a distributed system with the same synchronous call graph as the monolith, so every request now waits on five network hops with no timeout.",
+ "code": """// one process, two entry points: HTTP for clients, a transport for internal calls
+import { NestFactory } from "@nestjs/core";
+import { Module, Controller, Injectable } from "@nestjs/common";
+import { Transport, MicroserviceOptions, MessagePattern, EventPattern, Payload } from "@nestjs/microservices";
+import { AppModule } from "./app.module";
+
+@Injectable()
+export class StockService {
+  async reserve(sku: string, quantity: number): Promise<{ reserved: boolean }> {
+    return { reserved: quantity > 0 && sku.length > 0 };
+  }
+}
+
+@Controller()
+export class StockController {
+  constructor(private readonly stock: StockService) {}
+
+  // request and response: the caller waits, so a command belongs here
+  @MessagePattern({ cmd: "stock.reserve" })
+  async reserve(@Payload() data: { sku: string; quantity: number; orderId: string }) {
+    const result = await this.stock.reserve(data.sku, data.quantity);
+    return { ...result, orderId: data.orderId };
+  }
+
+  // fire and forget: a fact, no reply, and the handler must be idempotent
+  @EventPattern("order.placed")
+  async onOrderPlaced(@Payload() data: { orderId: string; skus: string[] }) {
+    for (const sku of data.skus) {
+      await this.stock.reserve(sku, 1);
+    }
+  }
+}
+
+@Module({ controllers: [StockController], providers: [StockService] })
+export class StockModule {}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  app.connectMicroservice<MicroserviceOptions>({
+    transport: Transport.RMQ,
+    options: {
+      urls: [process.env.AMQP_URL ?? "amqp://rabbit.internal:5672"],
+      queue: "stock.q",
+      queueOptions: { durable: true },
+      prefetchCount: 20,
+      noAck: false,
+    },
+  });
+  await app.startAllMicroservices();
+  await app.listen(Number(process.env.PORT ?? 3000));
+}
+void bootstrap();""",
+})
+
+C.append({
+ "name": "GraphQL",
+ "lang": "ts",
+ "body": "Nest's GraphQL module is code first by default: you decorate classes with ObjectType and Field, resolvers with Resolver and Query or Mutation, and the schema is generated from the TypeScript. That keeps the schema and the types in one place, at the cost of needing a build step to see the schema file. The problem GraphQL introduces that REST does not is the N+1 query: a client asks for fifty orders and each order's customer, and a naive resolver calls the database fifty times, once per parent field. DataLoader is the answer, batching the keys per request tick and caching within the request, and it is not optional at any real scale. Then the things a public GraphQL endpoint needs before it ships: a depth limit and a complexity or cost limit, because a nested query can ask for an exponential amount of work, pagination on every list field rather than an unbounded array, and persisted queries or a query allowlist for mobile clients. Authorisation moves into the field resolver or a guard on the resolver, because the HTTP layer only sees one endpoint. The mistake people make is exposing the ORM entities directly as GraphQL types, which couples the schema to the database and makes every migration a breaking API change.",
+ "code": """// code first schema, a resolver, and the DataLoader that removes the N+1
+import { Module, Injectable, Scope } from "@nestjs/common";
+import { GraphQLModule } from "@nestjs/graphql";
+import { ApolloDriver, ApolloDriverConfig } from "@nestjs/apollo";
+import { Resolver, Query, Args, ResolveField, Parent, ObjectType, Field, ID, Int } from "@nestjs/graphql";
+import DataLoader from "dataloader";
+
+@ObjectType()
+export class Customer {
+  @Field(() => ID) id!: string;
+  @Field() email!: string;
+}
+
+@ObjectType()
+export class Order {
+  @Field(() => ID) id!: string;
+  @Field(() => Int) totalCents!: number;
+  @Field(() => Customer, { nullable: true }) customer?: Customer;
+}
+
+@Injectable({ scope: Scope.REQUEST })
+export class CustomerLoader {
+  readonly loader: DataLoader<string, Customer>;
+
+  constructor(private readonly db: { customersByIds(ids: string[]): Promise<Customer[]> }) {
+    this.loader = new DataLoader(async (ids: readonly string[]) => {
+      const rows = await this.db.customersByIds([...ids]);
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      return ids.map((id) => byId.get(id) ?? new Error(`customer \${id} not found`));
+    });
+  }
+}
+
+@Resolver(() => Order)
+export class OrdersResolver {
+  constructor(
+    private readonly orders: { list(limit: number): Promise<Order[]> },
+    private readonly customers: CustomerLoader,
+  ) {}
+
+  @Query(() => [Order])
+  async orders(@Args("limit", { type: () => Int, defaultValue: 20 }) limit: number) {
+    return this.orders.list(Math.min(limit, 100));       // always bounded
+  }
+
+  @ResolveField(() => Customer, { nullable: true })
+  async customer(@Parent() order: Order & { customerId: string }) {
+    return this.customers.loader.load(order.customerId);
+  }
+}
+
+@Module({
+  imports: [
+    GraphQLModule.forRoot<ApolloDriverConfig>({
+      driver: ApolloDriver,
+      autoSchemaFile: "schema.gql",
+      sortSchema: true,
+      validationRules: [],
+    }),
+  ],
+  providers: [OrdersResolver, CustomerLoader],
+})
+export class ApiModule {}""",
+})
+
+C.append({
+ "name": "Swagger and API docs",
+ "lang": "ts",
+ "body": "The documentation is generated from the code or it is wrong, and Nest makes the generated version cheap: the swagger module reads the controllers and the DTO decorators, builds an OpenAPI document, and serves a UI from it. The detail that decides whether it is useful is the DTO metadata, because a class-validator DTO without ApiProperty produces a schema with no descriptions, no examples and no required flags, so the document technically exists and tells the client nothing. The CLI plugin solves most of it by inferring the properties from the TypeScript types, and the decorators are for the parts inference cannot know: an example, a format, an enum's meaning, a field that is deprecated. Add the auth scheme once with addBearerAuth and mark the controllers, so a reader can actually try a call from the UI. Version the document with the API, and treat a change to it as a change to a public contract, which means reviewing the generated diff. Keep the docs endpoint out of production if the API is not public, or protect it with the same auth as the API. The mistake people make is writing the documentation by hand in a separate file, which is accurate on the day it is written and silently wrong after the second sprint.",
+ "code": """// the document is generated from the code, so the decorators are the docs
+import { NestFactory } from "@nestjs/core";
+import { DocumentBuilder, SwaggerModule, ApiProperty, ApiTags, ApiOperation } from "@nestjs/swagger";
+import { Controller, Post, Body } from "@nestjs/common";
+import { IsString, IsInt, Min } from "class-validator";
+
+export class CreateOrderDto {
+  @ApiProperty({ example: "cust-1041", description: "Customer id from the identity service" })
+  @IsString()
+  customerId!: string;
+
+  @ApiProperty({ example: 2, minimum: 1 })
+  @IsInt()
+  @Min(1)
+  quantity!: number;
+}
+
+@ApiTags("orders")
+@Controller("orders")
+export class OrdersController {
+  @Post()
+  @ApiOperation({ summary: "Create an order", description: "Returns the order with its total." })
+  create(@Body() dto: CreateOrderDto) {
+    return { id: "o-1", ...dto, status: "new" };
+  }
+}
+
+async function bootstrap(app: any) {
+  const config = new DocumentBuilder()
+    .setTitle("Orders API")
+    .setVersion("1.4.0")
+    .addBearerAuth({ type: "http", scheme: "bearer", bearerFormat: "JWT" }, "bearer")
+    .addServer("https://api.example.com", "production")
+    .build();
+
+  const document = SwaggerModule.createDocument(app, config);
+  SwaggerModule.setup("docs", app, document, {
+    swaggerOptions: { persistAuthorization: true },
+  });
+
+  // keep the schema itself in the build, so a diff shows a breaking change in review
+  require("node:fs").writeFileSync("openapi.json", JSON.stringify(document, null, 2));
+}
+void bootstrap;""",
+})
+
+C.append({
+ "name": "API versioning",
+ "lang": "ts",
+ "body": "Nest supports URI, header, media type and custom versioning, and the choice is mostly about who the clients are. URI versioning is the one to pick for a public API because it is visible in logs, cacheable, and impossible to get wrong in a browser or a curl command. Header or media type versioning keeps URLs stable for clients that negotiate, at the cost of being invisible in a log line and easy to forget in a proxy cache key. Whichever you pick, the module gives you per controller and per route version control, a neutral version for endpoints that never change such as health, and a default version for everything that does not declare one. The part that matters more than the mechanism is the policy: a version is a promise, deprecation is announced with a sunset header and a date, and the old version is removed on a schedule rather than when someone notices the traffic is low. Version the behaviour, not the implementation, so a rewrite that keeps the contract does not need a new version. The mistake people make is versioning every change, which produces six live versions of the same endpoint and a client that pins to the oldest one forever.",
+ "code": """// URI versioning, per controller, with a neutral version for health
+import { NestFactory } from "@nestjs/core";
+import { VersioningType, VERSION_NEUTRAL, Controller, Get, Post, Body } from "@nestjs/common";
+import { AppModule } from "./app.module";
+
+@Controller({ path: "orders", version: "1" })
+export class OrdersV1Controller {
+  @Get()
+  list() {
+    return [{ id: "o-1", total: 4200 }];        // v1 shape, total in cents as a number
+  }
+}
+
+@Controller({ path: "orders", version: "2" })
+export class OrdersV2Controller {
+  @Get()
+  list() {
+    return [{ id: "o-1", total: { amount: 4200, currency: "INR" } }];   // v2 shape
+  }
+
+  @Post()
+  create(@Body() body: { customerId: string }) {
+    return { id: "o-2", customerId: body.customerId };
+  }
+}
+
+@Controller({ path: "health", version: VERSION_NEUTRAL })
+export class HealthController {
+  @Get()
+  check() {
+    return { status: "ok" };
+  }
+}
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+  app.enableVersioning({
+    type: VersioningType.URI,
+    defaultVersion: "1",
+    prefix: "v",
+  });
+  await app.listen(3000);
+}
+void bootstrap;
+
+// GET /v1/orders, GET /v2/orders, GET /health (no version in the path)""",
+})
+
+C.append({
+ "name": "CORS and security headers",
+ "lang": "ts",
+ "body": "Two different browser protections, often confused. CORS decides whether a page on another origin may read a response, and it is enforced by the browser, so a request can still arrive even when the response is blocked. Security headers decide what the browser is allowed to do with your page at all. In Nest, enableCors takes an origin allowlist, credentials, methods and allowed headers, and the allowlist must be exact origins rather than a wildcard if cookies are involved, because a wildcard with credentials is refused by the browser and a reflected origin is a vulnerability. Helmet sets the headers that matter: HSTS so the first request is not downgraded, a content security policy that stops injected script from running, frame options against clickjacking, and nosniff so a JSON response is not interpreted as something else. Then the cookie settings on top: HttpOnly, Secure, SameSite, and a CSRF token for state changing requests that rely on a cookie. Rate limiting is the last piece, and it belongs at the edge or in a throttler guard, not in a hand written counter. The mistake people make is adding a permissive CORS origin because a frontend on a staging domain was blocked, which turns every site into an allowed caller for an API that authenticates with cookies.",
+ "code": """// an exact origin allowlist, helmet headers, and a throttler in front
+import { NestFactory } from "@nestjs/core";
+import helmet from "helmet";
+import { AppModule } from "./app.module";
+import { ThrottlerModule, ThrottlerGuard } from "@nestjs/throttler";
+import { Module } from "@nestjs/common";
+import { APP_GUARD } from "@nestjs/core";
+
+async function bootstrap() {
+  const app = await NestFactory.create(AppModule);
+
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        directives: {
+          defaultSrc: ["'self'"],
+          scriptSrc: ["'self'"],
+          connectSrc: ["'self'", "https://api.example.com"],
+          imgSrc: ["'self'", "data:"],
+          frameAncestors: ["'none'"],
+        },
+      },
+      hsts: { maxAge: 31536000, includeSubDomains: true, preload: true },
+      referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    }),
+  );
+
+  app.enableCors({
+    origin: ["https://app.example.com", "https://admin.example.com"],
+    credentials: true,
+    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-CSRF-Token"],
+    maxAge: 600,
+  });
+
+  await app.listen(3000);
+}
+void bootstrap();
+
+@Module({
+  imports: [ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }])],
+  providers: [{ provide: APP_GUARD, useClass: ThrottlerGuard }],
+})
+export class SecurityModule {}""",
+})
+
+C.append({
+ "name": "Monorepo structure",
+ "lang": "ts",
+ "body": "A monorepo pays off when several applications share code that changes together, and it costs you a build graph, so the decision is about whether that sharing is real. Nest supports it directly: a nest-cli.json with a projects map, applications under apps and shared libraries under libs, and each library published internally as a path alias that the compiler resolves. The discipline that keeps it healthy is that a library has one reason to exist and a narrow exported surface, and an application never imports another application's source. Shared code that only one app uses belongs inside that app until a second consumer appears, because moving it to a library early creates a dependency that is hard to delete later. Builds need to be scoped, so a change to one library does not rebuild and redeploy every application, which is what Nx or a task runner with a dependency graph gives you, along with a cache that makes CI tolerable. Keep one lockfile at the root, or you get two versions of the same dependency in one process. The mistake people make is a libs folder that becomes a dumping ground where every library imports every other, so the build graph is a complete graph and every change touches everything.",
+ "code": """// one build graph, two applications, one shared library with a narrow surface
+{
+  "collection": "@nestjs/schematics",
+  "sourceRoot": "apps/api/src",
+  "monorepo": true,
+  "root": "apps/api",
+  "compilerOptions": { "webpack": true, "tsConfigPath": "apps/api/tsconfig.app.json" },
+  "projects": {
+    "api": { "type": "application", "root": "apps/api", "entryFile": "main" },
+    "worker": { "type": "application", "root": "apps/worker", "entryFile": "main" },
+    "orders": {
+      "type": "library",
+      "root": "libs/orders",
+      "entryFile": "index",
+      "compilerOptions": { "tsConfigPath": "libs/orders/tsconfig.lib.json" }
+    }
+  }
+}
+
+// libs/orders/src/index.ts: the entire public surface of the library
+export { OrdersModule } from "./orders.module";
+export { OrdersService } from "./orders.service";
+export type { Order, CreateOrderInput } from "./orders.types";
+// OrdersRepository stays internal: it is not exported, so no app can import it
+
+// tsconfig.json: one path alias per library, resolved by the compiler and the bundler
+{
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@app/orders": ["libs/orders/src/index.ts"],
+      "@app/orders/*": ["libs/orders/src/*"]
+    }
+  }
+}
+
+// apps/worker/src/app.module.ts: the worker imports the library, never the api app
+import { Module } from "@nestjs/common";
+import { OrdersModule } from "@app/orders";
+
+@Module({ imports: [OrdersModule] })
+export class WorkerModule {}
+
+// pipeline: build only what changed
+// npx nest build api
+// npx nest build worker""",
+})
+
+PAGE["concepts"] = C
+
+PAGE["mistakes"].extend([
+ {
+  "title": "synchronize true in production",
+  "wrong": "The TypeORM connection runs with synchronize enabled because it is convenient in development, and the first deploy after an entity rename drops the old column and its data.",
+  "right": "synchronize false everywhere except a throwaway local database, with explicit migrations that run as a pipeline step before the new version starts.",
+  "why": "synchronize makes the database match the entities it can see, which means anything it cannot see looks like something to delete. It is not a migration tool, it is a destructive diff.",
+ },
+ {
+  "title": "A request scoped provider deep in the graph",
+  "wrong": "One repository is annotated with the request scope to get the current tenant, and now the repository, its service, its controller and everything that injects them are rebuilt on every request.",
+  "right": "A singleton provider that reads the request context from AsyncLocalStorage, so the graph is built once and the tenant is read per call.",
+  "why": "Scope bubbles up the injection chain, so one annotation quietly makes a large part of the graph per request. It is a performance change hidden in a single line.",
+ },
+ {
+  "title": "Authorisation in an interceptor",
+  "wrong": "The tenant check sits in an interceptor because interceptors can read the handler, so the request is fully parsed and validated before it is rejected.",
+  "right": "A guard for the decision, because guards run before the handler and can stop the request with a 403 before any work is done.",
+  "why": "Order decides cost. A guard rejects early; an interceptor has already paid for parsing, and it can only replace the result, not prevent the handler from running.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What actually enforces a module boundary in Nest?",
+  "a": "The exports array. A provider that is not exported cannot be injected outside the module that declares it, so the imports and exports lists are the public surface. A global module is the escape hatch for config and database, and using it for domain services turns the boundaries into decoration."},
+ {"q": "Where does authorisation belong, and why not an interceptor?",
+  "a": "In a guard, because guards run before the handler and before pipes, can read the handler metadata, and can refuse the request without doing any work. An interceptor runs after the guard and wraps the handler, so it can time or transform the result, but using it for authorisation means the request is already parsed and the handler may already have run."},
+ {"q": "How do you keep per request context without making the graph request scoped?",
+  "a": "AsyncLocalStorage: a singleton store set in a middleware or interceptor, read by any provider through a small service. The injection graph stays singleton, so nothing is rebuilt per request, and the tenant or request id is available without threading it through every function signature."},
+ {"q": "What does a zero downtime migration look like?",
+  "a": "Expand and contract. Add the new column as nullable in one release, deploy code that writes both, backfill in batches, switch reads, then drop the old column in a later release. Never rename in a single step, because old and new versions run together during a rolling deploy and each expects a different schema."},
+ {"q": "A GraphQL query is slow because of N+1. What is the fix?",
+  "a": "A DataLoader per request that batches the keys requested in the same tick and caches within the request, so fifty order resolvers produce one customer query. Then bound the query itself with a depth limit and a cost limit, and paginate every list field, because a nested query can otherwise ask for an unbounded amount of work."},
+ {"q": "How do you version a public Nest API without accumulating versions forever?",
+  "a": "URI versioning for visibility, a version declared per controller, and a neutral version for endpoints like health. Then a policy: a version is a contract, deprecation is announced with a sunset header and a date, and the old version is removed on a schedule. Version behaviour, not implementation, so a rewrite that keeps the contract does not add a version."},
+ {"q": "What does a monorepo need before it is worth it?",
+  "a": "A real shared code need, a dependency graph with scoped builds so a change to one library does not rebuild everything, one lockfile at the root, and libraries with narrow exported surfaces. Without the build graph and the boundaries, a monorepo is a folder that makes every change touch everything."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "practical", "practical", "practical", "system design", "system design"])
+
+PAGE["concepts"][14]["code"] = '''// one build graph, two applications, one shared library with a narrow surface
+
+// nest-cli.json at the repo root
+const nestCliJson = {
+  collection: "@nestjs/schematics",
+  sourceRoot: "apps/api/src",
+  monorepo: true,
+  root: "apps/api",
+  compilerOptions: { webpack: true, tsConfigPath: "apps/api/tsconfig.app.json" },
+  projects: {
+    api: { type: "application", root: "apps/api", entryFile: "main" },
+    worker: { type: "application", root: "apps/worker", entryFile: "main" },
+    orders: {
+      type: "library",
+      root: "libs/orders",
+      entryFile: "index",
+      compilerOptions: { tsConfigPath: "libs/orders/tsconfig.lib.json" },
+    },
+  },
+} as const;
+
+// libs/orders/src/index.ts: the entire public surface of the library
+export { OrdersModule } from "./orders.module";
+export { OrdersService } from "./orders.service";
+export type { Order, CreateOrderInput } from "./orders.types";
+// OrdersRepository stays internal: it is not exported, so no app can import it
+
+// tsconfig.json: one path alias per library, resolved by the compiler and the bundler
+const tsconfigPaths = {
+  compilerOptions: {
+    baseUrl: ".",
+    paths: {
+      "@app/orders": ["libs/orders/src/index.ts"],
+      "@app/orders/*": ["libs/orders/src/*"],
+    },
+  },
+} as const;
+
+// apps/worker/src/app.module.ts: the worker imports the library, never the api app
+import { Module } from "@nestjs/common";
+import { OrdersModule } from "@app/orders";
+
+@Module({ imports: [OrdersModule] })
+export class WorkerModule {}
+
+console.log(
+  "projects:", Object.keys(nestCliJson.projects),
+  "aliases:", Object.keys(tsconfigPaths.compilerOptions.paths),
+);'''
