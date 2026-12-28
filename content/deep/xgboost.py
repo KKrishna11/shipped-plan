@@ -19,10 +19,20 @@ PAGE = {
  "concepts": [
   {"name": "Gradient boosting: what the model actually is",
    "body": "Start with a constant prediction, usually the mean of the target. Fit a small tree to the gradient of the loss, which for squared error is the residual, the difference between the truth and the current prediction. Add that tree's output to the prediction, multiplied by a learning rate below one, then repeat. Each tree is therefore fitted to what the ensemble has not explained yet, and the learning rate decides how much of each tree you believe: a low rate needs more trees and usually generalises better, a high rate converges in fewer trees and overfits sooner. The final prediction is the base score plus the sum of every tree's leaf value for that row, which is why prediction is fast and why the number of trees is a cost you pay at inference time, not just at training time.",
-   "code": r'''import xgboost as xgb
+   "code": r'''import pandas as pd, xgboost as xgb
+
+df = pd.read_parquet("data/train.parquet")          # the frame this page assumes
+FEATURES = [c for c in df.columns
+            if c not in {"label", "event_date", "customer_id"}]
+X_train, y_train = df[FEATURES], df["label"]
+cutoff = df["event_date"].quantile(0.8)
+X_valid = df.loc[df.event_date > cutoff, FEATURES]
+y_valid = df.loc[df.event_date > cutoff, "label"]
+dtrain = xgb.DMatrix(X_train, label=y_train)
+dvalid = xgb.DMatrix(X_valid, label=y_valid)
+
 from sklearn.metrics import roc_auc_score
 
-dtrain = xgb.DMatrix(X_train, label=y_train)
 dvalid = xgb.DMatrix(X_valid, label=y_valid)
 
 params = {"objective": "binary:logistic", "eval_metric": "auc",
@@ -75,6 +85,8 @@ params["scale_pos_weight"] = neg / pos     # e.g. 12.4 for a 7.5 percent rate
 }
 
 # what the trees actually look like, which is the check people skip
+booster = xgb.Booster()
+booster.load_model("churn.ubj")               # the model trained above, loaded here
 dump = booster.get_dump(with_stats=True)
 print(len(dump), "trees")                    # 413
 print(dump[0][:300])                         # depth, leaf values, gains
@@ -105,12 +117,20 @@ booster.get_score(importance_type="gain")           # gain beats count
    "lang": "python"},
   {"name": "Training control: early stopping and honest evaluation",
    "body": "Early stopping is the single most useful control: pass a validation set, watch a metric, and stop when it has not improved for N rounds, then predict with the trees up to the best iteration rather than all of them. That turns num_boost_round into an upper bound instead of a guess, and it makes the learning rate a decision you can reason about. Two details decide whether it helps or lies to you. The validation set has to be genuinely held out, which for anything with time in it means later data, not a random sample, and it must not be the same set you use to compare twenty parameter combinations, because after twenty comparisons the winner is fitted to that set. The metric has to be the one the business uses: AUC is a ranking metric that stays flattering on imbalanced data, PR AUC is more honest when positives are rare, and a fixed threshold metric like recall at 5 percent is often what the product actually needs.",
-   "code": r'''# a time based split, which is the only honest one for most business data
+   "code": r'''import pandas as pd, xgboost as xgb
+
+df = pd.read_parquet("data/train.parquet")
+FEATURES = [c for c in df.columns if c not in {"label", "event_date", "customer_id"}]
+params = {"objective": "binary:logistic", "eval_metric": "auc",
+          "eta": 0.05, "max_depth": 5, "tree_method": "hist", "seed": 42}
+
+# a time based split, which is the only honest one for most business data
 cutoff = df["event_date"].quantile(0.8)
 train, valid = df[df.event_date <= cutoff], df[df.event_date > cutoff]
+train_y, valid_y = train["label"], valid["label"]
 
-evals = [(xgb.DMatrix(train, label=train_y), "train"),
-         (xgb.DMatrix(valid, label=valid_y), "valid")]
+evals = [(xgb.DMatrix(train[FEATURES], label=train_y), "train"),
+         (xgb.DMatrix(valid[FEATURES], label=valid_y), "valid")]
 booster = xgb.train(params, evals[0][0], num_boost_round=5000,
                     evals=evals, early_stopping_rounds=200,
                     verbose_eval=False)
@@ -198,6 +218,132 @@ def psi(expected, actual, bins=10):
     a = np.histogram(actual, cuts)[0] / len(actual)
     return float(np.sum((a - e) * np.log((a + 1e-6) / (e + 1e-6))))
 print(psi(train.usage_last_30d, this_month.usage_last_30d))   # >0.2 means look''',
+   "lang": "python"},
+  {"name": "XGBoost, LightGBM and CatBoost: how to choose",
+   "body": r"""All three are gradient boosted trees with histogram binning, and the differences that decide a project are narrow. LightGBM grows leaf-wise, which reaches a given accuracy with fewer splits and is usually the fastest on wide, dense tables, at the cost of deeper single branches that overfit small data. XGBoost grows level-wise by default, is the most predictable to tune, and has the widest deployment story, since the model file loads in every language and exports to Treelite and ONNX. CatBoost's advantage is categorical handling: its ordered target statistics avoid the leakage that one-hot and plain target encoding introduce, which is worth a lot on tables full of high-cardinality ids. The honest answer in an interview is to benchmark on your own data with the same folds, because the gap is usually a few points of AUC and a factor of two in training time.""",
+   "code": r'''import time
+import numpy as np
+from sklearn.datasets import make_classification
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import train_test_split
+import xgboost as xgb
+import lightgbm as lgb
+from catboost import CatBoostClassifier
+
+X, y = make_classification(n_samples=200_000, n_features=40, n_informative=12,
+                           random_state=0)
+X_train, X_valid, y_train, y_valid = train_test_split(X, y, test_size=0.2, random_state=0)
+
+runs = {}
+
+start = time.perf_counter()
+xgb_model = xgb.XGBClassifier(n_estimators=600, max_depth=6, learning_rate=0.05,
+                              tree_method="hist", eval_metric="auc",
+                              early_stopping_rounds=50, random_state=0)
+xgb_model.fit(X_train, y_train, eval_set=[(X_valid, y_valid)], verbose=False)
+runs["xgboost"] = (time.perf_counter() - start, roc_auc_score(y_valid, xgb_model.predict_proba(X_valid)[:, 1]))
+
+start = time.perf_counter()
+lgb_model = lgb.LGBMClassifier(n_estimators=600, num_leaves=63, learning_rate=0.05,
+                               random_state=0)
+lgb_model.fit(X_train, y_train, eval_set=[(X_valid, y_valid)],
+              callbacks=[lgb.early_stopping(50, verbose=False)])
+runs["lightgbm"] = (time.perf_counter() - start, roc_auc_score(y_valid, lgb_model.predict_proba(X_valid)[:, 1]))
+
+start = time.perf_counter()
+cat_model = CatBoostClassifier(iterations=600, depth=6, learning_rate=0.05,
+                               verbose=False, random_seed=0)
+cat_model.fit(X_train, y_train, eval_set=(X_valid, y_valid))
+runs["catboost"] = (time.perf_counter() - start, roc_auc_score(y_valid, cat_model.predict_proba(X_valid)[:, 1]))
+
+for name, (seconds, auc) in runs.items():
+    print(f"{name:>9}: {seconds:6.1f}s  auc {auc:.4f}")''',
+   "lang": "python"},
+  {"name": "Monotonic constraints: when the direction is known",
+   "body": r"""Sometimes the business knows the direction of an effect: more missed payments cannot lower the risk, a higher price cannot raise demand, a longer tenure cannot increase churn. A monotonic constraint tells the booster that the prediction must move in one direction as a feature moves, and it does that by restricting which splits are allowed, not by post-processing. The gains are trust and stability, because the model cannot produce a nonsense curve at the edge of the data, and the cost is a little accuracy plus the interactions the constraint forbids. It is worth it whenever a model will be explained to a regulator, a pricing team or a customer, and it needs a verification step: sweep the feature with everything else held at the median and check the prediction really is monotone.""",
+   "code": r'''import numpy as np
+import xgboost as xgb
+from sklearn.datasets import make_classification
+
+X, y = make_classification(n_samples=20_000, n_features=5, n_informative=4, random_state=0)
+FEATURES = [f"f{i}" for i in range(X.shape[1])]
+
+# +1 means "prediction must not decrease as this feature increases"
+params = {
+    "objective": "binary:logistic",
+    "tree_method": "hist",
+    "monotone_constraints": "(1,0,0,0,0)",
+    "eta": 0.05,
+    "max_depth": 5,
+}
+dtrain = xgb.DMatrix(X, label=y, feature_names=FEATURES)
+booster = xgb.train(params, dtrain, num_boost_round=300)
+
+# verify it, rather than trusting the parameter: sweep f0, hold the rest at the median
+median = np.median(X, axis=0)
+grid = np.linspace(X[:, 0].min(), X[:, 0].max(), 50)
+probe = np.tile(median, (50, 1))
+probe[:, 0] = grid
+preds = booster.predict(xgb.DMatrix(probe, feature_names=FEATURES))
+
+violations = int((np.diff(preds) < -1e-9).sum())
+print("monotone violations:", violations)      # must be 0
+print("prediction at the ends:", round(float(preds[0]), 4), round(float(preds[-1]), 4))''',
+   "lang": "python"},
+  {"name": "Sample weights: the same row counts differently",
+   "body": r"""A weight changes how much a row contributes to the loss, and it is the tool for two different problems that people confuse. Cost asymmetry: a missed churner costs a year of revenue and a false alarm costs a discount, so the positive rows get weight equal to the ratio of those costs. Recency: last quarter's rows describe the current behaviour better than last year's, so they get more weight, which is a soft version of dropping old data. What you must not do is apply scale_pos_weight and a weighted objective for the same reason, because the two multiply and the model ends up far more aggressive than intended. And evaluate on unweighted data, since the weighted metric describes the training objective rather than the population the model will meet.""",
+   "code": r'''import numpy as np
+import xgboost as xgb
+from sklearn.metrics import roc_auc_score, confusion_matrix
+
+rng = np.random.default_rng(0)
+n = 20_000
+X = rng.normal(size=(n, 8))
+y = (rng.random(n) < 0.08).astype(int)
+
+# cost of a miss is 20x the cost of a false alarm, so positives weigh 20
+COST_FN, COST_FP = 200.0, 10.0
+w = np.where(y == 1, COST_FN / COST_FP, 1.0)
+
+params = {"objective": "binary:logistic", "tree_method": "hist", "eta": 0.05, "max_depth": 4}
+dtrain = xgb.DMatrix(X, label=y, weight=w)
+booster = xgb.train(params, dtrain, num_boost_round=200)
+
+pred = booster.predict(xgb.DMatrix(X))
+threshold = 0.35          # chosen from the cost matrix, not from 0.5
+
+tn, fp, fn, tp = confusion_matrix(y, (pred >= threshold).astype(int)).ravel()
+print("weighted training cost:", tp * 0 + fn * COST_FN + fp * COST_FP)
+print("unweighted auc still reported:", round(roc_auc_score(y, pred), 4))''',
+   "lang": "python"},
+  {"name": "Outliers: what to fix before you tune",
+   "body": r"""In a regression on money, a handful of extreme rows can own the loss, because squared error punishes a large miss far more than a small one, and the trees spend their capacity fitting those rows. Three responses, in order of preference. Model the quantity the business means, which is often a log or a per-unit figure rather than the raw total. Clip at a cap you can defend, such as the largest order the business actually accepts, and record that you did it. Or change the loss to one that is less sensitive, with a Huber-style objective that is quadratic near zero and linear in the tail. What you do not do is delete the rows silently, because the outlier is often the fraud or the enterprise account that matters most.""",
+   "code": r'''import numpy as np
+import xgboost as xgb
+from sklearn.metrics import mean_absolute_error
+
+rng = np.random.default_rng(1)
+n = 5_000
+X = rng.normal(size=(n, 6))
+y = np.exp(1.0 + X[:, 0] * 0.4 + rng.normal(scale=0.3, size=n))
+y[:20] *= 40                                   # twenty enterprise orders, 40x the rest
+
+dtrain = xgb.DMatrix(X, label=y)
+dvalid = xgb.DMatrix(X[:500], label=y[:500])
+
+squared = xgb.train({"objective": "reg:squarederror", "tree_method": "hist"}, dtrain, 200)
+huber = xgb.train({"objective": "reg:pseudohubererror", "tree_method": "hist"}, dtrain, 200)
+
+for name, model in (("squared", squared), ("huber", huber)):
+    pred = model.predict(dvalid)
+    print(f"{name:>8}: MAE {mean_absolute_error(y[:500], pred):10.1f}  "
+          f"max error {np.abs(y[:500] - pred).max():10.1f}")
+
+# and the log target, which is what the business means by "percent bigger"
+log_model = xgb.train({"objective": "reg:squarederror", "tree_method": "hist"},
+                      xgb.DMatrix(X, label=np.log1p(y)), 200)
+pred_log = np.expm1(log_model.predict(dvalid))
+print(f"    log1p: MAE {mean_absolute_error(y[:500], pred_log):10.1f}")''',
    "lang": "python"},
  ],
  "worked": [
@@ -343,7 +489,7 @@ print(average_precision_score(y_valid, pred), roc_auc_score(y_valid, pred))
    "why": "With a 3 percent positive rate, predicting zero for everything scores 97 percent accuracy and is worthless. Accuracy hides that, and a 0.5 threshold hides it further, because a well calibrated model on rare events rarely outputs above 0.5. You find it in a model that looks excellent in the report and catches nothing in production. Report PR AUC or precision at a fixed recall, choose the threshold from the business cost of a false positive and a false negative, and never ship a classifier without the base rate next to its score."},
   {"title": "Shipping a model without the feature order or the version",
    "wrong": r'''pickle.dump(booster, open("model.pkl", "wb"))
-# later: booster = pickle.load(...); booster.predict(df[df.columns])''',
+# later: booster = pickle.load(open("model.pkl", "rb")); booster.predict(df[df.columns])''',
    "right": r'''booster.save_model("model.ubj")
 json.dump({"order": FEATURES, "xgboost": xgb.__version__}, open("manifest.json", "w"))
 # load once at start up, reindex the frame, then predict''',
@@ -370,6 +516,14 @@ json.dump({"order": FEATURES, "xgboost": xgb.__version__}, open("manifest.json",
    "a": "SHAP values, because they come from the tree structure, are fast, and add up to the prediction, so you can say which features pushed this row up or down and by how much. Global importance from gain tells you what the model uses overall, which is a different question. For a regulated decision you also want the reason codes to be stable and monotonic where the business requires it, which is what monotone constraints are for."},
   {"q": "How do you know the model is still working six months later?",
    "a": "Two monitors. Input drift on the top features, which is cheap and catches a broken upstream pipeline within a day, and outcome monitoring when the labels arrive, which compares predicted probability against observed rate by decile. Input drift tells you something changed, outcome monitoring tells you whether it mattered. On top of that, a scheduled retrain with a fixed evaluation and a champion challenger comparison, so a new model replaces the old one on evidence rather than on a hunch."},
+  {"q": "XGBoost or LightGBM for a new tabular model?",
+   "a": r"""I benchmark on the actual table with the same folds, because the gap is usually small and the variance between runs is not. If the data is wide and dense I expect LightGBM to be faster; if it is small, leaf-wise growth can overfit and level-wise XGBoost is more predictable. The tie-breaker is deployment: XGBoost's model file loads everywhere and exports cleanly, which matters more than two points of training speed."""},
+  {"q": "When would you constrain a model to be monotone?",
+   "a": r"""When the direction is known and the model has to be explained: missed payments cannot lower risk, price cannot raise demand, tenure cannot increase churn. The constraint restricts which splits are allowed, so it costs a little accuracy and forbids some interactions, and it buys trust and stability at the edges of the data. I verify it by sweeping the feature with the rest held at the median and checking the prediction never moves the wrong way."""},
+  {"q": "How do you weigh a missed churner against a false alarm?",
+   "a": r"""With sample weights set from the cost ratio, and a threshold chosen from the same matrix rather than 0.5. A miss that costs a year of revenue against a discount that costs a month means the positive rows weigh more, and the operating point moves to whatever minimises expected cost. I do not also set scale_pos_weight for the same reason, because the two multiply. And I report the unweighted AUC alongside, since the weighted metric describes the objective rather than the population."""},
+  {"q": "A few enormous orders are wrecking your regression. What do you do?",
+   "a": r"""First decide what the business is predicting: a log or a per-unit target often makes the extremes ordinary. Then either clip at a cap I can defend and record it, or switch to a Huber-style loss that is linear in the tail. I would not delete the rows, because the outlier is often the enterprise account or the fraud case the model exists for. Then I check the error distribution by size bucket, not just the mean error."""},
  ],
  "practice": [
   {"task": "Take a public tabular dataset with a date column and build the honest baseline: a time based split, a logistic regression, then XGBoost with early stopping, and a table comparing them on the same holdout.",
@@ -613,10 +767,7 @@ def score(rows: list[dict]):
  "learn": "That serving is a latency and interface problem, and that the number of trees is a product decision as much as a modelling one."},
 ]
 
-INTERVIEW_KINDS = [
- "fundamentals", "fundamentals", "practical", "practical", "debugging",
- "practical", "practical", "system design", "system design", "debugging",
-]
+INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'practical', 'practical', 'debugging', 'practical', 'practical', 'system design', 'system design', 'debugging', 'practical', 'practical', 'practical', 'practical']
 
 DIAGRAMS = {"concept": {
  "Gradient boosting: what the model actually is": {
