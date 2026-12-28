@@ -5,626 +5,534 @@ from diagrams import chain, steps
 
 PAGE = {
  "title": "Microservices",
- "standfirst": "Microservices are not a technology, they are a decision about where the boundaries are and what you are willing to pay to keep them. Every service you split is a network call you now own, a database you can no longer join, and a failure mode you have to design for. This page is the bill and the patterns that come with it.",
+ "standfirst": "Microservices is an organisational idea wearing an architecture costume. You split a system into services that deploy independently, and you pay for it in network calls, data consistency and operations. The trade is worth it at a certain size and ruinous below it.",
  "what": {
-  "plain": "A microservice architecture is a set of independently deployable services, each owning its own data, communicating over the network with HTTP or messages. The unit of deployment is small enough for one team to change without coordinating, and the boundary is chosen so that the things that change together live together. What you get is independent deploys, independent scaling and a failure that can be contained. What you take on is a network between every part, no shared transactions, and a distributed system that has to be observed and operated.",
-  "picture": "A checkout flow calls inventory, pricing and payments. Payments starts timing out at 30 percent, so the checkout client retries three times, which triples the load on the already struggling service, which pushes it from slow to down. The timeout was 30 seconds, longer than the checkout request budget, so every retry stacked up behind a call that had already failed. The fix was three numbers and a circuit breaker, and the incident was entirely a design decision made months earlier.",
-  "aside": "The most useful question in this whole area is not how to split a service but whether to. A modular monolith with clear internal boundaries gets most of the benefit and none of the network, and the team that cannot deploy a monolith in an afternoon will not deploy twelve services either.",
+  "plain": "A microservice is a small application with its own deployment, its own data store and a clear responsibility, which other services reach over the network. Instead of one process with many modules, you run many processes that talk over HTTP, gRPC or a message broker. Each can be written in a different language, scaled separately and deployed without touching the others. In exchange, every call can fail or be slow, no single transaction spans two services, and you now operate a fleet of processes with versioning, discovery, monitoring and deployment pipelines for each. Most teams meet the definition long before they meet the costs, which is why the split so often arrives as a surprise: the first quarter feels like clean interfaces and the second feels like pager duty.",
+  "picture": "A checkout request that used to be one function call is now six network calls. Under load one of them slows down, the caller retries, the retries multiply, and a service that was merely slow becomes the reason the whole site is down. Nobody designed that outcome; each retry looked reasonable on its own, and the system had no budget, no breaker and no timeout to stop the multiplication.",
+  "aside": "The honest version: microservices solve a people problem, many teams shipping without stepping on each other. If you have one team, a modular monolith is almost always the better engineering choice. If you have many teams and a release queue that is longer than a sprint, services are worth the cost. If you have one team and a clear domain, they are an expensive way to feel modern.",
  },
  "why": {
-  "problem": "One codebase, twenty engineers, and every deploy needs everyone to agree. A change to the search page blocks a change to billing because they ship together, and a memory leak in the recommendation job takes down checkout. Splitting the system so that each part can be changed, deployed and scaled on its own is the only way some teams have found to keep moving.",
-  "before": "Before services, the answer was a monolith with modules and a release train, and for a small team that is still the right answer. The change came with continuous deployment and larger organisations: once a deploy is cheap, the bottleneck becomes coordination, and a boundary that matches a team's ownership is worth more than a boundary that matches a database table.",
-  "aside": "The trade is that you move complexity from code into infrastructure. A function call becomes a network call with a timeout, a retry and a failure mode; a transaction becomes a saga; a stack trace becomes a trace id. None of that is free, and all of it is yours to operate.",
+  "problem": "A large system with one deployment has one queue. Every team waits for the same release, a change in one area risks everything else, and scaling means scaling the whole thing even when only one part is hot. Services break that coupling: each team owns a deployable, a data store and an on call rotation, and the blast radius of a bad change is one service. The queue is the symptom and the real cost is risk: every change, however small, rides in the same release as everyone else's changes, so the blast radius of a typo is the whole product.",
+  "before": "Before services, the answer was a monolith with modules and a shared database, which works well until the team count passes the point where everyone needs to coordinate every release. The service split is a response to that coordination cost, which is why the pattern spread from organisations with hundreds of engineers and then got copied by teams of five. It works, and it keeps working until the coordination overhead of every release exceeds the overhead of the network, which is later than advocates claim and earlier than sceptics admit.",
+  "aside": "The failure mode to name: a distributed monolith. All the network complexity of services, none of the independence, because everything still deploys together and shares a database. It is the most common outcome of an unplanned split, and the cheapest way to spot it is to ask how many services one release window contains.",
  },
  "concepts": [
-  {"name": "A service boundary is a data boundary",
-   "body": "A service owns its data. Not shares, not reads directly from someone else's tables: owns it, and exposes it through an interface. That is what makes independent deploys real, because a service can change its schema without asking anyone. It is also what costs you the join: a query that was one statement becomes two calls and a merge in memory, and a report that used to be SQL becomes an export pipeline. The boundary should follow the thing that changes together, which is usually a business capability rather than a technical layer. When two services need the same data, one of them owns it and the other asks or subscribes, and if they both write it, they are one service with a network in the middle.",
-   "code": r"""-- the query you lose: one statement across three domains
-SELECT o.id, c.name, p.total FROM orders o
-  JOIN customers c ON c.id = o.customer_id
-  JOIN payments p ON p.order_id = o.id;
+  {"name": "What a service is, and the four costs you take on",
+   "body": "A service is a deployable unit with a boundary: it owns its data, exposes an interface and can be replaced without its callers knowing. That is the definition worth holding on to, because it is about independence rather than size. Four costs come with it. The network replaces function calls, so every interaction can be slow, fail, or succeed without the caller learning that it did. Data stops being transactional across boundaries, so consistency becomes a design problem rather than a database feature. Operations multiply: more deployments, more logs, more dashboards, more on call. And versioning becomes continuous, because two services that talk to each other are almost never on the same version. A team that adopts services without budgeting for those four is adopting the parts they can see and discovering the parts they cannot. Practical test: if you cannot name what breaks when this service is down, you have not yet decided what it is for.",
+   "code": r"""# the boundary in practice: a service owns its data and its schema
+orders-service/
+  api/            # the contract it publishes
+  migrations/     # its own database schema
+  src/            # its own code and deploy pipeline
 
--- what you have instead: three owners, three calls, one merge
-GET /customers/c-8891            -> { name }
-GET /orders?customer=c-8891      -> [ { id, total } ]
-GET /payments?order=o-1201       -> { status }
+# what the caller sees: an interface, not a table
+GET  /orders/{id}
+POST /orders
+GET  /orders?customer_id=...
 
--- and the read model that replaces the join, built from events
-CREATE TABLE order_summary (
-  order_id text PRIMARY KEY, customer_name text, total numeric, paid boolean);
--- kept current by a consumer, not by a join at read time
+# what the caller must never see
+# the orders database, its tables, or its migrations
+# a join across two services' tables
 
--- the rule that keeps the boundary honest
--- each table has exactly one service with write access
-SELECT table_name, service FROM data_ownership WHERE can_write;""",
-   "lang": "sql"},
-  {"name": "What microservices cost, and when a monolith is right",
-   "body": "The costs are concrete. Every call is a network hop with latency, a timeout, a retry policy and a failure mode. Every deploy is a version skew between services that talk to each other. Every incident is a trace across four processes instead of one stack trace. Every developer needs to run or reach the whole system locally. A modular monolith avoids all of it and keeps the boundaries inside one process, with a real transaction and a real stack trace. The honest test is organisational: if two teams genuinely need to deploy on different schedules, a boundary between them pays for itself. If one team owns everything, the boundary is a network you added for a diagram.",
-   "code": r"""# the cost, as numbers you can measure before you split
-# one in-process call:        ~2 microseconds
-# one local HTTP call:        ~1-3 milliseconds
-# one cross-AZ HTTP call:     ~5-15 milliseconds
-# p99 across four services:   the sum of four p99s, which nobody budgets for
-
-# the question to ask before a split, in a review
-# 1. does a different team need to deploy this on its own schedule?
-# 2. does it need to scale independently by more than 4x?
-# 3. does it have a genuinely different availability requirement?
-# three noes is a module, not a service""",
+# the four costs, written down before you split
+# network failure, no cross service transaction, more operations, versioning""",
    "lang": "bash"},
-  {"name": "Retries and the retry storm",
-   "body": "A retry is a bet that the failure was transient. The bet is often right and the implementation is often wrong, because a retry multiplies load at exactly the moment the callee is least able to take it. Three clients each retrying three times turns one failing service into nine times the traffic, and if they all retry on the same schedule the load arrives in synchronised waves. The rules that keep retries safe are short: retry only idempotent operations, retry a bounded number of times, back off exponentially with jitter so clients do not synchronise, and put a budget on retries so a caller stops when the overall failure rate is high. The one that matters most is the budget, because without it every client independently decides to keep trying and the system has no way to shed load.",
-   "code": r"""# retry with exponential backoff and jitter, bounded
-retries = 3
-for attempt in range(retries):
+  {"name": "Where to draw the boundary",
+   "body": "The boundary should follow a business capability and a change cadence, not a technical layer. Orders, payments, inventory and notifications are capabilities; controllers, services and repositories are layers, and splitting by layer produces services that must change together for every feature, which is the distributed monolith. Two tests are worth applying to a candidate boundary. The data test: can this service own its tables outright, with nobody else reading them? If two services need the same table, the boundary is in the wrong place. The change test: do the things inside the boundary change together and for the same reasons, and does the interface change rarely? A boundary that needs a coordinated release every sprint is not a boundary. Write the interface down before the code, because the interface is the only part other teams are allowed to depend on, and it is the part that costs money to change later.",
+   "code": r"""# good boundaries: capability, owned data, slow changing interface
+orders        owns orders, order_lines
+payments      owns payments, refunds
+inventory     owns stock_levels, reservations
+notifications owns templates, delivery_log
+
+# bad boundaries: layers, shared data, chatty interfaces
+order-controller-service   -> must change with every feature
+database-service           -> a distributed database, not a service
+utils-service              -> everything depends on it, so it deploys with everything
+
+# the test before splitting
+# 1. can it own its tables with no outside readers?
+# 2. does its interface change less often than its internals?""",
+   "lang": "bash"},
+  {"name": "Communication: synchronous, asynchronous, and what a contract means",
+   "body": "There are two shapes of call. Synchronous, over HTTP or gRPC, is easy to reason about: the caller waits and gets an answer or an error, which means the caller's availability now includes the callee's. Asynchronous, over a broker, decouples the two in time: the publisher writes a message and moves on, and the consumer processes it when it can, which means the system can absorb a spike and also means a failure arrives later and out of order. The choice is per interaction, not per system. Reads that a user is waiting for are usually synchronous; side effects that can happen after the response, an email, a stock update, an analytics event, are usually events. Either way the contract is the interface: the fields, their types, which are required, and what a client may rely on. Writing it down and versioning it is what makes independent deploys possible. A contract that lives only in a client library is not a contract, it is a shared release, and the first consumer on a different language will prove it.",
+   "code": r"""# synchronous: the caller waits, and inherits the callee's availability
+resp = requests.get(f'{ORDERS_URL}/orders/{oid}', timeout=2.0)
+resp.raise_for_status()
+order = resp.json()
+
+# asynchronous: publish and move on
+broker.publish('order.created', {
+    'order_id': order['id'],
+    'customer_id': order['customer_id'],
+    'total': order['total'],
+    'occurred_at': order['created_at'],
+})
+
+# the contract, versioned with the service that owns it
+# OrderCreated v1: order_id, customer_id, total, occurred_at
+# adding a field is compatible; renaming or removing one is not""",
+   "lang": "py"},
+  {"name": "Data: one owner per table, and consistency you design",
+   "body": "The hardest part of services is data, because the database was doing something you now have to do yourself. Each service owns its tables and nobody else reads them, which means a report that used to be a join is now a call or a copy. Cross service consistency becomes a saga: a sequence of local transactions with compensating actions, where a failure halfway means undoing what was done rather than rolling back. The dual write problem is the other trap: writing to your database and publishing an event are two operations that can fail independently, so a crash between them leaves the two out of step. The outbox pattern fixes it by writing the event into the same transaction as the data and having a separate process publish from that table, which makes the write and the intent atomic. Everything the consumer does with an event has to be safe to do twice, because at least once delivery is the only promise a broker can honestly make.",
+   "code": r"""# dual write: the two can disagree
+db.execute('INSERT INTO orders ...')
+broker.publish('order.created', {...})     # crash here: order exists, event lost
+
+# outbox: one transaction, then publish from the table
+with db.transaction():
+    db.execute('INSERT INTO orders ...')
+    db.execute('INSERT INTO outbox (topic, payload) VALUES (%s, %s)',
+               ('order.created', json.dumps(payload)))
+
+# a separate publisher drains the outbox and marks rows sent
+for row in db.query('SELECT * FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT 100'):
+    broker.publish(row.topic, row.payload)
+    db.execute('UPDATE outbox SET sent_at = now() WHERE id = %s', (row.id,))""",
+   "lang": "py"},
+
+  {"name": "Deployment, discovery and the gateway",
+   "body": "Each service is built into an image and deployed on its own schedule, which is the whole point and also the whole burden. In a cluster, services find each other by name through the platform's DNS or a registry rather than by hard coded addresses, and a gateway or ingress sits at the edge to route external traffic, terminate TLS and apply rate limits. Two rules keep this manageable. Nothing calls a service by an address that has to be configured by hand, because the first scaling event breaks it. And the deploy pipeline is per service, with its own tests, its own migration step and its own rollback, because a pipeline that deploys everything at once reintroduces the coupling the split was meant to remove. A shared library of common code is fine until it forces a coordinated release, at which point it has become a distributed monolith with extra steps. Configuration belongs in the platform, not in the image, so the same artifact can run in staging and production without a rebuild.",
+   "code": r"""# a service in a cluster: found by name, scaled on its own
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: orders
+          image: registry/orders:1.42.0
+          env:
+            - name: PAYMENTS_URL
+              value: http://payments.default.svc.cluster.local
+
+# the edge: one gateway, many services behind it
+# /orders/*    -> orders
+# /payments/*  -> payments
+# rate limits, TLS and auth applied here, once
+
+# per service pipeline: build, test, migrate, deploy, roll back
+# never a single pipeline that releases four services together""",
+   "lang": "yaml"},
+  {"name": "Observability: logs, metrics and one trace across services",
+   "body": "In a monolith a stack trace tells you what happened. Across services it does not, because the work is spread over several processes and the failure may be three calls away. Three things make a distributed system debuggable. Structured logs with a correlation id that is generated at the edge and passed through every call, so one request can be reassembled from many services. Metrics per service for the four signals that matter: request rate, error rate, duration and saturation, which is what an alert should be built on. And distributed tracing, which records the span of each call with its parent, so a slow request shows the exact hop that took the time. Without the correlation id, the other two are much harder to use, which is why it belongs in the first version of the first service rather than in a later hardening sprint. Alert on symptoms users feel, not on every metric that moves, or the on call rotation learns to ignore the pager.",
+   "code": r"""# the correlation id starts at the edge and travels with every call
+request_id = request.headers.get('x-request-id') or str(uuid4())
+
+log.info('order fetched', extra={
+    'request_id': request_id, 'service': 'orders', 'order_id': oid,
+})
+
+resp = requests.get(f'{PAYMENTS_URL}/payments/{pid}',
+                    headers={'x-request-id': request_id}, timeout=2.0)
+
+# the four golden signals, per service
+# rate, errors, duration, saturation
+# alert on symptoms the user feels, not on every counter that moves
+
+# a trace shows the hop that took the time
+# checkout 820ms -> orders 40ms -> payments 760ms -> bank 740ms""",
+   "lang": "py"},
+  {"name": "Failure: timeouts, retries, circuit breakers and backpressure",
+   "body": "In a distributed system something is always failing, and the design question is what happens next. A timeout is the first defence: without one, a slow dependency holds your threads until you run out of them. A retry helps with a transient failure and makes things worse when the dependency is overloaded, so retries need a limit, exponential backoff with jitter, and idempotency on the receiving end, or they turn a blip into an outage. A circuit breaker stops calling a dependency that is failing, which gives it room to recover and gives your users a fast error instead of a slow one. Bulkheads isolate resources so one slow dependency cannot consume every thread. And backpressure, refusing work when you are saturated, is kinder than accepting it and timing out later. The pattern behind all of them is the same: fail fast, fail small, and never amplify. Budget the retries across the whole call chain rather than per hop, or three services each retrying three times become twenty seven attempts at the bottom.",
+   "code": r"""# a timeout, a bounded retry, and idempotency on the receiving side
+for attempt in range(3):
     try:
-        return client.get(f"/inventory/{sku}", timeout=0.8)
-    except (Timeout, ConnectionError):
-        if attempt == retries - 1:
+        resp = requests.post(f'{PAYMENTS_URL}/charges', json=payload,
+                             headers={'Idempotency-Key': key},
+                             timeout=2.0)
+        resp.raise_for_status()
+        break
+    except (requests.Timeout, requests.HTTPError) as exc:
+        if attempt == 2:
             raise
-        sleep = min(2 ** attempt * 0.1, 1.0)
-        time.sleep(sleep * random.uniform(0.5, 1.5))   # jitter: no synchronised waves
+        time.sleep((2 ** attempt) * 0.1 + random.uniform(0, 0.1))
 
-# the budget: stop retrying when the callee is broadly failing
-# if error_rate(callee) > 20% over 30s: fail fast, do not retry
-# 1 client x 3 retries = 3x load; 20 clients x 3 retries = 60x load on a dying service
+# the breaker: stop calling a dependency that is down
+# closed -> open after N failures -> half open after a cooldown
+breaker.call(charge, payload)
 
-# and the counter that proves it
-# requests_total{service="inventory"} vs retries_total{caller="checkout"}""",
-   "lang": "python"},
-  {"name": "Timeouts, circuit breakers and bulkheads",
-   "body": "A timeout is a promise that you will stop waiting, and it has to be shorter than the caller's own deadline or it is decoration. The pattern that works is a deadline that propagates: the edge sets a budget of 800ms, and each hop subtracts what it has used rather than starting a fresh timer. A circuit breaker sits in front of a dependency and stops calling it after a failure threshold, which turns a slow dependency into a fast failure and gives it room to recover. A bulkhead separates the resources for one dependency from the rest, so a pool of threads or connections exhausted by the slow dependency cannot take the whole service down with it. All three are the same idea: fail in a bounded way, early, so that the failure stays local.",
-   "code": r"""# a timeout shorter than the caller's budget, and a breaker around it
-breaker := gobreaker.NewCircuitBreaker(gobreaker.Settings{
-    Name: "payments", Timeout: 30 * time.Second,
-    ReadyToTrip: func(c gobreaker.Counts) bool { return c.ConsecutiveFailures > 5 },
-})
+# backpressure: refuse early rather than queue forever
+if queue.depth() > MAX_DEPTH:
+    return Response(status=429, headers={'Retry-After': '2'})""",
+   "lang": "py"},
+  {"name": "The migration path, and the honest alternative",
+   "body": "Nobody sensible starts with fifteen services. The path that works is to keep the monolith and extract one capability at a time, starting with the one that has the clearest boundary and the most independent change cadence. That is the strangler fig: a facade routes some traffic to the new service and the rest to the old code, and the old code shrinks as capabilities move out. The prerequisite is a modular monolith, a single deployment with strict internal boundaries and no cross module table access, because a ball of mud cannot be split cleanly. And for many teams the honest answer is to stop there: one deployment, clear modules, a shared database with schemas per module, and a rule that modules talk through interfaces. That gives most of the design benefit of services with none of the operational cost, and it can be split later if the team count demands it. Decide the split by team count and release friction, not by ambition, and revisit the decision when either changes.",
+   "code": r"""# the strangler fig: route by capability, move one at a time
+def handle(path, request):
+    if path.startswith('/orders'):
+        return proxy('http://orders', request)      # extracted
+    return monolith.handle(path, request)            # everything else
 
-ctx, cancel := context.WithTimeout(ctx, 600*time.Millisecond)  // the edge gave us 800
-defer cancel()
-resp, err := breaker.Execute(func() (interface{}, error) {
-    return paymentsClient.Charge(ctx, req)
-})
-if err != nil {
-    return fallbackCharge(ctx, req)      // a fast, degraded answer, not a hang
-}
+# the prerequisite: a modular monolith with enforced boundaries
+# modules: orders, payments, inventory, notifications
+# rules: no cross module table access, interfaces only, one deployment
 
-# the numbers that matter in the dashboard
-# breaker state (closed / half-open / open) per dependency
-# timeout rate per dependency, and the caller's own p99 against its budget""",
-   "lang": "go"},
-  {"name": "Sagas and compensating transactions",
-   "body": "There is no transaction across services, so a business process that spans them is a sequence of local transactions with a compensating action for each step that must be undone. That is a saga: charge the card, reserve the stock, create the order, and if the order fails, release the stock and refund the card. The compensation is not a rollback: it is a new business action, visible in the ledger, and it can itself fail. Two shapes exist, orchestration where one service tells the others what to do and holds the state machine, and choreography where each service reacts to events. Orchestration is easier to reason about and to debug; choreography has fewer central points but the flow is spread across services and nobody can see it in one place. Either way the state machine has to be persisted, because a saga that only lives in memory dies with the process.",
-   "code": r"""# the saga as a persisted state machine, not a function with try/catch
-steps = [
-  ("reserve_stock",  compensate="release_stock"),
-  ("charge_card",    compensate="refund_card"),
-  ("create_order",   compensate="cancel_order"),
-]
-# each step: write the intent, call the service, record the outcome
-INSERT INTO saga_steps (saga_id, step, status, updated_at)
-VALUES ($1, 'charge_card', 'started', now())
-ON CONFLICT (saga_id, step) DO UPDATE SET status = 'started', updated_at = now();
+# the honest default for a small team
+# one deployable, clear modules, schemas per module, no service mesh
+# split when the coordination cost of one release exceeds the cost of the network""",
+   "lang": "py"},
+ ],
+ "worked": [
+  {"title": "The retry storm that took the platform down",
+   "problem": "A payments dependency slows down for ninety seconds. The whole site goes down for eleven minutes and the payment provider reports a traffic spike far above normal.",
+   "steps": [
+    {"text": "Look at the request volume, not the error rate. Each caller was retrying three times, and each of those calls fanned out to more callers, so a slow dependency received a multiple of normal traffic.",
+     "code": r"""# what the graph showed
+# provider latency: 120ms -> 4s
+# our request rate to the provider: 1x -> 9x
+# our error rate: near 100 percent"""},
+    {"text": "Add a timeout so slow calls fail rather than holding threads, and bound the retries with backoff and jitter so callers do not synchronise.",
+     "code": r"""for attempt in range(3):
+    try:
+        return call(timeout=1.5)
+    except Timeout:
+        if attempt == 2: raise
+        time.sleep((2 ** attempt) * 0.2 + random.uniform(0, 0.2))"""},
+    {"text": "Add a circuit breaker so a failing dependency is not called at all for a cooldown, and make the caller degrade rather than queue.",
+     "code": r"""# open after 20 failures in 10s, half open after 30s
+breaker = CircuitBreaker(fail_max=20, reset_timeout=30)
+if breaker.is_open:
+    return queued_for_retry(payload)     # a real alternative, not an error page"""},
+    {"text": "Make the receiving side idempotent, so the retries that do get through cannot charge twice.",
+     "code": r"""# client sends a key per logical charge; the server ignores a repeat
+headers={'Idempotency-Key': f'order-{order_id}-charge'}"""},
+   ],
+   "final": "Unbounded retries turned a slow dependency into an outage. Timeouts, jittered backoff, a breaker and idempotency are the four pieces, and each one is cheap before the incident and expensive after it. The order matters too: a timeout without a breaker still lets every caller hammer the dependency, and a breaker without idempotency turns retries into duplicates."},
+  {"title": "The order that existed but was never paid",
+  "problem": "A customer is charged but the order stays in pending, or the order is created and the charge never happens. It happens rarely, always under load, and never reproduces locally.",
+   "steps": [
+    {"text": "Find the two writes. The handler wrote to its own database and then published an event, and a crash or a timeout between them left the two out of step in one direction or the other.",
+     "code": r"""db.execute('INSERT INTO orders ...')
+broker.publish('order.created', payload)    # not atomic with the insert"""},
+    {"text": "Replace the dual write with an outbox: the event is written in the same transaction as the data, so either both exist or neither does.",
+     "code": r"""with db.transaction():
+    db.execute('INSERT INTO orders ...')
+    db.execute('INSERT INTO outbox (topic, payload) VALUES (%s, %s)',
+               ('order.created', json.dumps(payload)))"""},
+    {"text": "Publish from the outbox in a separate process, with at least once delivery, and make the consumer idempotent because a duplicate is now expected.",
+     "code": r"""# publisher: read unsent rows, publish, mark sent
+# consumer: dedupe on event_id before applying the effect
+if seen(event['id']):
+    return
+apply(event)"""},
+    {"text": "Add a reconciliation check that compares orders without a payment after a delay, so a gap is detected rather than reported by a customer.",
+     "code": r"""stale = db.query('''SELECT id FROM orders
+                     WHERE status = 'pending' AND created_at < now() - interval '10 minutes' ''')
+alert_if(stale)"""},
+   ],
+   "final": "Two writes that could fail independently, with no compensation. The outbox makes the write and the intent atomic, at least once delivery plus an idempotent consumer makes duplicates safe, and reconciliation catches what is left. Note the cost: reconciliation is not a failure of the design, it is part of it, and a system without one is relying on luck it cannot measure."},
+  {"title": "The split that made checkout slower",
+  "problem": "A checkout page that took 200 milliseconds now takes 1.4 seconds. The code is the same logic, distributed across four services, and each one looks fast in its own dashboard.",
+   "steps": [
+    {"text": "Count the calls on the critical path. The page made eighteen sequential calls, several of them to the same service for related data.",
+     "code": r"""# the trace
+# page -> orders (1) -> order_lines (1)
+#      -> inventory (5, one per line item)
+#      -> pricing (5, one per line item)
+#      -> shipping (6, one per option)"""},
+    {"text": "Replace the per item calls with batch endpoints, which is the network version of fixing an N plus one query.",
+     "code": r"""# before: one call per line item
+for line in lines: inventory.get(line.sku)
 
-# on failure, compensate in reverse order, and retry the compensation
-# a compensation that fails is an incident with a customer attached: alert on it
+# after: one call for the set
+inventory.get_many([line.sku for line in lines])"""},
+    {"text": "Make independent calls concurrent rather than sequential, and put a budget on the whole page rather than a timeout on each call.",
+     "code": r"""results = await asyncio.gather(
+    inventory.get_many(skus),
+    pricing.quote(skus, customer_id),
+    shipping.options(address),
+)
+# total budget 400ms: fail the page fast rather than slowly"""},
+    {"text": "Move what does not need to be in the response off the critical path, and cache what rarely changes.",
+     "code": r"""# after the response: send the confirmation, update analytics, notify the warehouse
+broker.publish('checkout.completed', payload)
 
--- the query that finds sagas stuck mid flight
-SELECT saga_id, step, status, now() - updated_at AS age
-FROM saga_steps WHERE status <> 'done' AND updated_at < now() - interval '10 minutes'
-ORDER BY age DESC;""",
-   "lang": "sql"},
-  {"name": "Synchronous or asynchronous: choosing the call",
-   "body": "A synchronous call is a request that needs an answer now: the user is waiting, or the next step cannot happen without the result. An asynchronous message is a fact that has happened, published for whoever cares. The choice decides your failure modes. Synchronous is simpler to reason about and gives immediate errors, but it couples availability: if the callee is down, the caller is degraded. Asynchronous decouples availability and absorbs spikes in a queue, but the answer arrives later or not at all, and the caller has to handle a state it cannot see. The rule of thumb that holds up: if the caller needs the value to continue, call it synchronously with a timeout; if the caller only needs to know it happened, publish an event. Getting this wrong in the direction of async means a UI with no feedback; in the direction of sync means a chain of services that all fail together.",
-   "code": r"""# synchronous: the caller needs the answer to continue
-POST /inventory/reserve  {"sku":"A-1","qty":2}   -> 200 {"reservation":"r-77"}
-# a timeout here is a failure the user sees
+# cache: pricing rules per customer tier, 5 minute TTL"""},
+   ],
+   "final": "Eighteen sequential calls replaced by three batched ones plus a cache and an event. The lesson is that the network turns an N plus one query into a latency problem, and the fix is the same shape as the database one. The same reasoning applies to the client: a page that fires four independent calls should wait on all four at once, not one after another, because the slowest call sets the budget either way."},
+  {"title": "The release that needed four services at once",
+  "problem": "Adding a field to an order requires deploying orders, payments, shipping and the front end together. A deploy window is booked, one service fails to deploy, and the site is half updated for twenty minutes.",
+   "steps": [
+    {"text": "Look at what actually changed. The field was added to a shared library used by four services, and each service read it positionally, so all four had to move together.",
+     "code": r"""# the coupling: one shared model, four deployables
+# every consumer had to be on the same version at the same moment"""},
+    {"text": "Decouple the change into expand and contract: add the field in a backward compatible way, let consumers adopt it, then remove the old shape in a later release.",
+     "code": r"""# release 1: producers send both fields, consumers ignore the new one
+{'total': 1200, 'total_cents': 120000}
 
-# asynchronous: the caller needs to know it happened
-PUBLISH order.created  {"order_id":"o-1201","customer":"c-8891"}
-# the consumer reserves stock later, and a failure is retried, not shown
-
-# the question that decides it, in a review
-# "can this request return 202 and still be correct for the user?"
-# yes -> publish, and give the UI a status to poll or subscribe to
-# no  -> call it, with a deadline shorter than the user's patience""",
-   "lang": "bash"},
-  {"name": "Observability across services",
-   "body": "In a monolith a stack trace tells you where the time went. Across services you need a trace id that follows the request, spans that record each hop, and logs that carry the same id so you can join them. The trace id has to be created at the edge, propagated on every call and every message, and logged with every line. The three things that break it are an uninstrumented client, a queue that does not carry the context, and a service that starts a new trace at its boundary. The payoff is that a slow request becomes a waterfall with one slow bar, and an error becomes a trace you can follow. Without it, a distributed system is a set of logs you correlate by timestamp, which is a guess dressed as an investigation.",
-   "code": r"""# the header that makes it work, on every call
-traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
-
-# logs that can be joined to the trace
-{"ts":"2026-12-28T09:41:03Z","level":"error","service":"payments",
- "trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7",
- "msg":"upstream timeout","duration_ms":1842}
-
-# the check that a new service is actually in the trace
-# count spans by service for one trace id: every service in the path must appear
-# a missing service is a broken trace, not a fast one""",
-   "lang": "bash"},
-  {"name": "Deploying independently without breaking contracts",
-   "body": "Independent deploys only work if a contract survives one side changing. That means the interface is versioned, additive changes are preferred, and consumers are tolerant: a new optional field is safe, a removed field is a breaking change, and a change of meaning is the worst kind because nothing fails at deploy time. The practical rules are small. Add fields, do not remove them until consumers are gone; keep the version in the path or the header and run two versions during a migration; publish a schema for events and validate against it in CI; and test the contract from the consumer's side, not only the producer's. The failure this prevents is the one where a producer deploys a clean, correct change and every consumer breaks at once.",
-   "code": r"""# additive change: safe
-{"id":"o-1201","total":4999,"currency":"INR"}                    # before
-{"id":"o-1201","total":4999,"currency":"INR","discount":200}     # after: consumers ignore it
-
-# breaking change: a new version, both served during migration
-GET /v1/orders/o-1201     # old shape, kept until consumers move
-GET /v2/orders/o-1201     # new shape, new clients only
-
-# contract tests in the producer's CI, run against the consumer's expectations
-# and a schema registry for events, so a new field cannot change a type silently
-
-# the metric that catches skew during a rollout
-# error_rate by (producer_version, consumer_version)""",
-   "lang": "bash"},
+# release 2: consumers read total_cents when present
+# release 3: producers stop sending total"""},
+    {"text": "Make the consumers tolerant: ignore unknown fields, treat new fields as optional, and never break on an added enum value.",
+     "code": r"""data = json.loads(body)
+total = data.get('total_cents', int(data['total'] * 100))
+status = data.get('status', 'unknown')      # an unknown value must not crash"""},
+    {"text": "Prove it with a compatibility test in CI: the previous version of each contract must still validate against the new producer.",
+     "code": r"""# contract tests: old consumer schema against new producer output
+assert validate(old_consumer_schema, new_producer_output)"""},
+   ],
+   "final": "A shared model forced a lockstep release. Expand and contract, tolerant consumers and contract tests turn one coordinated deploy into three independent ones, which is the entire point of the split. The general shape is worth memorising, because every contract change in a distributed system is either an expand and contract or an incident waiting for a busy release window."},
+ ],
+ "mistakes": [
+  {"title": "Splitting by technical layer",
+   "wrong": r"""order-controller-service
+order-service
+order-repository-service
+// every feature change touches all three, released together""",
+   "right": r"""orders-service      # owns orders end to end: api, logic, data
+payments-service    # owns payments end to end""",
+   "why": "A boundary that follows layers produces services that must change together for every feature, which is a monolith with network calls between its layers. The split has to follow a business capability and a change cadence, so that a change lives in one service and its interface stays stable."},
+  {"title": "Sharing a database between services",
+   "wrong": r"""# two services, one schema
+SELECT o.id, p.status FROM orders o JOIN payments p ON p.order_id = o.id""",
+   "right": r"""# each service owns its tables; the join becomes a call or a copy
+order = orders_api.get(oid)
+payment = payments_api.for_order(oid)""",
+   "why": "A shared table is a shared release: any schema change breaks the other service, and neither can be deployed or scaled independently. The join that used to be free becomes a call or a projected copy, which is the cost of the boundary, and if it is unacceptable then the boundary is wrong."},
+  {"title": "Retrying without a limit, backoff or idempotency",
+   "wrong": r"""for _ in range(5):
+    try: return call()
+    except Exception: continue""",
+   "right": r"""for attempt in range(3):
+    try: return call(timeout=1.5, idempotency_key=key)
+    except Timeout:
+        time.sleep((2 ** attempt) * 0.2 + random.uniform(0, 0.2))""",
+   "why": "An unbounded retry against a struggling dependency multiplies traffic and turns a slow service into an outage, and without idempotency it also duplicates the effect. Timeouts, a small retry budget with jitter, a breaker and an idempotency key are the four pieces that keep a failure local."},
+  {"title": "Deploying the fleet together",
+   "wrong": r"""# one pipeline, four services, one release
+deploy orders payments shipping notifications""",
+   "right": r"""# per service pipeline, expand and contract for the contract change
+deploy orders && deploy payments   # only what changed, independently""",
+   "why": "A single pipeline for several services gives you the coordination cost of a monolith and the failure modes of a distributed system. Independent deploys are the point of the split, and they only work when contracts are backward compatible and consumers tolerate change."},
+  {"title": "Shipping without a correlation id or a trace",
+   "wrong": r"""log.error('payment failed')      # no request id, no order id, no trace""",
+   "right": r"""log.error('payment failed', extra={'request_id': rid, 'order_id': oid})""",
+   "why": "Without a correlation id, one user's request is scattered across several services' logs with nothing tying it together, and an incident becomes archaeology. The id is cheap to add in the first service and expensive to retrofit across fifteen."},
+ ],
+ "interview": [
+  {"q": "What makes something a microservice, rather than just a small app?",
+   "a": "Independent deployability and data ownership: it can be deployed without coordinating with other services, and it owns its data so nobody else reads its tables. Size is a consequence rather than the definition. If two services must be released together, or share a database, they are one service with network calls inside it."},
+  {"q": "How do you decide where the boundaries go?",
+   "a": "By business capability and change cadence. Orders, payments, inventory and notifications are capabilities; controllers and repositories are layers, and splitting by layer produces services that change together. The tests are whether the service can own its tables outright, and whether its interface changes less often than its internals."},
+  {"q": "Synchronous or asynchronous communication?",
+   "a": "Per interaction. Reads a user is waiting for are synchronous, and the caller inherits the callee's availability. Side effects that can happen after the response, an email, a stock update, an analytics event, are events: the publisher moves on, and the system absorbs spikes at the cost of later, possibly out of order, processing."},
+  {"q": "How do you keep data consistent across services?",
+   "a": "You design it rather than relying on a transaction. A saga is a sequence of local transactions with compensating actions for the steps already done. The dual write problem is handled with an outbox: write the event in the same transaction as the data, publish from that table separately, and make consumers idempotent because delivery is at least once."},
+  {"q": "What is a distributed monolith and how do you recognise one?",
+   "a": "A system split into services that still has to be deployed together, or that shares a database, or that has a shared library forcing coordinated releases. You recognise it by the release process: if a change to one feature requires four deploys in one window, the split bought nothing and added the network."},
+  {"q": "What happens when a dependency slows down?",
+   "a": "Without protection, your threads fill with waiting calls and your service fails too, which is a cascading failure. The defences are timeouts, bounded retries with backoff and jitter, a circuit breaker to stop calling a failing dependency, bulkheads to isolate resources, and backpressure to refuse work early rather than queue it."},
+  {"q": "How do you debug a request that spans six services?",
+   "a": "A correlation id generated at the edge and passed through every call, structured logs that carry it, and distributed tracing that records each span with its parent. The trace shows which hop took the time and the id pulls the logs for that request out of every service. Without the id, the other two are much harder to use."},
+  {"q": "How do you change a contract without a coordinated release?",
+   "a": "Expand and contract: add the new field in a backward compatible way, have consumers adopt it while tolerating the old shape, then remove the old field in a later release. Consumers ignore unknown fields and treat new fields as optional, and a contract test in CI checks the previous consumer schema against the new producer output."},
+  {"q": "When would you tell a team not to use microservices?",
+   "a": "When one team owns the system, the domain boundaries are still moving, or there is no platform capability to run and observe a fleet. A modular monolith gives most of the design benefit with none of the operational cost, and it can be split later when the coordination cost of a single release actually exceeds the cost of the network."},
+  {"q": "What is the migration path from a monolith?",
+   "a": "Keep the monolith, enforce module boundaries inside it, then extract one capability at a time behind a facade that routes some traffic to the new service, which is the strangler fig. Start with the capability that has the clearest boundary and the most independent change cadence, and accept that the monolith will keep the rest for a long time."},
+ ],
+ "practice": [
+  {"task": "Take a small monolith with three modules and write down the boundaries you would extract first, with the data each would own and the interface it would publish. Do not write code yet.",
+   "good": "Each proposed service owns its tables outright, its interface is small and stable, and you can name the change that would force a coordinated release if you got it wrong."},
+  {"task": "Build two services that talk over HTTP with a timeout, a bounded retry with jitter, an idempotency key and a correlation id in the logs. Break one of them on purpose and observe what the other does.",
+   "good": "The caller fails fast rather than hanging, a duplicate request does not duplicate the effect, and one grep on the correlation id pulls the whole request out of both services' logs."},
+  {"task": "Implement the outbox pattern for one event: write the row in the same transaction as the data, publish from a separate loop, and make the consumer deduplicate on the event id.",
+   "good": "Killing the process between the write and the publish loses nothing, a duplicate delivery changes nothing, and a reconciliation query finds any order that never got its event."},
+ ],
+ "next": [
+  ["RAML", "raml"],
+  ["API design", "api-design"],
+  ["GraphQL", "graphql"],
  ],
 }
 
-PAGE["worked"] = [
- {"title": "The retry that took the service down",
-  "problem": "Payments starts timing out for about 30 percent of calls. Checkout retries three times on timeout. Within two minutes payments is at 100 percent failure and the whole site is down. Payments itself is only slightly degraded.",
-  "steps": [
-   {"text": "Read the load on the callee before the code, because a retry storm is visible as a request multiplier.",
-    "code": r"""# requests to payments per second, and the calls checkout makes
-# 09:41  payments 900 rps    checkout outbound 900 rps
-# 09:42  payments 2,700 rps  checkout outbound 2,700 rps   <- 3x in one minute""",
-    "lang": "bash"},
-   {"text": "Find the timeout and the retry policy together, because a timeout longer than the caller's budget is the cause.",
-    "code": r"""# checkout client
-timeout: 30s
-retries: 3
-# the user's request budget is 800ms, so the first timeout already spent 37x the budget""",
-    "lang": "bash"},
-   {"text": "Fix the numbers: a timeout inside the budget, a bounded retry with jitter, and a retry budget.",
-    "code": r"""timeout: 250ms
-retries: 2
-backoff: exponential with jitter, max 400ms
-retry_budget: stop retrying when the callee error rate is above 20% over 30s""",
-    "lang": "bash"},
-   {"text": "Add the breaker so a failing dependency becomes a fast failure rather than a queue of waiters.",
-    "code": r"""breaker := gobreaker.NewCircuitBreaker(gobreaker.Settings{
-    Name: "payments", Timeout: 30 * time.Second,
-    ReadyToTrip: func(c gobreaker.Counts) bool { return c.ConsecutiveFailures > 5 },
-})""",
-    "lang": "go"},
-   {"text": "Verify under the same failure: inject 30 percent timeouts and watch the load on payments stay flat.",
-    "code": r"""# before: 30% timeouts -> payments at 2,700 rps -> 100% failure in 2 minutes
-# after:  30% timeouts -> payments at 900 rps -> 30% failure, site degraded but up""",
-    "lang": "bash"}],
-  "final": "A retry storm traced to a timeout longer than the request budget, fixed with four numbers and a breaker, and verified by injecting the same failure."},
- {"title": "The checkout that charged twice",
-  "problem": "A customer is charged twice for one order. The saga that creates the order compensates by refunding when the order step fails, but the refund never happened, and the second charge came from a retry of the first step.",
-  "steps": [
-   {"text": "Read the saga's own record, which is the only place the sequence exists.",
-    "code": r"""SELECT saga_id, step, status, updated_at FROM saga_steps
-WHERE saga_id = 's-4471' ORDER BY updated_at;
-# reserve_stock  done     09:41:02
-# charge_card    started  09:41:03
-# charge_card    started  09:41:04     <- the retry, with a new attempt id
-# create_order   failed   09:41:05""",
-    "lang": "bash"},
-   {"text": "Find why the retry charged again: the charge call was not idempotent.",
-    "code": r"""POST /payments/charge  {"order":"o-1201","amount":4999}   # no idempotency key
-# the gateway saw two distinct requests and charged twice, correctly""",
-    "lang": "bash"},
-   {"text": "Make the step idempotent with a key the payment gateway understands, and store the key before the call.",
-    "code": r"""INSERT INTO saga_steps (saga_id, step, status, idempotency_key)
-VALUES ('s-4471','charge_card','started','s-4471-charge')
-ON CONFLICT DO NOTHING;
-
-POST /payments/charge
-Idempotency-Key: s-4471-charge
-{"order":"o-1201","amount":4999}""",
-    "lang": "bash"},
-   {"text": "Fix the compensation path, which failed silently because it was fire and forget.",
-    "code": r"""# compensate in reverse, persist each attempt, and alert on a compensation that fails
-UPDATE saga_steps SET status='compensating' WHERE saga_id='s-4471' AND step='charge_card';
-# retry the refund with its own idempotency key: s-4471-refund""",
-    "lang": "bash"},
-   {"text": "Verify with a fault injection: fail create_order ten times and check the ledger has one charge and one refund.",
-    "code": r"""SELECT count(*) FILTER (WHERE type='charge') AS charges,
-       count(*) FILTER (WHERE type='refund') AS refunds
-FROM ledger WHERE saga_id='s-4471';
-# charges 1, refunds 1     <- ten failures, one charge, one refund""",
-    "lang": "sql"}],
-  "final": "A duplicate charge explained by a non-idempotent step, fixed with a key stored before the call, and a compensation path that is retried and alerted instead of hoped for."},
- {"title": "The deploy that broke a consumer nobody listed",
-  "problem": "Orders ships a change that renames a field on the order-created event. The orders tests pass, the deploy is clean, and two days later the fulfilment queue is full of orders that were never picked. The consumer was never in the service catalogue.",
-  "steps": [
-   {"text": "Find who actually reads the topic, from the broker rather than from the docs.",
-    "code": r"""# every consumer group with a committed offset on this topic
-kafka-consumer-groups --bootstrap-server broker:9092 --list \
-  | while read g; do kafka-consumer-groups --bootstrap-server broker:9092 \
-      --describe --group "$g" | grep -q order-created && echo "$g"; done
-# fulfilment-picker, billing-sync, search-indexer    <- the third one is not in the catalogue""",
-    "lang": "bash"},
-   {"text": "Read what the consumer does with a field it does not recognise, because most deserialisers drop it silently.",
-    "code": r"""// search-indexer: struct tags make a missing field an empty string, not an error
-type OrderCreated struct {
-    OrderID  string `json:"order_id"`
-    Customer string `json:"customer_ref"` // renamed upstream to customer_id
-}
-// no error, no log, an index of empty customer references""",
-    "lang": "go"},
-   {"text": "Stop the bleed first: replay is the recovery, so make sure the old events are still there.",
-    "code": r"""# retention on the topic has to outlive the break, or replay is not a recovery plan
-kafka-configs --bootstrap-server broker:9092 --describe --entity-type topics \
-  --entity-name order-created
-# retention.ms 604800000   seven days, and the break was found on day two""",
-    "lang": "bash"},
-   {"text": "Ship the compatible version: write both field names for one release, then remove the old one after the consumer moves.",
-    "code": r"""type OrderCreated struct {
-    OrderID    string `json:"order_id"`
-    CustomerID string `json:"customer_id"`
-    Customer   string `json:"customer_ref,omitempty"` // kept for one release
-}
-// and a schema check in CI that fails on a removed field, not only on a changed type""",
-    "lang": "go"},
-   {"text": "Prove it: replay a day of events into a staging consumer and count the records the old and new consumers read.",
-    "code": r"""# both versions read the replayed topic, and the counts must match
-# v1 consumer records=184,203  v2 consumer records=184,203  dropped=0""",
-    "lang": "bash"}],
-  "final": "An undocumented consumer found from the broker's own consumer groups, a silent field drop made loud by a compatibility check in CI, and a recovery that depended on retention being longer than the time it took to notice."},
- {"title": "One slow dependency held every request",
-  "problem": "The product page calls five services and normally answers in 200ms. One afternoon it answers in 2.8 seconds for everything, including pages that do not use the slow service. The slow service is a recommendations call that has gone from 40ms to 900ms.",
-  "steps": [
-   {"text": "Read the latency by endpoint and by dependency, because one shared pool makes every caller look slow.",
-    "code": r"""# p99 by downstream call, one minute buckets
-# recommendations  900ms   <- the slow one
-# pricing           35ms
-# inventory         28ms
-# page p99         2,800ms   <- and it fails on calls that never touch recommendations""",
-    "lang": "bash"},
-   {"text": "Find the shared resource: every dependency is drawing from the same fixed pool of workers.",
-    "code": r"""# one HTTP client, one pool, five dependencies
-client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 200}}
-// recommendations holding 200 connections starves pricing and inventory""",
-    "lang": "go"},
-   {"text": "Give each dependency its own budget, so one cannot take the connections the others need.",
-    "code": r"""recs := newClient(40, 300*time.Millisecond)   // small pool, short timeout
-price := newClient(80, 150*time.Millisecond)
-inv := newClient(80, 150*time.Millisecond)
-// a slow recommendations call now degrades one block of the page, not the page""",
-    "lang": "go"},
-   {"text": "Make the page treat the optional block as optional, with a deadline of its own.",
-    "code": r"""ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
-defer cancel()
-recs, err := recsClient.Get(ctx, id)   // on error: render the page without the block""",
-    "lang": "go"},
-   {"text": "Verify by injecting the same 900ms on recommendations and reading the page latency again.",
-    "code": r"""# before: recommendations 900ms -> page p99 2,800ms, all blocks slow
-# after:  recommendations 900ms -> page p99 320ms, recommendations block absent
-# and pricing and inventory stay at their own 30ms""",
-    "lang": "bash"}],
-  "final": "A shared connection pool turned one slow dependency into a slow page, fixed with a pool, timeout and deadline per dependency, and the optional block allowed to disappear rather than hold the page."},
-]
-
-PAGE["mistakes"] = [
- {"title": "Splitting services before the data boundary exists",
-  "wrong": r"""# three services, one shared database, everyone writes to orders
-order-service, payment-service, report-service -> all connect to the same orders table""",
-  "right": r"""# one owner per table, everyone else calls or subscribes
-order-service owns orders; payment-service owns payments; report reads a projection""",
-  "why": "A shared database makes every schema change a cross team negotiation, so you have all the coupling of a monolith with all the network of services. It also means a bad query from one service can take down the database for all of them. You find it as migrations that need three teams in a room. Give each table exactly one writer, expose the data through an interface, and build a read model for the joins you lose."},
- {"title": "Retrying without a budget",
-  "wrong": r"""retries = 5
-while True:
-    try: return call()
-    except: continue""",
-  "right": r"""retries = 2, exponential backoff with jitter,
-and a budget: stop when the callee's error rate is above 20%""",
-  "why": "Every client retrying independently multiplies load on the one service that is already struggling, and the multiplication is invisible in each client's own code. The failure is a small degradation turning into an outage in two minutes. You find it as request rate to the callee spiking while user traffic is flat. Bound the retries, add jitter so clients do not synchronise, and stop retrying when the callee is broadly failing."},
- {"title": "A timeout longer than the caller's budget",
-  "wrong": r"""timeout: 30s
-# inside a request the user will abandon after 2 seconds""",
-  "right": r"""deadline propagated from the edge: 800ms total, 250ms per hop
-each service subtracts what it has used instead of starting a new timer""",
-  "why": "A timeout longer than the deadline above it means the caller waits for a result nobody will use, and the work continues after the user has gone. Under load those waiters become the outage, because they hold threads and connections for nothing. You find it as a service that is busy with work whose results are never read. Propagate the deadline and make each hop's timeout a fraction of what remains."},
- {"title": "A saga that only lives in memory",
-  "wrong": r"""def checkout():
-    stock = reserve()
-    charge = pay()
-    try:
-        create_order()
-    except:
-        refund(charge); release(stock)      # lost if the process dies""",
-  "right": r"""# persist each step and its outcome; a crash leaves a saga to resume
-INSERT INTO saga_steps (saga_id, step, status) VALUES (...);
-# a reconciler picks up sagas stuck in started""",
-  "why": "A process that dies mid-saga leaves a charged card and no order, and nothing knows it happened. The compensation has to be driven by persisted state, not by the control flow of a function that no longer exists. You find it as a customer complaint about a charge with no order. Persist the state machine, make every step idempotent, and run a reconciler over sagas that have been in flight too long."},
- {"title": "Breaking a contract with a clean deploy",
-  "wrong": r"""# v1 returned {"total": 4999}
-# the new deploy returns {"total": {"amount": 4999, "currency": "INR"}}""",
-  "right": r"""# add a field, keep the old one, run both versions during a migration
-{"total": 4999, "total_detail": {"amount": 4999, "currency": "INR"}}""",
-  "why": "The producer's tests pass, the deploy is green, and every consumer breaks at once because a field changed type. It is the most expensive kind of change because nothing fails until someone reads the field. You find it as a fleet wide 500 with one common dependency. Treat the interface as public: additive changes only, a new version for anything else, contract tests in the producer's CI, and a schema registry for events."},
-]
-
-PAGE["interview"] = [
- {"q": "How do you decide where a service boundary goes?",
-  "a": "Around a business capability that changes together and can own its data, not around a technical layer. The test is organisational and data driven: can one team deploy it without coordinating, and does it own the tables nobody else writes? If two services write the same table they are one service with a network in the middle. If the boundary is a layer, like a service per tier, you have taken a monolith and added latency."},
- {"q": "What do you lose when you split a monolith?",
-  "a": "Transactions, joins, and stack traces. A local transaction becomes a saga with compensations, a join becomes two calls and a merge or a read model built from events, and a stack trace becomes a trace id you have to propagate. You also take on network latency and partial failure, and every developer needs a way to run the system locally. Those are the costs to weigh against independent deploys and independent scaling."},
- {"q": "Why is a retry dangerous, and how do you make one safe?",
-  "a": "Because it multiplies load exactly when the callee is failing, and clients that retry independently multiply together. Make it safe by retrying only idempotent operations, bounding the attempts, backing off exponentially with jitter so clients do not synchronise, and adding a budget that stops retrying when the callee's error rate is high. Without the budget, every client decides on its own to keep trying and nothing sheds load."},
- {"q": "What is the difference between a timeout, a circuit breaker and a bulkhead?",
-  "a": "A timeout bounds how long you wait for one call. A circuit breaker stops calling a dependency after repeated failures, turning a slow dependency into a fast failure and giving it room to recover. A bulkhead isolates the resources for one dependency so it cannot exhaust the pool that other calls need. All three keep a failure local instead of letting it spread through the caller."},
- {"q": "How do you handle a transaction across two services?",
-  "a": "You do not have one. You run a saga: a sequence of local transactions with a compensating action for each step that must be undone, with the state machine persisted so a crash can resume it. The compensation is a new business action rather than a rollback, and it can fail, so it needs retries and an alert. Orchestration keeps the flow in one place and is easier to debug; choreography spreads it across events and is harder to see."},
- {"q": "Synchronous or asynchronous call?",
-  "a": "If the caller needs the value to continue or the user is waiting, call it synchronously with a deadline inside the caller's budget. If the caller only needs to know something happened, publish an event and let consumers react, with a status the user can follow. Synchronous couples availability; asynchronous couples you to eventual consistency and to handling a state you cannot see."},
- {"q": "How do you debug a request across five services?",
-  "a": "With a trace id created at the edge, propagated on every call and every message, and logged with every line. The trace shows each span with its parent, so the slow hop is a bar in a waterfall rather than a guess, and the logs can be joined to it. The failure to look for first is a trace that stops at a boundary, which means an uninstrumented client or a queue that did not carry the context."},
- {"q": "How do you deploy one service without breaking its consumers?",
-  "a": "Treat the interface as public. Add fields rather than changing them, keep the old field until consumers are gone, use a version for anything that cannot be additive, publish a schema for events and validate it in CI, and run contract tests from the consumer's side. During a migration, run both versions and watch the error rate by producer and consumer version, because that is where skew shows up."},
- {"q": "When would you not use microservices?",
-  "a": "When one team owns the system, when the deploy is not the bottleneck, and when the data is deeply relational in a way that would become a dozen chatty calls. A modular monolith with enforced module boundaries gets most of the design benefit with a real transaction and a real stack trace. The honest answer is that the boundary should follow the organisation, and a small organisation does not need many of them."},
- {"q": "Design a checkout flow across four services.",
-  "a": "The edge sets a deadline and creates a trace id. Pricing and inventory are called synchronously because the answer is needed, each with a timeout inside the budget and a breaker. The charge is a saga step with an idempotency key stored before the call. The order is created in the owning service and published as an event, with an outbox so the write and the publish cannot diverge. Every step persists its state, so a crash resumes rather than loses, and a reconciler alerts on sagas stuck in flight."},
-]
-
-PAGE["practice"] = [
- {"task": "Take a monolith with two modules and split one of them into a service, keeping the data boundary honest.",
-   "good": "One table with one writer, an interface for the data the other side needs, and a note on the join you lost and how you replaced it. A good answer says what got harder, not only what got better."},
- {"task": "Add a timeout, a bounded retry with jitter and a circuit breaker to one outbound call, then inject failures and measure the load on the callee.",
-   "good": "Callee request rate flat under injected failures, a fast fallback instead of a hang, and the breaker state visible in a metric. A good answer shows the before numbers, where the retry multiplied load."},
- {"task": "Implement a two step saga with a compensating action, kill the process between the steps, and prove the reconciler finishes it.",
-   "good": "Persisted step state, an idempotency key stored before each call, a reconciler that resumes a stuck saga, and a ledger that ends with exactly one charge and one compensation."},
-]
-
-PAGE["next"] = [
- ("microservices.io, pattern catalogue", "https://microservices.io/patterns/index.html"),
- ("Google SRE book, handling overload", "https://sre.google/sre-book/handling-overload/"),
- ("AWS, saga pattern", "https://docs.aws.amazon.com/prescriptive-guidance/latest/modernization-data-persistence/saga-pattern.html"),
- ("OpenTelemetry, context propagation", "https://opentelemetry.io/docs/concepts/context-propagation/"),
-]
-
 COMPANY = [
- {"title": "A team of nine splitting a checkout monolith",
-  "context": "Nine engineers own a checkout flow that has grown inside one Rails application: orders, payments, inventory and pricing, one database, one deploy every Tuesday. Deploys now need three approvals and a two hour window, and the payments integration is rewritten every quarter. They split payments and inventory into services first, because those are the two that change on their own schedule and the two that page most often.",
+ {"title": "A retail platform splitting its checkout",
+  "context": "A retailer with one Rails application and forty engineers wants checkout to ship independently, because every checkout change currently waits for a weekly release of everything else.",
   "flow": [
-   {"step": "Start with the data boundary, not the code: name the tables each new service will own and freeze writes from everywhere else.",
-    "code": r"""# payments: payments, refunds, payment_events        (owner: payment-service)
-# inventory: stock_levels, reservations              (owner: inventory-service)
-# orders: orders, order_lines                        (owner: order-service, unchanged)
-# and a rule in CI: no service connects to another service's database""",
-    "lang": "bash"},
-   {"step": "Every call gets a deadline from the edge, a timeout per hop, and a breaker in front of it.",
-    "code": r"""ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-resp, err := breaker.Execute(func() (interface{}, error) { return inv.Reserve(ctx, req) })""",
-    "lang": "go"},
-   {"step": "The charge becomes a saga step with an idempotency key stored before the call, and the compensation is a refund with its own key.",
-    "code": r"""INSERT INTO saga_steps (saga_id, step, status, idempotency_key)
-VALUES ('s-4471','charge_card','started','s-4471-charge') ON CONFLICT DO NOTHING;
-POST /payments/charge  Idempotency-Key: s-4471-charge""",
-    "lang": "bash"},
-   {"step": "The order write and the event publish go through an outbox, so a crash cannot leave one without the other.",
-    "code": r"""BEGIN;
-INSERT INTO orders (...) VALUES (...);
-INSERT INTO outbox (type, payload) VALUES ('order.created', $1);
-COMMIT;
-# a relay reads the outbox and publishes, at least once, with the event id as the dedupe key""",
-    "lang": "sql"},
-   {"step": "Trace ids from the edge, one dashboard per service, and one page per dependency failure mode rather than per service.",
-    "code": r"""traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
-# dashboards: p99 by route, breaker state per dependency, saga age, outbox lag""",
-    "lang": "bash"},
-  ],
+   "Checkout is extracted behind a facade while the rest of the monolith stays",
+   "The new service owns orders and order lines, and publishes order events",
+   "Payments stay in the monolith until the boundary proves stable",
+   "The facade routes checkout traffic to the new service and everything else to the monolith"],
   "failures": [
-   {"what": "Payments went to 100 percent failure for four minutes during a routine inventory deploy",
-    "why": "Checkout called inventory with a 30 second timeout and three retries inside an 800ms user budget. When inventory returned slowly during the deploy, every checkout thread waited on it, the pool filled, and payments calls queued behind inventory calls in the same pool.",
-    "fix": "Deadlines propagated from the edge, a 250ms per hop timeout, two retries with jitter and a budget, a breaker in front of inventory, and a separate connection pool per dependency so one slow service cannot starve another."},
-   {"what": "A customer was charged twice and no order existed",
-    "why": "The saga ran in memory inside the request. The process restarted mid-saga after the charge, so the compensation never ran and nothing recorded that a charge had happened.",
-    "fix": "Saga state persisted per step with an idempotency key written before the external call, a reconciler over sagas stuck for more than ten minutes, and an alert on any compensation that fails."},
-   {"what": "A clean deploy of pricing broke the order page for every user",
-    "why": "Pricing changed a field from a number to an object. Its own tests passed and its consumers were not in its CI, so the change reached production and every order page rendered an error.",
-    "fix": "Additive changes only, contract tests in the producer's pipeline that run the consumer's expectations, and a two version window for anything that cannot be additive, with error rate tracked by producer and consumer version."},
+   {"what": "Checkout latency doubled after the extraction.",
+    "why": "The new service made one call per line item to inventory and one per option to shipping, all sequential.",
+    "fix": "Added batch endpoints, ran the independent calls concurrently, and put a budget on the whole page rather than a timeout on each call."},
+   {"what": "Some orders were created without a corresponding payment record.",
+    "why": "The service wrote the order and then published an event, and a crash between the two lost the event with no compensation.",
+    "fix": "Moved to an outbox written in the same transaction, published from a separate loop, and added a reconciliation query for orders without a payment after ten minutes."},
+   {"what": "A single release window was still needed for checkout and the monolith.",
+    "why": "Both read the same orders table, so a schema change in one broke the other.",
+    "fix": "Gave the service its own schema and replaced the shared reads with a published API and a projected copy, which removed the coordinated deploy."},
   ],
-  "question": "Which of those three would a data boundary rule have caught at review time, and which needs a test in the producer's pipeline instead?",
- },
- {"title": "Two people who kept the monolith",
-  "context": "Two engineers run a booking product: one Rails application, one Postgres, about 120 requests a second at peak. They read about microservices, tried a proof of concept with three services, and went back. The decision was not a failure of nerve: with two people, the network was more work than the boundaries were worth. Their work is keeping the modular structure honest so the option stays open.",
+  "question": "What is still shared between the service and the monolith, and what would it take to remove it?"},
+ {"title": "A fintech's payments platform",
+  "context": "A payments company runs about twenty services on Kubernetes, with a team per capability, and processes a few thousand transactions a second at peak.",
   "flow": [
-   {"step": "Modules with explicit interfaces inside one process, and a rule that a module talks to another through its public interface only.",
-    "code": r"""app/domains/booking/       # public: Booking.create, Booking.cancel
-app/domains/payments/      # public: Payments.charge, Payments.refund
-# no cross domain ActiveRecord calls; a linter enforces the boundary""",
-    "lang": "bash"},
-   {"step": "One database, but each table has a single owning module, which is the boundary that would survive a split later.",
-    "code": r"""# a check in CI: every table is touched by exactly one domain directory
-grep -rl "FROM payments" app/domains | sort -u   # must be payments only""",
-    "lang": "bash"},
-   {"step": "The expensive operations are already asynchronous, so the later split is a move rather than a rewrite.",
-    "code": r"""# a jobs table and a worker, with an idempotency key per job
-INSERT INTO jobs (id, type, payload, idempotency_key) VALUES (...);
-# the same shape a queue consumer would have, without the broker""",
-    "lang": "sql"},
-   {"step": "Observability is already per domain: request timing and error rate tagged by domain, so a future service has a dashboard from day one.",
-    "code": r"""# metrics: request_duration{domain="booking"}, errors_total{domain="payments"}""",
-    "lang": "bash"},
-   {"step": "The deploy stays one artefact, but it is fast and boring, because that was the actual problem to solve.",
-    "code": r"""# deploy: 4 minutes, no window, on every merge to main
-# the metric that matters: deploys per week, not services per diagram""",
-    "lang": "bash"},
-  ],
+   "An API gateway terminates TLS, authenticates and routes to the owning service",
+   "Services publish domain events through a broker and consume them asynchronously",
+   "Each service owns its database and applies its own migrations during deploy",
+   "Dashboards and traces are per service, with one correlation id across the request"],
   "failures": [
-   {"what": "The three service proof of concept was abandoned after six weeks",
-    "why": "Each service needed its own deploy pipeline, its own logging, its own local setup and its own alerting. With two engineers, the operational surface tripled while the deploy problem it was meant to solve was already fixed by making the monolith deploy fast.",
-    "fix": "The modules were kept with enforced boundaries and per domain metrics, so a future split is a move of a directory and its tables rather than a rewrite of the domain logic."},
-   {"what": "A cross domain query crept back in and coupled two modules",
-    "why": "A report joined booking and payments tables directly. It was faster to write and it worked, and it made the payments schema change a two module change for the next year.",
-    "fix": "The report moved to a read model built from the same events the modules already published, and a CI check now fails on a cross domain table reference."},
-   {"what": "A slow payments call blocked the booking request",
-    "why": "The call was synchronous inside the request, with no timeout, so a slow payment gateway held web workers until the queue was full.",
-    "fix": "The call moved to a job with an idempotency key and a status the user can follow, which is the same shape a service boundary would have required anyway."},
+   {"what": "A provider slowdown caused a platform wide outage within two minutes.",
+    "why": "Every caller retried three times with no backoff, so the provider received nine times normal traffic and every thread pool filled.",
+    "fix": "Added timeouts, jittered backoff, a circuit breaker per provider, and bulkheads so one provider could not consume the whole thread pool."},
+   {"what": "Two services disagreed about a transaction's status for several hours.",
+    "why": "One wrote to its database and published an event separately, and a timeout between the two left the event unpublished.",
+    "fix": "Outbox pattern on the producer, idempotent consumer keyed on the event id, and a reconciliation job that compared status across services hourly."},
+   {"what": "Incident response took hours because nobody could assemble one request's history.",
+    "why": "Logs had no correlation id and tracing covered only three of the twenty services.",
+    "fix": "Generated the id at the gateway, propagated it in every client, and required tracing instrumentation as part of the service template so new services could not ship without it."},
   ],
-  "question": "With two engineers and a working monolith, what would have to change before splitting a service was worth the operational cost?",
- },
+  "question": "Which of these services could be deleted tomorrow, and which would take the platform with them?"},
 ]
 
 PROJECTS = [
- {"title": "Split one module into a service, honestly",
-  "brief": "Take a monolith with a clear module, move it into its own service with its own tables, and keep a list of everything that got harder. The list is the deliverable as much as the service.",
-  "time": "Two weekends",
-  "stack": "Any monolith, one new service, a database per service, OpenTelemetry",
-  "steps": [
-   {"text": "Name the tables the service will own and stop every other writer before writing any service code.",
-    "code": r"""# inventory owns stock_levels and reservations
-# freeze writes from the monolith with a view or a revoked grant, and log attempts"""},
-   {"text": "Expose the operations the monolith needs, with deadlines in the signature.",
-    "code": r"""Reserve(ctx context.Context, sku string, qty int) (Reservation, error)
-# the caller's deadline is passed in, not invented inside"""},
-   {"text": "Add the timeout, the retry with jitter and the breaker on the monolith side before you turn the call on.",
-    "code": r"""ctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
-resp, err := breaker.Execute(func() (interface{}, error) { return inv.Reserve(ctx, sku, qty) })"""},
-   {"text": "Replace the join you lost with a read model built from events, not with a call per row.",
-    "code": r"""CREATE TABLE stock_summary (sku text PRIMARY KEY, available int);
--- kept current by a consumer of stock.changed events"""},
-   {"text": "Write the list: what got slower, what got harder to debug, what needs a runbook now.",
-    "code": r"""# example: order page p99 +12ms, two dashboards instead of one,
-# one new failure mode (inventory down -> degraded reservation), one runbook"""}],
-  "done": ["One table set with a single writer, verified by a check in CI.",
-           "A deadline propagated from the edge through the new call.",
-           "The lost join replaced by a read model, with its lag measured.",
-           "A written list of what got worse, with numbers where possible."],
-  "learn": "That a split is a data and operations change more than a code change, and that the honest cost list is what makes the next decision better."},
- {"title": "Survive a 30 percent dependency failure",
-  "brief": "Take a service that calls a dependency, inject 30 percent timeouts and 5 second latency, and get it to stay up with a bounded failure instead of collapsing.",
-  "time": "A weekend",
-  "stack": "Two small services, toxiproxy or a fault injecting proxy, a load generator, Go or Node",
-  "steps": [
-   {"text": "Measure the baseline and the collapse first, so the fix has a control.",
-    "code": r"""# baseline: p99 210ms, 0 errors
-# with 30% timeouts and no timeout configured: pool exhausted in 90s, 100% errors"""},
-   {"text": "Add a timeout inside the request budget and a bounded retry with jitter.",
-    "code": r"""timeout 250ms, retries 2, backoff 100ms * 2^n with jitter"""},
-   {"text": "Add a breaker and a fallback that returns a degraded but correct answer.",
-    "code": r"""breaker: 5 consecutive failures -> open for 30s -> half-open trial
-fallback: cached price with a staleness flag, not an error page"""},
-   {"text": "Separate the connection pool for that dependency, so it cannot starve the rest.",
-    "code": r"""pool_dependency_max: 20   # of 100 total connections
-pool_other_max: 40"""},
-   {"text": "Re-run the injection and read the numbers that matter: callee load, error rate, p99, breaker state.",
-    "code": r"""# after: callee load flat at 1.3x baseline (not 3x), 30% of requests degraded,
-# p99 420ms, 0 pool exhaustion events, breaker open 4 times"""}],
-  "done": ["The service stays up under the same injection, with a bounded degraded response.",
-           "Callee load stays near baseline instead of multiplying by the retry count.",
-           "Breaker state and fallback rate visible as metrics.",
-           "The before numbers recorded, so the improvement is a measurement."],
-  "learn": "That resilience is four specific numbers and a fallback, and that the callee's load is the number that proves a retry policy is safe."},
- {"title": "A saga that survives a kill",
-  "brief": "Implement a two or three step saga with compensations, persist every step, and kill the process between steps. A reconciler must finish the job and the ledger must end balanced.",
-  "time": "A weekend",
-  "stack": "Any language, Postgres, two fake services you can fail on demand",
-  "steps": [
-   {"text": "Persist the saga and each step with an idempotency key before the external call.",
-    "code": r"""INSERT INTO saga_steps (saga_id, step, status, idempotency_key)
-VALUES ('s-1','charge','started','s-1-charge') ON CONFLICT DO NOTHING;"""},
-   {"text": "Make every step idempotent on the receiving side, and prove it by calling twice.",
-    "code": r"""# the fake payment service returns the same charge for the same key"""},
-   {"text": "Kill the process after the charge and before the order, then run the reconciler.",
-    "code": r"""kill -9 <pid>
-# reconciler: SELECT * FROM saga_steps WHERE status <> 'done' AND updated_at < now() - interval '1 minute'"""},
-   {"text": "Check the ledger: exactly one charge and, if the saga failed, exactly one refund.",
-    "code": r"""SELECT type, count(*) FROM ledger WHERE saga_id='s-1' GROUP BY type;
-# charge 1, refund 1"""},
-   {"text": "Add the alert on a compensation that fails, because that is a customer with money missing.",
-    "code": r"""# alert: saga_compensation_failed > 0 for 5 minutes"""}],
-  "done": ["A killed process leaves a saga that the reconciler finishes.",
-           "Every step is idempotent, proven by calling it twice.",
-           "The ledger balances after a forced failure.",
-           "An alert exists for a failed compensation, with a runbook next to it."],
-  "learn": "That a distributed transaction is a persisted state machine with idempotent steps, and that the reconciler is the part that makes it survivable."},
+ {"title": "Two services with a guarded call",
+  "brief": "Two small services over HTTP with a timeout, bounded retries with jitter, an idempotency key and a correlation id, then break one and watch the other.",
+  "time": "",
+  "stack": "HTTP clients, timeouts, retries, idempotency, logging",
+  "steps": ["Build the two services and a client with a timeout",
+            "Add bounded retries with exponential backoff and jitter",
+            "Send an idempotency key and deduplicate on the server",
+            "Propagate a correlation id and grep it across both logs"],
+  "done": ["The caller fails fast when the dependency hangs",
+           "A duplicate request does not duplicate the effect",
+           "One request is reassemblable from both services' logs"],
+  "learn": ""},
+ {"title": "An outbox and an idempotent consumer",
+  "brief": "Publish one event reliably: write it in the same transaction as the data, publish from a separate loop, and deduplicate on the consumer.",
+  "time": "",
+  "stack": "transactions, outbox table, at least once delivery",
+  "steps": ["Write the domain row and the outbox row in one transaction",
+            "Drain the outbox in a separate process and mark rows sent",
+            "Consume with deduplication on the event id",
+            "Add a reconciliation query for missing effects"],
+  "done": ["Killing the process between write and publish loses nothing",
+           "A duplicate delivery changes nothing",
+           "Reconciliation finds any gap"],
+  "learn": ""},
+ {"title": "A trace across three services",
+  "brief": "Add a correlation id and spans to three services, then find which hop is slow in a request that touches all three.",
+  "time": "",
+  "stack": "correlation ids, structured logs, tracing",
+  "steps": ["Generate the id at the entry point and pass it in every call",
+            "Log it with each structured log line",
+            "Record a span per call with the parent id",
+            "Read one trace and name the slow hop"],
+  "done": ["A single request is traceable end to end",
+           "The slow hop is visible without guessing",
+           "The id appears in every service's logs for that request"],
+  "learn": ""},
 ]
 
 INTERVIEW_KINDS = [
- "fundamentals", "fundamentals", "fundamentals", "practical", "practical",
- "debugging", "debugging", "debugging", "system design", "system design",
+ "fundamentals", "system design", "fundamentals", "system design", "debugging",
+ "debugging", "debugging", "practical", "system design", "practical",
 ]
 
-DIAGRAMS = {"concept": {
- "A service boundary is a data boundary": {
-  "svg": chain([
-   {"t": "Client request", "s": "one call at the edge, with a deadline and a trace id", "f": "fails here: the deadline is longer than the user's patience, so work continues after they leave"},
-   {"t": "Order service", "s": "owns orders, and asks for what it does not own", "f": "fails here: it reads another service's table directly, and the boundary is gone"},
-   {"t": "Customer service", "s": "owns customers and answers one question", "f": "fails here: the call has no timeout, so a slow answer holds the request open"},
-   {"t": "Payment service", "s": "owns payments, idempotent on a key", "f": "fails here: a retry without a key charges twice"},
-   {"t": "Read model", "s": "a projection built from events, replacing the join", "f": "fails here: the projection lags and the page shows stale totals"},
-   {"t": "Response", "s": "merged at the edge from three owners", "f": "fails here: one owner is down and the page fails instead of degrading"},
-  ]),
-  "caption": "One request across three owners, and the six places the boundary costs you.",
-  "steps": steps(
-   ("Client request", "arrives at the edge with a budget and a trace id that every hop will carry", "a deadline and a traceparent header", "a deadline longer than the user's patience means work continues after the tab closes, and the waiters become the outage under load"),
-   ("Order service", "owns the orders tables and asks other services for anything else", "a call to the owner, not a query against its tables", "a direct read of another service's table looks efficient and removes the boundary, because a schema change now breaks a service that does not own it"),
-   ("Customer service", "answers one question about one customer, quickly or not at all", "the name and tier for the order page", "without a timeout inside the caller's budget, one slow answer holds a request thread, and a pool of held threads is how a small slowdown becomes an outage"),
-   ("Payment service", "owns charges and refunds and is idempotent on a key the caller supplies", "a charge id, the same one for the same key", "a retry without an idempotency key is a second charge, and the customer sees it before anyone in engineering does"),
-   ("Read model", "holds the joined shape the page needs, kept current from events", "a row the page can read in one query", "the projection lags behind the source, so the page shows a total that is seconds or minutes old and nobody wrote down that it would"),
-   ("Response", "is merged at the edge from the answers of three owners", "one response to the user", "if a dependency is down and there is no fallback, the page fails completely, when it could have shown the order with a stale price"),
-  ),
+DIAGRAMS = {
+ "concept": {
+  "Communication: synchronous, asynchronous, and what a contract means": {
+   "svg": chain([
+    {"t": "Client", "s": "waits for an answer", "f": "no timeout, threads fill"},
+    {"t": "Service A", "s": "its own availability", "f": "calls B synchronously in the request"},
+    {"t": "Service B", "s": "slower under load", "f": "retries multiply the traffic"},
+    {"t": "Broker", "s": "events for side effects", "f": "side effects put on the critical path"},
+   ]),
+   "caption": "The call path is the availability path: whoever you call synchronously, you inherit.",
+   "steps": steps(
+    ("Call", "the client waits", "a request with a timeout", "no timeout, everything hangs"),
+    ("Propagate", "A calls B in the request", "an answer or an error", "chain of synchronous hops"),
+    ("Retry", "bounded, with jitter", "a second attempt", "unbounded retries amplify load"),
+    ("Decouple", "side effects to events", "a response without the email", "email sent before the response"),
+   ),
+  },
+  "Failure: timeouts, retries, circuit breakers and backpressure": {
+   "svg": chain([
+    {"t": "Slow dependency", "s": "latency rises", "f": "no timeout, threads block"},
+    {"t": "Retries", "s": "more traffic", "f": "no backoff, synchronised retries"},
+    {"t": "Breaker", "s": "stops calling", "f": "keeps calling, gives no recovery time"},
+    {"t": "Callers", "s": "fast error or degrade", "f": "queue grows until everything fails"},
+   ]),
+   "caption": "A failure becomes an outage when the system amplifies it instead of absorbing it.",
+   "steps": steps(
+    ("Detect", "latency or errors", "a slow call", "waiting forever"),
+    ("Bound", "timeout and retry budget", "one more attempt", "unbounded retries"),
+    ("Isolate", "breaker and bulkhead", "a fast failure", "shared pool exhausted"),
+    ("Degrade", "queue or refuse", "a user visible fallback", "silent collapse"),
+   ),
+  },
  },
- "Retries and the retry storm": {
-  "svg": chain([
-   {"t": "Caller", "s": "one outbound call with a deadline", "f": "fails here: the timeout is longer than the caller's own budget"},
-   {"t": "First attempt", "s": "times out, and the caller decides to retry", "f": "fails here: retrying a non idempotent call duplicates the effect"},
-   {"t": "Retry policy", "s": "count, backoff and jitter", "f": "fails here: three fixed retries with no jitter arrive in synchronised waves"},
-   {"t": "Callee under load", "s": "already degraded, now receiving a multiple of the traffic", "f": "fails here: the retries turn a slow service into a dead one"},
-   {"t": "Budget", "s": "stops retrying when the callee is broadly failing", "f": "fails here: no budget, so every client keeps trying and nothing sheds load"},
-   {"t": "Fallback", "s": "a degraded answer, fast, instead of a hang", "f": "fails here: no fallback, so the caller's threads stay parked until the pool is empty"},
-  ]),
-  "caption": "What a retry actually does to the service you are trying to help.",
-  "steps": steps(
-   ("Caller", "makes one outbound call with a deadline taken from its own budget", "a request with a timeout", "a 30 second timeout inside an 800ms request spends the user's whole patience on the first attempt and still fails"),
-   ("First attempt", "fails, usually on a timeout or a connection error", "an error the caller classifies as transient or not", "retrying a non idempotent operation charges twice or creates two orders, and the second one is a real business event"),
-   ("Retry policy", "decides how many times and how long to wait between attempts", "more requests, spread over time", "three retries with a fixed one second delay from every client produce synchronised waves that hit the callee together"),
-   ("Callee under load", "receives the multiplied traffic at the moment it is least able to serve it", "more concurrent requests than before the failure", "the retries are the reason a 30 percent failure becomes a 100 percent outage, and the client code looks correct in isolation"),
-   ("Budget", "tracks the callee's error rate and stops retrying when it is broadly failing", "fewer requests, and a faster failure for the user", "without a budget each client independently decides to keep trying, and the system as a whole has no way to shed load"),
-   ("Fallback", "returns a degraded but correct answer when the dependency is unavailable", "a response instead of a hang", "with no fallback the caller's threads wait, the pool empties, and unrelated requests fail because of a dependency they do not use"),
-  ),
- },
-}}
+ "company": {},
+}
 
 VIDEOS = {
- "A service boundary is a data boundary": {
-  "id": "la2q1vFA5q0", "title": "Database per Service Pattern in Microservices",
-  "channel": "Arpit Bhayani", "length": "20:09", "views": "26K",
-  "why": "Twenty minutes on why the data boundary is the real boundary, including the joins you lose and what replaces them. Small channel at 26K views, and it is the clearest argument for the rule this page opens with.",
+ "What a service is, and the four costs you take on": {
+  "id": "rv4LlmLmVWk",
+  "title": "Microservices explained - the What, Why and How?",
+  "channel": "TechWorld with Nana",
+  "length": "18:30",
+  "views": "1.2M",
+  "why": "The clearest long form explanation of what a service actually is and what you take on by splitting, including the operational side. Four years old and still the best single introduction in the pool.",
  },
- "What microservices cost, and when a monolith is right": {
-  "id": "sLD1gJ-m-B8", "title": "Everything about Microservices Explained in One Video",
-  "channel": "The Architecture Layer", "length": "13:42", "views": "27K",
-  "why": "Thirteen minutes on the whole trade: what a split buys, what it costs, and why a modular monolith is often the right answer for a small team. Recent and small at 27K views, and it is the only one here that argues the case against splitting.",
+ "Where to draw the boundary": {
+  "id": "lTAcCNbJ7KE",
+  "title": "What Are Microservices Really All About? (And When Not To Use It)",
+  "channel": "ByteByteGo",
+  "length": "4:45",
+  "views": "969.8K",
+  "why": "Five minutes that cover the boundary question and, unusually, the case against splitting. Worth watching before any design discussion, because it names the trade rather than selling the pattern.",
  },
- "Retries and the retry storm": {
-  "id": "ZjsWAbPMF0o", "title": "Retry Pattern in Microservices Explained | Spring Retry",
-  "channel": "CodeSnippet by Chetan", "length": "20:15", "views": "11K",
-  "why": "Twenty minutes implementing the retry pattern with backoff, which is where the parameters that cause a storm get chosen. It does not cover retry budgets, so read the section on this page for the part that stops the storm.",
+ "Communication: synchronous, asynchronous, and what a contract means": {
+  "id": "NdeTGlZ__Do",
+  "title": "Monolithic vs Microservice Architecture: Which To Use and When?",
+  "channel": "Alex Hyett",
+  "length": "10:42",
+  "views": "210.2K",
+  "why": "Frames the decision as a trade with real criteria rather than a fashion, which is the right way to think about the communication cost. It is not a tutorial on messaging, so pair it with the code here.",
  },
- "Timeouts, circuit breakers and bulkheads": {
-  "id": "rvKKj7JU92g", "title": "Circuit Breaker Pattern Explained: Timeouts, Retries and Fallbacks",
-  "channel": "System Design Lab", "length": "36:21", "views": "25K",
-  "why": "Thirty six minutes covering the three failure handling patterns together, with the state machine of a breaker drawn out. The longest and most complete of the options, and the only one that puts the timeout and the breaker in the same explanation.",
+ "Data: one owner per table, and consistency you design": {
+  "id": "CdBtNQZH8a4",
+  "title": "What are Microservices?",
+  "channel": "IBM Technology",
+  "length": "6:38",
+  "views": "302.3K",
+  "why": "A vendor explainer that is unusually clear on independent data and deployment, which is the part that makes consistency a design problem. Honest gap: no video in this pool covers sagas or the outbox pattern properly.",
  },
- "Sagas and compensating transactions": {
-  "id": "_UdAj1qbzs4", "title": "How to Implement the Saga Pattern in .NET",
-  "channel": "Milan Jovanović", "length": "15:26", "views": "22K",
-  "why": "Fifteen minutes building a saga with compensations in code, which makes the difference from a rollback concrete. It is .NET specific and the pattern is not, which its why-line should make clear to a reader.",
+ "Deployment, discovery and the gateway": {
+  "id": "lL_j7ilk7rc",
+  "title": "Microservices Explained in 5 Minutes",
+  "channel": "5 Minutes Tech",
+  "length": "5:16",
+  "views": "1.1M",
+  "why": "The fastest way to see the shape of a deployed system: services, a gateway, discovery, and a broker. Shallow by design, and useful as a diagram you can hold in your head.",
  },
- "Synchronous or asynchronous: choosing the call": {
-  "id": "KnoTjDjIsAI", "title": "Understanding event driven architecture",
-  "channel": "Google Cloud Tech", "length": "4:17", "views": "9.3K",
-  "why": "Four minutes on what changes when a call becomes an event, which is the decision this concept is about. Short and from a vendor, and it states the coupling trade off in one diagram.",
+ "Observability: logs, metrics and one trace across services": {
+  "id": "6-Wu178sOEE",
+  "title": "Microservices vs Monolithic Architecture",
+  "channel": "Drawing Boxes",
+  "length": "4:08",
+  "views": "53.8K",
+  "why": "Honest gap: nothing in this pool covers distributed tracing properly. This four minute comparison is here because it names the operational cost that observability exists to pay for, which is the reason to instrument at all.",
  },
- "Observability across services": {
-  "id": "XYvQHjWJJTE", "title": "Distributed Tracing in Microservices | System Design",
-  "channel": "ByteMonk", "length": "7:01", "views": "60K",
-  "why": "Seven minutes on trace ids, spans and propagation, which is the mechanism behind every cross service investigation. 60K views and the most direct explanation of why the id has to travel with the request.",
+ "Failure: timeouts, retries, circuit breakers and backpressure": {
+  "id": "3WqDbU_Xnu4",
+  "title": "What are Microservices?",
+  "channel": "Telusko",
+  "length": "9:06",
+  "views": "339.7K",
+  "why": "Covers the failure isolation idea at the level of a conversation, which is enough to see why a timeout and a breaker matter. It does not go into implementation, so the patterns here come from practice rather than the video.",
  },
- "Deploying independently without breaking contracts": {
-  "id": "a4KIBU9UgZ4", "title": "API Versioning Explained - Stop Breaking Your Clients",
-  "channel": "LearnThatStack", "length": "6:43", "views": "13K",
-  "why": "Seven minutes on additive versus breaking changes and when a version is the honest answer, which is the rule this concept is built on. Small channel at 13K views, and it is recent.",
+ "The migration path, and the honest alternative": {
+  "id": "7IFJb-uLEaI",
+  "title": "What are MicroServices? When & Why is it used? | Monolithic vs Microservices Architecture",
+  "channel": "Apna College",
+  "length": "9:14",
+  "views": "831K",
+  "why": "Explains the monolith to services transition with the reasoning intact, which is the part most videos skip. It is aimed at students, so the depth is conceptual rather than operational.",
  },
 }
