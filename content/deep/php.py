@@ -680,46 +680,21 @@ INTERVIEW_KINDS = [
  "system design", "debugging", "practical", "practical", "system design",
 ]
 
-DIAGRAMS = {"concept": {
- "How a request becomes code: nginx, PHP-FPM, and the lifecycle": {
-  "svg": chain([
-   {"t": "Browser", "s": "sends the request, keeps cookies, waits for bytes", "f": "fails here: the request never leaves because of a CSP or a mixed content block"},
-   {"t": "nginx", "s": "serves static files and forwards .php over FastCGI", "f": "fails here: client_max_body_size rejects a large POST with 413 before PHP sees it"},
-   {"t": "FastCGI socket and queue", "s": "holds requests until a worker is free", "f": "fails here: no free worker, so nginx returns 502 with Resource temporarily unavailable"},
-   {"t": "PHP-FPM worker", "s": "runs one request at a time, then becomes free", "f": "fails here: request_terminate_timeout kills it, and the user sees a 504"},
-   {"t": "opcache and autoloader", "s": "serve compiled bytecode and find classes on first use", "f": "fails here: a stale opcache serves old code, or a class is not in the map"},
-   {"t": "Your script", "s": "reads input, queries the database, writes a response", "f": "fails here: an uncaught exception or a fatal error, and the worker is recycled"},
-  ]),
-  "caption": "Six hops from a click to bytes, and the failure each one produces on the outside.",
-  "steps": steps(
-   ("Browser", "starts the request and holds the cookie that names a session", "an HTTP request with headers and a body", "a page that silently fails to load a script is usually a CSP header, not PHP: check the console before the server log"),
-   ("nginx", "decides whether this is a static file or something PHP must run", "a FastCGI request over a unix socket, with the script path and the parameters", "a body larger than client_max_body_size is rejected with 413 and PHP never runs, so the upload limit in php.ini looks irrelevant"),
-   ("The socket queue", "buffers connections when every worker is busy, which is the pool's backlog", "the next request, when a worker becomes free", "when the backlog fills, nginx returns 502 immediately: that is capacity, not a crash, and the pool status page proves it"),
-   ("PHP-FPM worker", "runs exactly one request, from include to output, with nothing kept afterwards", "the response body and headers back through FastCGI", "a request that exceeds request_terminate_timeout is killed mid write, so the user gets a truncated response or a 504"),
-   ("opcache and autoloader", "hand the worker compiled bytecode and resolve class names to files", "opcodes to execute, and a class definition per name", "with validate_timestamps off, new files on disk are invisible until FPM reloads: the deploy looks like a no-op"),
-   ("Your script", "does the actual work and decides the status code", "the response, or an exception that the handler turns into a 500", "an uncaught Throwable is logged and the worker is recycled, which is why a fatal error shows as a 500 with nothing in the access log but a 200 byte body"),
-  ),
+DIAGRAMS = {
+ "concept": {
+  'How a request becomes code: nginx, PHP-FPM, and the lifecycle': {
+   "svg": chain([{'t': 'Browser', 's': 'sends the request, keeps cookies, waits for bytes', 'f': 'fails here: the request never leaves because of a CSP or a mixed content block'}, {'t': 'nginx', 's': 'serves static files and forwards .php over FastCGI', 'f': 'fails here: client_max_body_size rejects a large POST with 413 before PHP sees it'}, {'t': 'FastCGI socket and queue', 's': 'holds requests until a worker is free', 'f': 'fails here: no free worker, so nginx returns 502 with Resource temporarily unavailable'}, {'t': 'PHP-FPM worker', 's': 'runs one request at a time, then becomes free', 'f': 'fails here: request_terminate_timeout kills it, and the user sees a 504'}, {'t': 'opcache and autoloader', 's': 'serve compiled bytecode and find classes on first use', 'f': 'fails here: a stale opcache serves old code, or a class is not in the map'}, {'t': 'Your script', 's': 'reads input, queries the database, writes a response', 'f': 'fails here: an uncaught exception or a fatal error, and the worker is recycled'}]),
+   "caption": 'Six hops from a click to bytes, and the failure each one produces on the outside.',
+   "steps": steps(('Browser', 'starts the request and holds the cookie that names a session', 'an HTTP request with headers and a body', 'a page that silently fails to load a script is usually a CSP header, not PHP: check the console before the server log'), ('nginx', 'decides whether this is a static file or something PHP must run', 'a FastCGI request over a unix socket, with the script path and the parameters', 'a body larger than client_max_body_size is rejected with 413 and PHP never runs, so the upload limit in php.ini looks irrelevant'), ('The socket queue', "buffers connections when every worker is busy, which is the pool's backlog", 'the next request, when a worker becomes free', 'when the backlog fills, nginx returns 502 immediately: that is capacity, not a crash, and the pool status page proves it'), ('PHP-FPM worker', 'runs exactly one request, from include to output, with nothing kept afterwards', 'the response body and headers back through FastCGI', 'a request that exceeds request_terminate_timeout is killed mid write, so the user gets a truncated response or a 504'), ('opcache and autoloader', 'hand the worker compiled bytecode and resolve class names to files', 'opcodes to execute, and a class definition per name', 'with validate_timestamps off, new files on disk are invisible until FPM reloads: the deploy looks like a no-op'), ('Your script', 'does the actual work and decides the status code', 'the response, or an exception that the handler turns into a 500', 'an uncaught Throwable is logged and the worker is recycled, which is why a fatal error shows as a 500 with nothing in the access log but a 200 byte body')),
+  },
+  'Sessions, cookies, and the file that serialises your users': {
+   "svg": chain([{'t': 'Login response', 's': 'sets a session cookie with an id, flags and an expiry', 'f': 'fails here: no HttpOnly or Secure flag, so a script or a plain HTTP hop leaks the id'}, {'t': 'Second request', 's': 'sends the cookie back, and PHP looks up the session', 'f': 'fails here: the id was fixed before login and never regenerated'}, {'t': 'Session file lock', 's': 'one request holds the file exclusively for its whole life', 'f': 'fails here: a slow endpoint blocks every other tab of the same user'}, {'t': 'Session data', 's': 'user id, cart, flash messages, read and written as an array', 'f': 'fails here: an object in the session fails to unserialise after a deploy changes the class'}, {'t': 'session_write_close', 's': 'releases the lock and flushes the data', 'f': 'fails here: nobody calls it, so the lock is held until the script ends'}, {'t': 'Logout or expiry', 's': 'destroys the data server side and expires the cookie', 'f': 'fails here: the cookie is cleared but the server side session still exists and is still valid'}]),
+   "caption": 'How one cookie becomes a lock on a file, and the six places a session goes wrong.',
+   "steps": steps(('Login response', 'creates an id, stores the session server side and sends the id in a cookie', 'Set-Cookie with HttpOnly, Secure and SameSite', 'without HttpOnly any XSS reads the cookie, and without Secure it travels over the first plain HTTP request'), ('Second request', 'presents the cookie and PHP loads the matching session data', 'the session array, populated before your code runs', 'if the id was issued before login and never regenerated, an attacker who planted an id is now logged in as the user'), ('The lock', 'serialises concurrent requests that share a session id, by locking the session file', 'exclusive access for one request at a time', 'a slow AJAX endpoint holds the lock for eight seconds and every other tab waits, which looks like a slow server and is not'), ('Session data', 'holds whatever you put in it, serialised to disk or Redis', 'the array you read in the next request', 'storing an object means a class change after deploy can break unserialise, and the user is logged out with a warning in the log'), ('session_write_close', 'flushes changes and releases the lock early', 'a free session for the next request', 'forgetting it is the default, because most code never calls it, so the lock lasts until the response is finished'), ('Logout', 'should destroy the server side data, not only the cookie', 'an invalid id, so a copied cookie is useless', 'clearing the cookie alone leaves a valid session id that anyone who captured it can keep using')),
+  },
  },
- "Sessions, cookies, and the file that serialises your users": {
-  "svg": chain([
-   {"t": "Login response", "s": "sets a session cookie with an id, flags and an expiry", "f": "fails here: no HttpOnly or Secure flag, so a script or a plain HTTP hop leaks the id"},
-   {"t": "Second request", "s": "sends the cookie back, and PHP looks up the session", "f": "fails here: the id was fixed before login and never regenerated"},
-   {"t": "Session file lock", "s": "one request holds the file exclusively for its whole life", "f": "fails here: a slow endpoint blocks every other tab of the same user"},
-   {"t": "Session data", "s": "user id, cart, flash messages, read and written as an array", "f": "fails here: an object in the session fails to unserialise after a deploy changes the class"},
-   {"t": "session_write_close", "s": "releases the lock and flushes the data", "f": "fails here: nobody calls it, so the lock is held until the script ends"},
-   {"t": "Logout or expiry", "s": "destroys the data server side and expires the cookie", "f": "fails here: the cookie is cleared but the server side session still exists and is still valid"},
-  ]),
-  "caption": "How one cookie becomes a lock on a file, and the six places a session goes wrong.",
-  "steps": steps(
-   ("Login response", "creates an id, stores the session server side and sends the id in a cookie", "Set-Cookie with HttpOnly, Secure and SameSite", "without HttpOnly any XSS reads the cookie, and without Secure it travels over the first plain HTTP request"),
-   ("Second request", "presents the cookie and PHP loads the matching session data", "the session array, populated before your code runs", "if the id was issued before login and never regenerated, an attacker who planted an id is now logged in as the user"),
-   ("The lock", "serialises concurrent requests that share a session id, by locking the session file", "exclusive access for one request at a time", "a slow AJAX endpoint holds the lock for eight seconds and every other tab waits, which looks like a slow server and is not"),
-   ("Session data", "holds whatever you put in it, serialised to disk or Redis", "the array you read in the next request", "storing an object means a class change after deploy can break unserialise, and the user is logged out with a warning in the log"),
-   ("session_write_close", "flushes changes and releases the lock early", "a free session for the next request", "forgetting it is the default, because most code never calls it, so the lock lasts until the response is finished"),
-   ("Logout", "should destroy the server side data, not only the cookie", "an invalid id, so a copied cookie is useless", "clearing the cookie alone leaves a valid session id that anyone who captured it can keep using"),
-  ),
- },
-}}
+ "company": {},
+}
 
 VIDEOS = {
  "How a request becomes code: nginx, PHP-FPM, and the lifecycle": {
