@@ -393,47 +393,120 @@ options: { scales: { x: { type: 'time' } } },
 }
 
 COMPANY = [
- {"name": "Merchant analytics inside a payments platform",
-  "what": "A dashboard for merchants showing settlement volume, refunds and dispute rates over time, built with Chart.js on top of an existing reporting API, embedded in a merchant portal used daily by finance teams.",
-  "why": "The team needed many small charts in one page, fast, with tooltips and legends they did not want to build, and the reporting data already existed as JSON.",
+ {
+  "title": "Merchant analytics inside a payments platform",
+  "context": "A dashboard for merchants showing settlement volume, refunds and dispute rates over time, built with Chart.js on top of an existing reporting API, embedded in a merchant portal used daily by finance teams.",
+  "flow": [
+   "The merchant opens the portal and each card creates one chart on a sized container",
+   "The reporting API returns JSON and the store of charts is filled once",
+   "A date filter changes the data arrays and each chart updates in place",
+   "Switching merchant updates the same instances instead of creating new ones"
+  ],
   "failures": [
-   {"what": "Every card rendered blank on the first load of the portal, while charts appeared correctly after a refresh.",
+   {
+    "what": "Every card rendered blank on the first load of the portal, while charts appeared correctly after a refresh.",
     "why": "The charts were created before the tab panel made their containers visible, so the containers had no height and the responsive canvas took that height.",
-    "fix": "Moved chart creation to the container's shown event, and gave each card a fixed height in the layout so a hidden container never determined the size."},
-   {"what": "The portal slowed down noticeably after ten minutes of use, and switching between merchant accounts sometimes threw an error.",
+    "fix": "Moved chart creation to the container's shown event, and gave each card a fixed height in the layout so a hidden container never determined the size."
+   },
+   {
+    "what": "The portal slowed down noticeably after ten minutes of use, and switching between merchant accounts sometimes threw an error.",
     "why": "Each account switch created a new chart on the same canvas without destroying the previous one, so instances accumulated and the canvas ended up with two owners.",
-    "fix": "Held one chart per card and updated its data on switch, destroying and recreating only when the chart type changed, and added an instance count assertion in the end to end test."},
-   {"what": "A year of daily settlement data took several seconds to draw on a laptop.",
+    "fix": "Held one chart per card and updated its data on switch, destroying and recreating only when the chart type changed, and added an instance count assertion in the end to end test."
+   },
+   {
+    "what": "A year of daily settlement data took several seconds to draw on a laptop.",
     "why": "Every point was drawn with a marker and animated on first paint, and the library was parsing data that was already in the right shape.",
-    "fix": "Turned on decimation, set parsing to false, removed point markers and disabled the initial animation, which brought the draw time down to a fraction of a second."},
-  ]},
- {"name": "A public sector reporting portal",
-  "what": "A published statistics portal where each indicator page shows a Chart.js chart plus the underlying table, with a data download and a print friendly view, and where the charts must meet the government accessibility standard.",
-  "why": "The charts had to work without a build step on a legacy CMS, and every chart needed a text alternative and a table for the same numbers.",
+    "fix": "Turned on decimation, set parsing to false, removed point markers and disabled the initial animation, which brought the draw time down to a fraction of a second."
+   }
+  ],
+  "question": "The team needed many small charts in one page, fast, with tooltips and legends they did not want to build, and the reporting data already existed as JSON."
+ },
+ {
+  "title": "A public sector reporting portal",
+  "context": "A published statistics portal where each indicator page shows a Chart.js chart plus the underlying table, with a data download and a print friendly view, and where the charts must meet the government accessibility standard.",
+  "flow": [
+   "A visitor opens an indicator page and the chart draws from published figures",
+   "The same numbers are rendered as a table and a text summary for assistive technology",
+   "A monthly data refresh replaces labels and datasets together",
+   "Print styles swap the canvas for an image and keep the table visible"
+  ],
   "failures": [
-   {"what": "An accessibility audit failed every chart on the site.",
+   {
+    "what": "An accessibility audit failed every chart on the site.",
     "why": "The canvases had no accessible name and no text alternative, so screen reader users got an unlabelled image, and series were distinguished by colour alone.",
-    "fix": "Added a role and aria label to each canvas generated from the chart's title, shipped a visually hidden summary and a linked data table, and switched to colour palettes checked for contrast and colour blindness."},
-   {"what": "Printed pages showed empty boxes where charts should be.",
+    "fix": "Added a role and aria label to each canvas generated from the chart's title, shipped a visually hidden summary and a linked data table, and switched to colour palettes checked for contrast and colour blindness."
+   },
+   {
+    "what": "Printed pages showed empty boxes where charts should be.",
     "why": "A canvas does not print reliably and the print stylesheet hid the table, which was the only accessible copy of the data.",
-    "fix": "Rendered the chart to an image at print time, kept the table visible in print styles, and made the chart's image the printed fallback with the same caption."},
-   {"what": "A data refresh left some charts showing the previous month's figures.",
+    "fix": "Rendered the chart to an image at print time, kept the table visible in print styles, and made the chart's image the printed fallback with the same caption."
+   },
+   {
+    "what": "A data refresh left some charts showing the previous month's figures.",
     "why": "The refresh replaced the labels array but not the dataset arrays, and the update call redrew a chart with mismatched lengths, which silently truncated the series.",
-    "fix": "Replaced labels and datasets together in one function, validated that lengths matched before drawing, and surfaced a visible warning instead of drawing a partial series."},
-  ]},
+    "fix": "Replaced labels and datasets together in one function, validated that lengths matched before drawing, and surfaced a visible warning instead of drawing a partial series."
+   }
+  ],
+  "question": "The charts had to work without a build step on a legacy CMS, and every chart needed a text alternative and a table for the same numbers."
+ }
 ]
 
+
 PROJECTS = [
- {"name": "A responsive dashboard card",
-  "blurb": "One line chart in a fixed height card fed from an API, with a formatted tooltip, a time axis with an adapter, and a text alternative. Resize the window and check the pixels.",
-  "skills": ["config and datasets", "scales and adapters", "options", "sizing and accessibility"]},
- {"name": "A live chart with a bounded window",
-  "blurb": "Push points from a websocket into a 60 point window, batch updates on animation frames, and log draw times. Compare with an unbatched version to see the jank.",
-  "skills": ["update modes", "batching", "performance measurement", "cleanup"]},
- {"name": "A plugin and a leak test",
-  "blurb": "Write an inline plugin that draws a target line, then mount and unmount two charts ten times and assert the live instance count returns to zero.",
-  "skills": ["plugin hooks", "per chart plugins", "destroy lifecycle", "test assertions"]},
+ {
+  "title": "A responsive dashboard card",
+  "brief": "One line chart in a fixed height card fed from an API, with a formatted tooltip, a time axis with an adapter, and a text alternative. Resize the window and check the pixels.",
+  "time": "",
+  "stack": "config and datasets, scales and adapters, options, sizing and accessibility",
+  "steps": [
+   "Create the chart inside a container with a fixed height",
+   "Feed it from an API with a time scale and an adapter",
+   "Add a formatted tooltip and a text alternative",
+   "Resize the window and measure the canvas"
+  ],
+  "done": [
+   "The chart fills the card at every width without blurring",
+   "Dates are spaced by real intervals",
+   "The canvas has an aria label and a hidden summary"
+  ],
+  "learn": ""
+ },
+ {
+  "title": "A live chart with a bounded window",
+  "brief": "Push points from a websocket into a 60 point window, batch updates on animation frames, and log draw times. Compare with an unbatched version to see the jank.",
+  "time": "",
+  "stack": "update modes, batching, performance measurement, cleanup",
+  "steps": [
+   "Push points from a socket into a 60 point window",
+   "Batch updates on animation frames and disable animation",
+   "Log draw times every hundred updates"
+  ],
+  "done": [
+   "The window stays bounded as messages arrive",
+   "No visible jank during bursts",
+   "Draw time stays within a frame or two"
+  ],
+  "learn": ""
+ },
+ {
+  "title": "A plugin and a leak test",
+  "brief": "Write an inline plugin that draws a target line, then mount and unmount two charts ten times and assert the live instance count returns to zero.",
+  "time": "",
+  "stack": "plugin hooks, per chart plugins, destroy lifecycle, test assertions",
+  "steps": [
+   "Write an inline plugin that draws a dashed target line",
+   "Attach it to one chart only and add a second chart without it",
+   "Mount and unmount both charts ten times and log the instance count"
+  ],
+  "done": [
+   "The target line appears on one chart",
+   "The plugin is not registered globally",
+   "The instance count returns to its starting number"
+  ],
+  "learn": ""
+ }
 ]
+
 
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "debugging", "practical", "fundamentals",
@@ -441,36 +514,19 @@ INTERVIEW_KINDS = [
 ]
 
 DIAGRAMS = {
- "Sizing, colours and accessibility": {
-  "svg": chain([
-   {"t": "Card layout", "s": "gives the container a height", "f": "no height, chart renders at 0px"},
-   {"t": "Container", "s": "measured by the chart", "f": "height set by content only, collapses"},
-   {"t": "Canvas", "s": "sized in device pixels", "f": "CSS width and height, blurry bitmap"},
-   {"t": "Screen reader", "s": "reads the aria label", "f": "no label, chart does not exist for it"},
-  ]),
-  "caption": "The chart draws what its container gives it, and says nothing the canvas cannot carry.",
-  "steps": steps(
-   ("Give a box", "layout owns the size", "a container with a fixed height", "height auto, the canvas gets nothing"),
-   ("Measure the box", "chart reads the container", "a size in CSS pixels", "hidden tab, container reports zero"),
-   ("Draw in device pixels", "keeps lines sharp", "a canvas matching the box", "CSS sizing, scaled bitmap, blurry text"),
-   ("Describe the data", "text alternative", "a label and a hidden summary", "canvas only, nothing announced"),
-  ),
+ "concept": {
+  'Sizing, colours and accessibility': {
+   "svg": chain([{'t': 'Card layout', 's': 'gives the container a height', 'f': 'no height, chart renders at 0px'}, {'t': 'Container', 's': 'measured by the chart', 'f': 'height set by content only, collapses'}, {'t': 'Canvas', 's': 'sized in device pixels', 'f': 'CSS width and height, blurry bitmap'}, {'t': 'Screen reader', 's': 'reads the aria label', 'f': 'no label, chart does not exist for it'}]),
+   "caption": 'The chart draws what its container gives it, and says nothing the canvas cannot carry.',
+   "steps": steps(('Give a box', 'layout owns the size', 'a container with a fixed height', 'height auto, the canvas gets nothing'), ('Measure the box', 'chart reads the container', 'a size in CSS pixels', 'hidden tab, container reports zero'), ('Draw in device pixels', 'keeps lines sharp', 'a canvas matching the box', 'CSS sizing, scaled bitmap, blurry text'), ('Describe the data', 'text alternative', 'a label and a hidden summary', 'canvas only, nothing announced')),
+  },
+  'Updating a chart without rebuilding it': {
+   "svg": chain([{'t': 'Data source', 's': 'websocket or poll', 'f': 'a redraw per message'}, {'t': 'Batch', 's': 'one update per frame', 'f': 'update inside the message loop'}, {'t': 'Chart data', 's': 'arrays mutated in place', 'f': 'new Chart on the same canvas'}, {'t': "update('none')", 's': 'redraw without animation', 'f': 'animation on every tick, jank'}]),
+   "caption": 'One chart instance for the life of the screen, one redraw per batch of changes.',
+   "steps": steps(('Receive', 'message arrives', 'a parsed point', 'parsing on the render path'), ('Buffer', "collect a frame's worth", 'a small batch', 'sync update per message'), ('Mutate', 'bounded window of points', 'arrays of equal length', 'labels replaced, datasets stale'), ('Redraw', 'one update call', 'a chart with no animation', 'recreating the chart, leaked instance')),
+  },
  },
- "Updating a chart without rebuilding it": {
-  "svg": chain([
-   {"t": "Data source", "s": "websocket or poll", "f": "a redraw per message"},
-   {"t": "Batch", "s": "one update per frame", "f": "update inside the message loop"},
-   {"t": "Chart data", "s": "arrays mutated in place", "f": "new Chart on the same canvas"},
-   {"t": "update('none')", "s": "redraw without animation", "f": "animation on every tick, jank"},
-  ]),
-  "caption": "One chart instance for the life of the screen, one redraw per batch of changes.",
-  "steps": steps(
-   ("Receive", "message arrives", "a parsed point", "parsing on the render path"),
-   ("Buffer", "collect a frame's worth", "a small batch", "sync update per message"),
-   ("Mutate", "bounded window of points", "arrays of equal length", "labels replaced, datasets stale"),
-   ("Redraw", "one update call", "a chart with no animation", "recreating the chart, leaked instance"),
-  ),
- },
+ "company": {},
 }
 
 VIDEOS = {
