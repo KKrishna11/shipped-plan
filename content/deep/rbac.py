@@ -150,7 +150,8 @@ router.use((req, res, next) => {
      'code': '''SELECT permission,
        bool_or(role_id = (SELECT id FROM roles WHERE name='billing_ops'))    AS in_v1,
        bool_or(role_id = (SELECT id FROM roles WHERE name='billing_ops_v2')) AS in_v2
-FROM role_permissions WHERE role_id IN (...)
+FROM role_permissions
+WHERE role_id IN (SELECT id FROM roles WHERE name IN ('billing_ops', 'billing_ops_v2'))
 GROUP BY permission HAVING count(DISTINCT role_id) = 1;''',
      'lang': 'sql'},
     {'text': 'Find that v2 adds invoice:delete and was created by a support script that cloned a role and added one permission.',
@@ -483,7 +484,9 @@ router.use((req, res, next) => (req.route?.permission ? next() : res.sendStatus(
     'code': '''def test_other_tenant_is_404(two_tenants, client):
     a, b, inv_b = two_tenants
     assert client.get(f"/invoices/{inv_b.id}", auth=a.token).status_code == 404
-def test_same_tenant_no_permission_is_403(...): ...''',
+def test_same_tenant_no_permission_is_403(two_tenants, client):
+    a, b, inv_b = two_tenants
+    assert client.get(f"/invoices/{inv_b.id}", auth=a.viewer_token).status_code == 403''',
     'lang': 'python'},
    {'text': 'Optionally enforce it in the database too, so a missing check in code cannot cross the boundary.',
     'code': '''ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;
@@ -529,3 +532,229 @@ FROM authz_cache_stats GROUP BY 1 ORDER BY 1 DESC LIMIT 24;''',
 INTERVIEW_KINDS = [
  "fundamentals", "system design", "system design", "practical", "system design",
  "debugging", "practical", "debugging", "practical", "practical"]
+C = []
+
+C.append({
+ "name": "Least privilege, in practice",
+ "lang": "python",
+ "body": "Least privilege is not a principle you agree with, it is a set of decisions you can audit. Start from nothing and add: a new role begins with no permissions, and every permission it gets has a reason recorded next to it. Give a role per job, not per person, and let people hold several roles rather than building a role that is the union of everything a senior person happens to do. Separate human roles from service roles, because a service account with an admin role is how a compromised worker becomes a compromised tenant. Make elevation explicit and temporary: an approval flow that grants an admin role for an hour with an audit entry is better than a permanent admin role granted because the tool was awkward. Then close the loop with the audit nobody runs by hand: take the permissions each role actually used over ninety days from the audit log, diff that against what the role grants, and revoke the difference. That diff is the only evidence that the policy is real. The mistake people make is granting a broad role to unblock one task and never revisiting it, so the role set only ever grows and every role converges on admin.",
+ "code": """# the audit that makes least privilege real: granted minus used, over ninety days
+from collections import defaultdict
+
+granted = {
+    "support": {"order:read", "order:refund", "customer:read", "customer:update", "report:export"},
+    "billing": {"invoice:read", "invoice:write", "customer:read"},
+    "analyst": {"report:export", "order:read", "customer:read"},
+}
+
+# from the audit log: role -> permissions actually exercised in the window
+used = {
+    "support": {"order:read", "customer:read", "order:refund"},
+    "billing": {"invoice:read", "invoice:write"},
+    "analyst": {"report:export", "order:read", "customer:read"},
+}
+
+for role in sorted(granted):
+    unused = granted[role] - used.get(role, set())
+    if unused:
+        print(role, "can be reduced by:", ", ".join(sorted(unused)))
+    else:
+        print(role, "is tight")
+
+# the second audit: permissions no role uses at all, candidates for deletion
+all_used = set().union(*used.values())
+all_granted = set().union(*granted.values())
+print("granted nowhere used:", sorted(all_granted - all_used))""",
+})
+
+C.append({
+ "name": "Default deny",
+ "lang": "python",
+ "body": "Default deny means the system says no when it cannot find a reason to say yes. It sounds obvious and it is the single most common way authorisation breaks, because the natural way to write code is to check for the thing you thought of and let everything else through. A route that is added next quarter and forgets its check is only safe if the framework denies by default and the route has to opt in. Implement it at three layers. The router denies anything without an explicit policy declaration, so a missing policy is a 403 in development rather than an open endpoint in production. The service layer denies an action that is not in the caller's permission set, rather than allowing anything that is not on a blocklist. The data layer scopes every query by the caller's scope, so a missing filter returns nothing instead of everything. Exceptions are explicit and narrow: a health check and a login endpoint are marked public, in one place, visible in a review. The mistake people make is treating a feature flag or a UI-hidden button as authorisation, then discovering the API behind it was never checked at all.",
+ "code": """# deny by default: an action with no matching grant is refused, not allowed
+class Denied(Exception):
+    pass
+
+GRANTS = {
+    "viewer": {"order:read"},
+    "support": {"order:read", "order:refund"},
+}
+
+def can(roles, action, resource_tenant, caller_tenant):
+    if resource_tenant != caller_tenant:          # tenancy first, before any role check
+        return False
+    for role in roles:
+        if action in GRANTS.get(role, set()):
+            return True
+    return False                                   # no grant found means no
+
+def require(roles, action, resource_tenant, caller_tenant):
+    if not can(roles, action, resource_tenant, caller_tenant):
+        raise Denied("%s denied for %s" % (action, ",".join(roles) or "no roles"))
+
+checks = [
+    (["viewer"], "order:read", 7, 7),
+    (["viewer"], "order:refund", 7, 7),
+    ([], "order:read", 7, 7),
+    (["support"], "order:refund", 7, 9),           # right role, wrong tenant
+    (["support"], "order:refund", 7, 7),
+]
+for roles, action, res, caller in checks:
+    try:
+        require(roles, action, res, caller)
+        print("allow", action, roles, "tenant", res)
+    except Denied as exc:
+        print("deny ", action, roles, "tenant", res, "->", exc)""",
+})
+
+C.append({
+ "name": "Tenant isolation at the data layer",
+ "lang": "sql",
+ "body": "A role check in the request handler does not isolate tenants if the query behind it can still read another tenant's rows. Isolation has to be enforced where the data is, and there are three shapes to choose from. Shared tables with a tenant_id column are the cheapest to operate and the easiest to leak from, because every query has to remember the filter. Row level security moves that filter into the database, so a query that forgets it returns nothing, and it is the strongest version of the shared table model, provided you enable it on every table, use FORCE ROW LEVEL SECURITY so the table owner is not exempt, and set the tenant on the connection from a trusted value rather than a client header. A schema or database per tenant gives hard isolation and makes noisy neighbours and per tenant restores easy, at the cost of migrations across thousands of schemas. Whichever you choose, the leak surfaces are the same and they are not the request path: background jobs that run without a tenant, caches keyed without the tenant, search indexes that merge documents, file storage paths, analytics extracts, and log lines that carry another tenant's data into a shared dashboard. The mistake people make is testing isolation with two tenants who each have one row, which passes even when the filter is missing.",
+ "code": """-- shared tables, with the filter enforced by the database rather than the developer
+ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+ALTER TABLE orders FORCE ROW LEVEL SECURITY;      -- the table owner is not exempt
+
+CREATE POLICY orders_tenant_isolation ON orders
+  USING (tenant_id = current_setting('app.tenant_id', true)::int)
+  WITH CHECK (tenant_id = current_setting('app.tenant_id', true)::int);
+
+-- the application sets the tenant on the connection, from the authenticated session,
+-- never from a header the client can choose
+SET LOCAL app.tenant_id = '7';
+
+-- with the policy in place this returns only tenant 7 rows, even with no WHERE clause
+SELECT id, total_cents FROM orders;
+
+-- a forgotten SET means no tenant, which should fail closed rather than return everything
+RESET app.tenant_id;
+SELECT count(*) FROM orders;      -- zero rows, not every row
+
+-- prove it: a test that inserts two tenants and asserts the cross read is empty
+SELECT count(*) FROM orders WHERE tenant_id = 9;""",
+})
+
+C.append({
+ "name": "Authorization at scale: the cost of every check",
+ "lang": "python",
+ "body": "An authorisation check runs on every request, and often on every object in a list, so its cost is a throughput problem before it is a latency problem. The expensive shape is a database round trip per object: load fifty orders, then ask the policy engine fifty times, each of which reads roles and memberships. The cheap shape is to resolve the caller's permissions once per request into a set, then check membership in memory, and to push the decision into the query for lists so the database returns only what is allowed. Cache the resolved set with a key that includes the subject, the tenant and a policy version, and bump the version on any role change so a revoked role takes effect on the next request rather than after a TTL. Keep the check O(1): a set lookup, a bitmask, or a precomputed materialised permission table refreshed on write. Then measure it: the p99 of the check itself, the number of policy calls per request, and the cache hit rate, because an authorisation layer that adds a hundred milliseconds to every call will be bypassed by the first team that needs speed. The mistake people make is caching the decision without the tenant or the policy version in the key, which serves one tenant's allow to another after a role change.",
+ "code": """# resolve once per request, check in memory, and make revocation immediate
+import time
+
+class PermissionCache:
+    def __init__(self, policy_version):
+        self.version = policy_version
+        self.store = {}
+
+    def key(self, subject, tenant):
+        return (subject, tenant, self.version)
+
+    def get(self, subject, tenant):
+        return self.store.get(self.key(subject, tenant))
+
+    def put(self, subject, tenant, permissions):
+        self.store[self.key(subject, tenant)] = frozenset(permissions)
+
+    def bump_version(self):
+        # any role change invalidates every cached set on the next read
+        self.version += 1
+
+cache = PermissionCache(policy_version=1)
+cache.put("user-41", 7, {"order:read", "order:refund", "customer:read"})
+
+def resolve(subject, tenant, loader):
+    cached = cache.get(subject, tenant)
+    if cached is not None:
+        return cached, "cache"
+    permissions = loader(subject, tenant)
+    cache.put(subject, tenant, permissions)
+    return frozenset(permissions), "loaded"
+
+def loader(subject, tenant):
+    return {"order:read", "order:refund", "customer:read"}
+
+perms, source = resolve("user-41", 7, loader)
+print("first call:", source, sorted(perms))
+
+start = time.perf_counter()
+allowed = 0
+for _ in range(100000):
+    if "order:read" in perms:                    # the per object check is a set lookup
+        allowed += 1
+elapsed = time.perf_counter() - start
+print("100000 checks in %.1f ms" % (elapsed * 1000))
+
+# revoke a role: bump the version, and the next request reloads
+cache.bump_version()
+perms, source = resolve("user-41", 7, loader)
+print("after revocation:", source)
+print("cache entries for the old version are unreachable, not reused")""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Trusting the handler instead of the query",
+  "wrong": "Every controller calls a permission check, so the team assumes tenant isolation is handled, and one background job queries the orders table with no tenant filter at all.",
+  "right": "Enforce the tenant in the data layer with row level security or a scoped repository, and make the unscoped query impossible to write rather than something to remember.",
+  "why": "Checks live in the paths people remember to write. Jobs, scripts, admin tools and new endpoints are exactly the paths that forget, and a single unscoped query leaks every tenant at once.",
+ },
+ {
+  "title": "A blocklist dressed up as authorisation",
+  "wrong": "The code allows the action unless the user is suspended or the resource is flagged, so a new action added next quarter is permitted by default.",
+  "right": "Deny unless an explicit grant for that action, tenant and scope exists, and mark the few public endpoints explicitly in one place.",
+  "why": "Every authorisation bug of this shape is a missing entry in a list of things to block. A default deny turns the same mistake into a 403 in development.",
+ },
+ {
+  "title": "Caching a decision without the tenant or the version",
+  "wrong": "The permission set is cached under the user id for fifteen minutes, so a role removed at ten past still works until twenty five past, and a tenant switch can read the previous tenant's set.",
+  "right": "Key the cache on subject, tenant and a policy version that increments on every role change, so revocation is immediate and tenancy cannot bleed.",
+  "why": "A cached allow outlives the grant that produced it. The version in the key is what turns a TTL into correctness.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "How do you make least privilege real rather than a slide?",
+  "a": "Start new roles at zero permissions, one role per job rather than per person, separate human and service roles, and time bound elevation with an approval and an audit entry. Then run the diff that matters: permissions each role actually used over ninety days from the audit log, against what the role grants, and revoke the rest on a schedule."},
+ {"q": "What does default deny look like in code?",
+  "a": "Three layers that each fail closed. The router refuses any route without an explicit policy declaration, the service refuses any action not present in the caller's permission set, and the data layer scopes every query so a missing filter returns nothing. Public endpoints are declared explicitly in one place so they show up in review."},
+ {"q": "A role check passes but a tenant still sees another tenant's data. Where do you look?",
+  "a": "Off the request path first: background jobs, scheduled exports, caches keyed without the tenant, search indexes that merge documents, file storage paths and analytics extracts. Then at the data layer, where the fix is row level security with FORCE, the tenant set from the authenticated session, and a test that inserts two tenants and asserts the cross read returns zero rows."},
+ {"q": "How do you keep authorisation from becoming the slowest part of a request?",
+  "a": "Resolve permissions once per request into a set, check membership in memory, and push list filtering into the query so the database returns only allowed rows. Cache the set keyed by subject, tenant and policy version, bump the version on role changes so revocation is immediate, and measure policy calls per request and the p99 of the check."},
+ {"q": "Why is a per object check in a loop a design smell?",
+  "a": "Because it turns one list request into fifty policy evaluations, each of which may read roles and memberships, so latency grows with page size and the database sees a burst of identical reads. The fix is to filter in the query by the caller's scope and use the in memory check only for the decision the query cannot express."},
+])
+
+INTERVIEW_KINDS.extend(["practical", "fundamentals", "debugging", "practical", "system design"])
+
+PAGE["concepts"][5]["code"] = '''# the test that finds cross tenant bugs: two tenants, one shared table
+class Response:
+    def __init__(self, status_code, body=None):
+        self.status_code = status_code
+        self.body = body or {}
+
+class FakeClient:
+    def __init__(self, store):
+        self.store = store
+
+    def get(self, path, auth):
+        invoice_id = int(path.rsplit("/", 1)[1])
+        inv = self.store.get(invoice_id)
+        if inv is None or inv["tenant"] != auth["tenant"]:
+            return Response(404)                      # not 403: do not confirm it exists
+        if "invoice:read" not in auth["permissions"]:
+            return Response(403)
+        return Response(200, inv)
+
+store = {1: {"id": 1, "tenant": "tenant-a", "amount": 100},
+         2: {"id": 2, "tenant": "tenant-b", "amount": 100}}
+client = FakeClient(store)
+tenant_a = {"tenant": "tenant-a", "permissions": {"invoice:read"}}
+tenant_a_no_perm = {"tenant": "tenant-a", "permissions": set()}
+
+assert client.get("/invoices/2", auth=tenant_a).status_code == 404        # other tenant
+assert client.get("/invoices/1", auth=tenant_a_no_perm).status_code == 403  # right tenant, no grant
+assert client.get("/invoices/1", auth=tenant_a).status_code == 200        # own invoice
+print("404 across tenants, 403 without the permission, 200 for your own invoice")'''
