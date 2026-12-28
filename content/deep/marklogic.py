@@ -17,14 +17,18 @@ PAGE = {
  },
  'concepts': [
   {'name': 'Documents, URIs and the multi-model store',
-   'body': 'Every document has a URI, which is its identity and its address. A document is JSON or XML, and it is stored whole: there is no row and no column, so a document that changes shape is not a migration. You read it by URI, or find it by search, or join it to other documents through a range index or a triple. The URI is the primary key you design around, so a scheme like /article/2026/05/slug.json is a decision, not a detail: it decides what a directory query can find.',
+   'body': r"""Every document has a URI, and that URI is both its identity and its address. There is no table and no column: a document is JSON or XML, stored whole, so a document whose shape changes is not a migration. You reach it by URI as a point lookup, by search through the indexes, or by joining it to other documents through a range index or a triple. The URI is the primary key you design around, and the directory in the URI is real: /article/2026/05/cassandra-at-scale.json can be found by a directory query without any index at all.
+
+The multi-model part is the consequence of that design. The same document is a row to a SQL client when a TDE template projects it, a search result to cts:search, a node in a graph when its triples are loaded, and a JSON object to the REST API. Nothing is copied to make those views; the indexes and templates read the documents that are already there. A worked case: insert an article with two collections and two permissions, read it back by URI, then find the month's articles with a directory query and the same articles by a tag with a word query, all against one copy.
+
+The mistake this prevents: URIs built from a random identifier with no date or type in the path. Every "recent articles" query then becomes a full scan of the collection, and every export becomes a query over everything, because the URI carries no information the directory can use.""",
    'lang': 'javascript',
-   'code': """// Server-side JavaScript, in Query Console or over the REST API
+   'code': r"""// Server-side JavaScript, in Query Console or over the REST API
 const doc = {
   title: "Cassandra at scale",
   published: "2026-05-14",
   tags: ["database", "distributed"],
-  body: "A document database stores the whole thing..."
+  body: "A partition key decides which node holds a row, and a bad one makes a cluster look slow."
 };
 
 // The URI is the identity. Write replaces, so the same URI is an upsert.
@@ -35,9 +39,17 @@ xdmp.documentInsert("/article/2026/05/cassandra-at-scale.json", doc, {
 
 // Read by URI: a point lookup, no index needed.
 const got = cts.doc("/article/2026/05/cassandra-at-scale.json").toObject();
-got.title;"""},
+got.title;                                    // "Cassandra at scale"
+
+// Find the month by directory, the topic by word - same single copy of the document.
+cts.uris(null, null, cts.directoryQuery("/article/2026/05/", "infinity"));
+cts.uris(null, null, cts.wordQuery("partition"));"""},
   {'name': 'Collections, directories and organising without a schema',
-   'body': 'A document can belong to any number of collections, which are labels rather than tables, and it lives in a directory derived from its URI. Collections are how you scope a query: "search only the invoices" is a collection constraint, not a table name. Directories give you hierarchy without a folder table. The discipline that replaces a schema is naming: a consistent URI scheme plus a small set of collections plus a type field in the document, so a query can be narrowed before it is evaluated.',
+   'body': r"""A collection is a label, not a table: one document can carry any number of them, they are set at insert time or changed later without touching the document body, and a query can constrain on them. A directory comes from the URI, so hierarchy exists without a folder table. Together they are the replacement for a schema, and the discipline that makes them work is naming: one URI convention, a small closed set of collections, and a type or status property inside the document that a range index can filter.
+
+A worked case is an invoice that arrives into the invoice collection and the pending-approval collection, then gets approved: xdmp:document-remove-collections and xdmp:document-add-collections change the labels as a metadata operation, so the document body is never rewritten and no index is rebuilt. A search then narrows three ways in one query: the collection says what kind of thing it is, the directory says which year, and a range filter says the total is above a threshold.
+
+The mistake this prevents: a collection per status per month. The vocabulary grows without limit, every transition is a metadata rewrite of a document, and no one can answer "what statuses exist" without scanning. A status belongs in the document, with a range index to filter it, and collections belong to the coarse kinds that never change.""",
    'lang': 'xquery',
    'code': """(: Insert with two collections: it is a member of both, no schema change :)
 xdmp:document-insert("/invoice/2026/0412.xml", $invoice,
@@ -57,7 +69,11 @@ cts:search(
   ))
 );"""},
   {'name': 'Indexes are the schema: range indexes and the optimizer',
-   'body': 'MarkLogic builds a universal index over text and structure at ingest, and you declare range indexes for the fields you filter, sort or join on. A range index is what makes a comparison cheap: without one, a filter on published date is evaluated per document after the candidate set is fetched, so it is a scan with extra steps. The optimizer chooses between index intersection, filtering and fetching, and it can only choose well when the indexes exist. Changing an index means a reindex of the affected documents, which is the closest thing here to a migration.',
+   'body': r"""MarkLogic builds a universal index over text and structure as documents are ingested, and you declare range indexes for the values you filter, sort or join on. The difference is not subtle. Without a range index, a filter on published date is applied after the candidate fragments are fetched: the query resolves on whatever it can and then evaluates the comparison per fragment, which is a scan wearing a filter's clothes. With a range index, the comparison resolves in the index and the query fetches only the matches. Adding or changing an index is the closest thing here to a migration, because existing fragments must be reindexed before the index is complete.
+
+A worked case: 40 million articles, a query for everything published since January. Without the index, xdmp:query-trace reports filtering over a large candidate set and the query takes seconds. Declare the element range index through the Admin API, reindex the forests, and the same query resolves in the index and returns in milliseconds. The trace is the tool that tells you which of the two you are looking at.
+
+The mistake this prevents: declaring an index in production and assuming it applies to the documents already stored. Until the reindex finishes, old fragments are not indexed, so results depend on how recently a document arrived and a "missing" record appears for a query that is correct. Reindex per forest with a plan, and watch for the period when both states exist.""",
    'lang': 'xquery',
    'code': """(: Declare a range index through the Admin API, not by hand in a config file :)
 import module namespace admin = "http://marklogic.com/xdmp/admin"
@@ -72,7 +88,11 @@ return admin:save-configuration(admin:database-add-range-element-index($cfg, $db
 cts:search(fn:collection("article"),
   cts:element-range-query(xs:QName("published"), ">=", xs:date("2026-01-01")));"""},
   {'name': 'Search: cts queries, relevance and facets',
-   'body': 'Search is a first-class operation, not a LIKE clause. A cts:query composes text, element, range, geospatial and path constraints with and, or, not and near, and the result can be ordered by relevance or by a value. Facets come from the same index: a values query returns the distinct values and counts in a range, which is how you build filters without a second pass over the data. Relevance scoring is tunable with weights, and the default is rarely what a product wants for its own search page.',
+   'body': r"""Search here is a first-class operation, not a LIKE clause. A cts:query is a tree that composes word, element, range, geospatial and path constraints with and, or, not and near, and cts:search returns the documents that satisfy it, ordered by relevance or by a value. Relevance is a score computed from the query terms and their weights, and it is tunable: an element-word-query with a weight makes a hit in the title count more than the same word in the body. Facets come from the same indexes, through a values query that returns distinct values with counts, so the numbers on the page are computed from the same query as the results rather than from a second guess at it.
+
+A worked case: a query that requires two terms, filters by date, weights the title four times, returns the first ten by relevance, and produces the top ten tag counts. The facet call takes the same query as an argument, which is the whole trick: change the query and the counts move with it, so the filter a user sees always adds up to the list they see.
+
+The mistake this prevents: building facets from a different query than the results, usually by dropping the user's search terms so counts "look better". The list and the numbers then disagree, a filter returns fewer rows than its own count promised, and no one trusts the search page again.""",
    'lang': 'xquery',
    'code': """let $q := cts:and-query((
   cts:word-query(("cassandra", "partition"), "and"),
@@ -90,7 +110,11 @@ cts:search(fn:collection("article"),
     cts:word-query("partition")
   )));"""},
   {'name': 'Transactions: ACID across documents',
-   'body': 'A transaction can span many documents, and it either commits all of them or none. That is what makes a multi-document update safe without a saga: update the invoice, the customer balance document and the audit record inside one transaction, and a failure halfway leaves nothing behind. The catch is optimistic concurrency: two transactions that touch the same document conflict, and one fails with a conflict error rather than blocking. Your code has to handle that retry, and the work has to be idempotent to be safe to retry.',
+   'body': r"""A transaction can span many documents, and it commits all of them or none. That is what makes a multi-document update safe without a saga: approve an invoice, adjust the customer balance document and write the audit record inside one transaction, and a failure halfway leaves nothing behind. The concurrency model is optimistic. Two transactions that write the same document conflict, and the loser fails with a conflict error immediately rather than blocking; the read timestamp is taken when the transaction starts, so a long transaction sees the database as it was.
+
+That design puts one obligation on your code: a conflict is normal, so the whole transaction must be retried with a bounded number of attempts and a backoff, and the work must be idempotent so a retry that follows a partially observed success changes nothing. A worked case: the approval transaction wrapped in three attempts, retrying only on the conflict error and re-throwing anything else, with the audit document written at a deterministic URI so a second attempt overwrites rather than duplicates.
+
+The mistake this prevents: retrying only the statement that failed. The transaction is already aborted, so the retry runs outside it and the other two documents are left unwritten. The other version of the same mistake is catching the conflict and returning success, which reports a write that never happened.""",
    'lang': 'javascript',
    'code': """// One transaction across three documents. Either all of it lands or none.
 declareUpdate();
@@ -108,7 +132,11 @@ for (let attempt = 0; attempt < 3; attempt++) {
   catch (e) { if (e.name !== "XDMP-CONFLICT") throw e; }
 }"""},
   {'name': 'The server-side runtime: XQuery, JavaScript and the REST API',
-   'body': 'Code runs inside the database, next to the data, so a query does not ship documents over the network to filter them. You can use XQuery or server-side JavaScript, and both call the same cts and xdmp functions. That is powerful and it is where the performance surprises live: a loop that runs one query per document, inside the server, is still N queries, and it holds a transaction open while it runs. The rule is the same as anywhere: push the filtering into one query, and keep server-side code for the parts that genuinely need to be near the data.',
+   'body': r"""Code runs inside the database, next to the data, and that is the point: a filter applied server-side never ships documents over the network to be discarded. XQuery and server-side JavaScript are both first class and both call the same cts and xdmp functions, so the choice is a team preference rather than a capability boundary. The REST API exposes the same engine over HTTP: /v1/search for queries, /v1/documents for reads and writes, /v1/eval for ad hoc code, and resource extensions for your own endpoints.
+
+The performance rule is the one that matters, and it is the same rule as in any database: a loop that issues one query per document is N queries even when the loop runs inside the server, and it holds a transaction open while it runs. A worked case is a search that returns 5,000 URIs and then fetches each one to check a tag, versus one cts:and-query that expresses the same condition and returns the same URIs from the index. The second is not a micro-optimisation; it is the difference between a request that finishes and one that blocks merges for minutes.
+
+The mistake this prevents: moving logic into the database because it is "faster", then writing per-document loops there. The network hop disappears and the query count does not, so the code is slower than the client version it replaced and much harder to see in a profile.""",
    'lang': 'javascript',
    'code': """// Slow: one search per document, all inside one transaction.
 const results = [];
@@ -124,7 +152,11 @@ const q = cts.andQuery([
 ]);
 cts.uris(null, null, q);"""},
   {'name': 'Ingestion, TDE and the data hub pattern',
-   'body': 'Most MarkLogic systems ingest from several sources, harmonise the entities, and serve them. The pattern that keeps that maintainable is a data hub: raw documents land in a staging area untouched, harmonised entities are written to a final database, and a template-driven extraction layer projects relational views over the documents so a BI tool can query them with SQL. Keeping the staging copy is what lets you re-run the harmonisation when the model changes, instead of re-fetching from every source.',
+   'body': r"""Most MarkLogic systems ingest from several sources, harmonise the entities and then serve them. The pattern that keeps this maintainable is a data hub with three layers: raw documents land in a staging area exactly as they arrived, harmonised entities are written to a final area by a transform, and TDE templates project relational views over the entities so a SQL client or BI tool sees tables. A TDE template is itself a document that describes a context, rows and columns, and it is deployed as an artefact, which means the view has a version and a review like any other code.
+
+Keeping the staging copy is what makes the pattern worth its disk. When the harmonisation changes, you re-run the transform over the raw documents instead of re-fetching from every source system, and you can prove the old and new entity side by side. A worked case: a CRM account lands at /staging/crm/2026/05/account-991.json, the transform writes /entity/account/991.json with the fields the application queries, and a template with the context /entity/account/*.json exposes id, name, source and updatedAt as columns.
+
+The mistake this prevents: transforming in place. The raw document is gone, so a model change means going back to the source systems that may no longer have the data, and there is no way to re-derive the entity that a report was built on.""",
    'lang': 'javascript',
    'code': """// Staging: keep the source document exactly as it arrived.
 xdmp.documentInsert("/staging/crm/2026/05/account-991.json", raw,
@@ -143,7 +175,11 @@ xdmp.documentInsert("/entity/account/991.json", entity,
 // TDE projects a SQL view over the entity, so a reporting tool sees a table.
 // The template is deployed as its own artefact, not inline here."""},
   {'name': 'Scaling: forests, replicas and failover',
-   'body': 'A database is split into forests, each a directory of documents on disk, and each forest is hosted by a node in the cluster. Documents are distributed by URI hash, so a forest is a shard and a replica is a copy hosted elsewhere. Reads can go to a replica, which is how search traffic scales without touching the primary. Failover is per forest: when a node goes down its replica on another node takes over and the cluster stays available. Sizing is therefore a question of forests per node, replica count and disk, not of one big server.',
+   'body': r"""A database is split into forests, each a directory of documents on disk, and each forest is hosted by a node in the cluster. Documents are distributed by URI hash, so a forest is a shard and a replica is a copy hosted on another node. Reads can be served by a replica, which is how search traffic scales without adding load to the primary copies. Failover is per forest: when a node goes down, the replicas of its forests take over on their hosts and the cluster stays available, with no data lost if the replicas were current.
+
+Sizing is therefore a question of forests per node, replicas and disk, not of buying one larger server. A worked case: six forests across three hosts with one replica each, so a host failure moves two forests to their replicas and the cluster keeps serving; a reindex runs forest by forest with updates allowed, so the cluster stays online while the index catches up, and the only visible cost is a period of mixed index state.
+
+The mistake this prevents: one forest per host. A single forest is a single unit of failover and of reindex, so a host failure moves the whole dataset and an index change reindexes everything at once. Many small forests cost more bookkeeping and give you the ability to move, reindex and fail over in pieces.""",
    'lang': 'xquery',
    'code': """(: What the cluster looks like from inside :)
 for $f in xdmp:database-forests(xdmp:database("content"))
@@ -154,6 +190,110 @@ return <forest name="{xdmp:forest-name($f)}"
 (: Reindex after an index change, forest by forest, so the cluster stays up :)
 for $f in xdmp:database-forests(xdmp:database("content"))
 return xdmp:reindex((), (), $f);"""},
+  {
+           'name': "Backup and restore",
+           'body': r"""A backup here is a database-level operation distributed across every node that hosts a forest of that database. You name one backup directory, and that directory must exist on each of those nodes, shared or not, because each node writes the forests it serves into it. The backup is transactional: it takes a consistent view of the data without locking the database, so writes continue during the backup and are simply not in it. Below the directory, each run creates a dated subdirectory with a backup tag and a Forests/ tree, one entry per forest, which is why a restore is a cluster operation rather than a file copy.
+
+Choose the scope deliberately. A database-level backup that includes the Security and Schemas databases restores to exactly the system that existed when it began, permissions included; excluding them gives a smaller backup that is only correct if you have a separate, synchronised process for them. An incremental backup records what changed since the previous backup of the same set, which makes a nightly schedule affordable on a large database. A worked case: a nightly full backup at the weekend and incremental backups on weekdays, one directory per run, with the restore validated against a scratch cluster once a month, because a backup nobody has restored is a hypothesis.
+
+The mistake this prevents: backing up only the forest you were thinking about. A restore of one forest into a database whose other forests moved on produces a database that is internally inconsistent, and the conflict surfaces later as missing documents rather than as a failed restore.""",
+           'code': r"""(: A database-level backup, all forests, into a directory that exists on every data node :)
+xdmp:database-backup(
+  "/space/backups",                     (: the directory, on each data node :)
+  xdmp:database-forests(xdmp:database("content")),
+  true(),                               (: include the Security database :)
+  true(),                               (: include the Schemas database :)
+  false()                               (: incremental? false = a full backup :)
+);
+
+(: what landed there :)
+/space/backups/20260514-1/BackupTag.txt
+/space/backups/20260514-1/Forests/content-01/Label
+/space/backups/20260514-1/Forests/content-01/000001e1/
+/space/backups/20260514-1/Forests/content-01/Journals/
+/space/backups/20260514-1/Forests/content-02/000001e1/
+
+(: prove the backup is restorable before you need it :)
+xdmp:database-restore-validate(
+  "/space/backups/20260514-1",
+  xdmp:database-forests(xdmp:database("content"))
+);""",
+           'lang': "xquery",
+  },
+  {
+           'name': "Security: users, roles, amps",
+           'body': r"""Security is documents in the Security database, and the model is small enough to hold in your head. A user belongs to roles; a role can inherit other roles and carries privileges; a document carries permissions, which are pairs of a role and a capability (read, update, insert, execute). A request runs as the authenticated user, and every document read, write or function call is checked against those pairs, which is why permissions travel with the document rather than with a table.
+
+An amp, short for amplified privilege, is the escape hatch: a security-database document that names a function and the extra roles it should run with for a particular document. It exists so that one narrow operation can do something the caller could not otherwise do, such as a publish function that updates a protected document for a user who only has read. The discipline that keeps the model safe is the same as anywhere: give the application's users the least they need, put exceptions in amps with a narrow scope, and never give the app server a single shared account with broad roles, because that makes every per-document permission decorative.
+
+A worked case: an invoice readable by app-reader, updatable by app-writer, and an approval endpoint that runs as a writer through an amp so the approver needs no update permission of their own. The mistake this prevents: granting everyone an admin-equivalent role because the permission errors were inconvenient. Once that happens, field-level and document-level rules stop meaning anything, and the audit trail says every change was made by the application.""",
+           'code': r"""(: what a document carries: role and capability pairs, nothing else :)
+xdmp:document-insert("/invoice/2026/0412.json", $inv,
+  <options xmlns="xdmp:document-insert">
+    <permissions>
+      <permission><role-name>app-reader</role-name><capability>read</capability></permission>
+      <permission><role-name>app-writer</role-name><capability>update</capability></permission>
+    </permissions>
+  </options>);
+
+(: the effective permissions, as an auditor would read them :)
+xdmp:document-get-permissions("/invoice/2026/0412.json")
+(: (app-reader, read), (app-writer, update) :)
+
+(: a role that inherits nothing and grants nothing but read on one collection :)
+(: users are documents in the Security database; the app server authenticates them,
+   and every read is checked against the pairs above. An amp is the documented way to
+   let one named function run with extra roles for one document, and nothing more. :)""",
+           'lang': "xquery",
+  },
+  {
+           'name': "Tiered storage and compression",
+           'body': r"""Tiered storage puts different ranges of data on different storage, so the data a product reads every minute sits on fast local disk and the data it reads once a quarter sits on object storage. The mechanism is a range partition: the database needs a range index on a partition key, a partition key definition, and a set of forests per partition, and it needs the rebalancer enabled with the range assignment policy and locking set to strict. Every forest in a database configured this way must belong to a partition, which is the setting that catches people halfway through a migration.
+
+Compression is not a per-document switch you tune. Fragments are stored in stands, and a stand is a set of compressed binary files in the forest directory, so the storage layer is already compressed and queries never see it. What you actually control is the shape of the data: many tiny documents pay per-fragment overhead that no compression recovers, a single huge document defeats the index granularity, and binary content stored inside documents is better kept outside them. Tiered storage itself needs a license that includes it, so the architecture decision is also a commercial one.
+
+A worked case: partition the article database on published date, with this year's partition on tier one and last year's on tier two, then move a forest between partitions as data ages instead of rewriting documents. The mistake this prevents: enabling partitions without strict locking and the range rebalancer, so documents land in whichever partition the hash chose and a range query reads across tiers it was built to avoid.""",
+           'code': r"""# A database that participates in a range-partitioned tiered storage scheme
+rebalancer:            enabled, assignment policy = range
+locking:               strict
+range index:           element "published" (xs:date)      <- the partition key
+partition key:         "published"
+partitions:            2025-01-01..2025-12-31 -> forests on tier-2 storage
+                       2026-01-01..2026-12-31 -> forests on tier-1 storage
+
+# every forest in the database must belong to a partition
+GET  /manage/v2/databases/content/partitions
+POST /manage/v2/databases/content/partitions        (create, then migrate forests into it)
+
+# moving a year to the cheap tier is a forest migration, not a re-ingest
+POST /manage/v2/forests/{id}/properties             (reassign the forest to the partition)
+
+# compression is at the stand level: one stand = compressed binary files in the forest dir
+ls /var/opt/MarkLogic/Forests/content-01/           -> Label, Journals/, and stand directories""",
+           'lang': "bash",
+  },
+  {
+           'name': "Licensing and cost",
+           'body': r"""MarkLogic is commercially licensed, and the terms are negotiated per deployment, so the honest answer to "what does this cost" is a set of inputs rather than a number: how many hosts, how many CPU cores, how many forests and replicas, which add-on features the design depends on, and whether the development and test clusters are covered. Features are gated by the license: tiered storage, for one, requires a license that includes it, and the documentation says so plainly. Confirm current terms with the vendor rather than a blog post or a memory of a quote.
+
+The engineering decisions that move the number are the ones you can still change late: the number of hosts and their core count, the replica count per forest, and how much data stays in the top tier. A worked case is a cluster proposed as eight small hosts for "resilience" against three larger hosts with one replica per forest: the same failure tolerance, more licence units and more inter-node traffic, because the cost follows the cluster shape rather than the data volume. Retention policy is the other lever, since a lifecycle that deletes or tiers out old data changes both storage and the search cost of every query.
+
+The mistake this prevents: sizing the cluster on data volume alone, then discovering at contract time that the licence tracks hosts and cores, so the "cheap" design of many small nodes is the expensive one. Model the cluster shape and the feature list together before the architecture is fixed.""",
+           'code': r"""# the inputs a quote is built from, gathered before the design is frozen
+hosts:            3 (tier-1) + 2 (tier-2 storage nodes)
+cores per host:   8
+forests:          18 across the databases, 1 replica each
+features:         Tiered Storage (licensed separately), Security, TDE
+environments:     prod, staging, dev  - each needs its own licence position
+retention:        90 days hot, 2 years in the lower tier, then deleted
+
+# the design choices that move the number
+8 small hosts + 1 replica   vs   3 larger hosts + 1 replica
+same failure tolerance, more licence units, more inter-node traffic
+
+# ask the vendor for current terms; do not carry a remembered quote into a budget""",
+           'lang': "text",
+  },
  ],
  'worked': [
   {'title': 'Modelling a product catalogue that changes shape',
