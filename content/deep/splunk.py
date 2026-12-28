@@ -18,7 +18,7 @@ PAGE = {
  },
  "concepts": [
   {"name": "Forwarder, indexer, search head, and the licence in the middle",
-   "body": "A Splunk deployment is three roles. The universal forwarder is a small agent on the host that tails files, tags them with a sourcetype and an index, and ships them over TLS. The indexer receives events, parses timestamps, writes raw data into buckets and builds a time series index so searches can skip whole time ranges. The search head parses your SPL, distributes the search to indexers, and merges the results. In a small deployment all three run on one host; in a real one they are separate and the search head is often a cluster. The licence counts the raw bytes ingested per day, regardless of how many copies or how much you search, so the decisions that matter are made before the event is indexed: is this source worth its volume, and can it be filtered or sampled at the forwarder. A deployment server hands out forwarder configuration at scale, which is how you avoid logging into 300 hosts.",
+   "body": "A Splunk deployment is three roles. The universal forwarder is a small agent on the host that tails files, tags them with a sourcetype and an index, and ships them over TLS. The indexer receives events, parses timestamps, writes raw data into buckets and builds a time series index so searches can skip whole time ranges. The search head parses your SPL, distributes the search to indexers, and merges the results. In a small deployment all three run on one host; in a real one they are separate and the search head is often a cluster. The licence counts the raw bytes ingested per day, regardless of how many copies or how much you search, so the decisions that matter are made before the event is indexed: is this source worth its volume, and can it be filtered or sampled at the forwarder. A deployment server hands out forwarder configuration at scale, which is how you avoid logging into 300 hosts. The licence is also why the first question in any Splunk cost conversation is a source-by-source volume report rather than a search optimisation.",
    "code": r"""# what this instance is, and what it is licensed for
 splunk show splunkd-version
 splunk show license
@@ -28,20 +28,53 @@ splunk show license
 # quota: 200 GB / 1 day, used: 412 GB    <- the number that starts the conversation
 
 # daily volume by source, which is how you find the 260GB log line
-| tstats sum(bucket_span) as span FROM datamodel=internal_server
-# and the simpler one everyone should run first
-index=_internal source=*license_usage.log type=Usage
+index=_internal source=*license_usage.log type=Usage earliest=-7d
 | stats sum(b) as bytes by s, st
 | eval GB = round(bytes/1024/1024/1024, 2)
 | sort - GB | head 20
+
+# the same question split by index, which is the retention decision
+index=_internal source=*license_usage.log type=Usage earliest=-7d
+| stats sum(b) as bytes by idx
+| eval GB_per_day = round(bytes/1024/1024/1024/7, 2)
 
 # where the forwarder config comes from, at scale
 /opt/splunkforwarder/etc/system/local/deploymentclient.conf
 # [target-broker:deploymentServer]
 # targetUri = deployment.example.com:8089""",
    "lang": "bash"},
+  {"name": "Distributed search and the search head cluster",
+   "body": "Once there is more than one indexer, a search head has to talk to all of them and merge the results, and that is distributed search: the search head holds the knowledge objects, the indexers hold the data, and the search is dispatched to each peer and reduced on the head. The peers are listed in server.conf under distributedSearch, and the head needs the same pass4SymmKey to be trusted. Two search heads are not a cluster, they are two copies of the truth: knowledge objects edited on one are invisible on the other. A search head cluster fixes that with three or more members, a captain that is elected, and a replication factor that keeps each search artefact on several members; the captain replicates changes and a deployer pushes apps to every member. The operational rules that follow: never edit configuration on a cluster member by hand, push it through the deployer; do not let a member sit on a different app version; and restart with the rolling restart command, which takes members out one at a time so searches keep running.",
+   "code": r"""# server.conf on the search head: who to search
+[distributedSearch]
+servers = https://idx-01.example.com:8089,https://idx-02.example.com:8089
+pass4SymmKey = $PASS4SYMMKEY
+
+# server.conf on each search head cluster member
+[shclustering]
+disabled = 0
+shcluster_label = shc-prod
+replication_factor = 3
+pass4SymmKey = $PASS4SYMMKEY
+
+# the state of the cluster, from any member
+splunk show shcluster-status
+# Captain: shc-01 (dynamic_captain=1)
+# Status: Up      Replication factor: 3    Members: 3
+
+# which peers answered a search, and whether any were skipped
+| rest /services/search/distributed/peers
+| table title, status, disabled
+
+# a rolling restart, one member at a time, with searches draining
+splunk rolling-restart shcluster-members -searchhead https://shc-01.example.com:8089
+
+# apps go to the deployer, never to a member directly
+/opt/splunk/etc/shcluster/apps/    # on the deployer, then:
+splunk apply shcluster-bundle -target https://shc-01.example.com:8089 -auth admin:changeme""",
+   "lang": "bash"},
   {"name": "The forwarder, and the four lines that decide what you get",
-   "body": "A universal forwarder is configured by inputs.conf, which says what to read, and outputs.conf, which says where to send it. The three settings that decide whether a search will ever work are the index, the sourcetype and the host. The index decides who can see the data and how long it is kept; the sourcetype decides which parsing rules apply; the host is usually set automatically from the machine name. Get the sourcetype wrong and every later field extraction fails, which looks like a broken search rather than a broken input. Forwarders can filter at the source with a nullQueue, which is how you drop the debug lines before they cost licence, and they can be configured centrally by a deployment server so 300 hosts get the same app. The forwarder does no parsing beyond line breaking and timestamp recognition, so anything expensive belongs on the indexer.",
+   "body": "A universal forwarder is configured by inputs.conf, which says what to read, and outputs.conf, which says where to send it. The three settings that decide whether a search will ever work are the index, the sourcetype and the host. The index decides who can see the data and how long it is kept; the sourcetype decides which parsing rules apply; the host is usually set automatically from the machine name. Get the sourcetype wrong and every later field extraction fails, which looks like a broken search rather than a broken input. Forwarders can filter at the source with a nullQueue, which is how you drop the debug lines before they cost licence, and they can be configured centrally by a deployment server so 300 hosts get the same app. The forwarder does no parsing beyond line breaking and timestamp recognition, so anything expensive belongs on the indexer. The habit that saves the most time is checking with btool what the running process loaded, because inputs.conf exists in three directories and the one you edited is often not the one that wins.",
    "code": r"""# inputs.conf on the forwarder
 [monitor:///var/log/app/api.log]
 index = app
@@ -73,7 +106,7 @@ FORMAT = nullQueue
 /opt/splunk/bin/splunk btool inputs list --debug | grep -A3 api.log""",
    "lang": "bash"},
   {"name": "SPL is a pipeline, and order is the whole cost",
-   "body": "Every search starts with a base search that selects events, and every pipe after that narrows or transforms. The base search is the expensive part, because it touches the index, so the first rule is to make it as specific as possible: index, sourcetype, host, a keyword, and above all a time range. Commands after the first pipe stream or transform: where, eval, rex and fields stream, while stats, timechart and top are transforming commands that end the pipeline's streaming nature. A transforming command in the middle of a search forces everything before it to complete, which is why stats early is usually faster than stats late. A subsearch runs inside brackets and has its own limits, so a subsearch returning a million rows is a performance incident with a friendly syntax. The commands worth knowing first are stats, eval, rex, table, timechart, tstats and transaction, and of those, transaction is the one to use least.",
+   "body": "Every search starts with a base search that selects events, and every pipe after that narrows or transforms. The base search is the expensive part, because it touches the index, so the first rule is to make it as specific as possible: index, sourcetype, host, a keyword, and above all a time range. Commands after the first pipe stream or transform: where, eval, rex and fields stream, while stats, timechart and top are transforming commands that end the pipeline's streaming nature. A transforming command in the middle of a search forces everything before it to complete, which is why stats early is usually faster than stats late. A subsearch runs inside brackets and has its own limits, so a subsearch returning a million rows is a performance incident with a friendly syntax. The commands worth knowing first are stats, eval, rex, table, timechart, tstats and transaction, and of those, transaction is the one to use least, because it holds every event of a group in memory and quietly sorts them.",
    "code": r"""index=app sourcetype=app:api status>=500
 | stats count by uri, status
 | eval pct = round(count / 100, 1)
@@ -91,14 +124,14 @@ index=app sourcetype=app:api earliest=-15m
 
 # the fast path: tstats reads the index instead of the raw events
 | tstats count FROM datamodel=Web WHERE earliest=-24h BY Web.status
-# 40x faster than a raw search on the same window, and it only knows accelerated fields
+# far faster than a raw search on the same window, and it only knows accelerated fields
 
 # and the shape that makes a search slow without looking slow
 index=app [search index=app error | fields id]      # subsearch, capped at 10,000 rows by default
 | stats count""",
    "lang": "bash"},
   {"name": "Fields: index time costs money, search time costs a click",
-   "body": "Splunk extracts fields in two places. Index-time extraction writes the field into the index, which makes it fast and permanent and costs licence and disk, and cannot be changed without reindexing. Search-time extraction happens when the search runs, defined in props.conf and transforms.conf, and can be changed in a minute with a config reload. The default for almost everything should be search time. A props.conf stanza for a sourcetype sets the line breaking, the timestamp format, and the field extractions to apply; a transforms.conf stanza holds the regex and the format. The three settings that fix most broken inputs are TIME_PREFIX, TIME_FORMAT and SHOULD_LINEMERGE, because a stack trace split into twenty events or a timestamp parsed as today's date are both a parsing problem, not a search problem. Always validate with btool, because the file you edited is one of several that get merged and the last one wins.",
+   "body": "Splunk extracts fields in two places. Index-time extraction writes the field into the index, which makes it fast and permanent and costs licence and disk, and cannot be changed without reindexing. Search-time extraction happens when the search runs, defined in props.conf and transforms.conf, and can be changed in a minute with a config reload. The default for almost everything should be search time. A props.conf stanza for a sourcetype sets the line breaking, the timestamp format, and the field extractions to apply; a transforms.conf stanza holds the regex and the format. The three settings that fix most broken inputs are TIME_PREFIX, TIME_FORMAT and SHOULD_LINEMERGE, because a stack trace split into twenty events or a timestamp parsed as today's date are both a parsing problem, not a search problem. Always validate with btool, because the file you edited is one of several that get merged and the last one wins. A field that exists only at search time also costs nothing to remove, which is what makes iterating on a regex a two-minute change rather than a reindex.",
    "code": r"""# props.conf, search-time extraction by sourcetype
 [app:api]
 SHOULD_LINEMERGE = false
@@ -127,7 +160,7 @@ index=app sourcetype=app:api earliest=-15m
 # worst_skew_seconds = 0 is healthy, 3600 means the timezone was parsed wrong""",
    "lang": "bash"},
   {"name": "Indexes, buckets and retention: where the data actually goes",
-   "body": "An index is a directory of buckets, and a bucket is a time range of raw data plus its index files. A hot bucket is open for writing and searchable; it rolls to warm when it reaches a size or an age, and warm buckets get optimised and can be replicated. Cold buckets are still searchable but are usually on slower storage, and frozen is where data goes when retention expires, either archived or deleted. Retention is two settings: frozenTimePeriodInSecs, an age, and maxTotalDataSizeMB, a size, and whichever is reached first wins. The paths matter operationally: homePath holds hot and warm, coldPath holds cold, thawedPath is where you put a restored archive to search it. Indexing one giant index for everything makes retention a single blunt decision for all of it, which is why the standard design is one index per retention class, not per team.",
+   "body": "An index is a directory of buckets, and a bucket is a time range of raw data plus its index files. A hot bucket is open for writing and searchable; it rolls to warm when it reaches a size or an age, and warm buckets get optimised and can be replicated. Cold buckets are still searchable but are usually on slower storage, and frozen is where data goes when retention expires, either archived or deleted. Retention is two settings: frozenTimePeriodInSecs, an age, and maxTotalDataSizeMB, a size, and whichever is reached first wins. The paths matter operationally: homePath holds hot and warm, coldPath holds cold, thawedPath is where you put a restored archive to search it. Indexing one giant index for everything makes retention a single blunt decision for all of it, which is why the standard design is one index per retention class, not per team. A retention change also needs a plan for the buckets already on disk: shortening an age deletes them at the next roll, and lengthening it cannot bring back what was already frozen.",
    "code": r"""# indexes.conf, the three settings that decide retention and location
 [app]
 homePath   = $SPLUNK_DB/app/db
@@ -152,8 +185,34 @@ maxTotalDataSizeMB     = 500000       # 500 GB, whichever comes first
 | rest /services/data/indexes
 | table title, currentDBSizeMB, maxTotalDataSizeMB, frozenTimePeriodInSecs""",
    "lang": "bash"},
+  {"name": "Summary indexing: pay once, search the summary",
+   "body": "Summary indexing runs a search on a schedule and writes its results into a separate index as ordinary events, so the expensive question is answered once per interval instead of once per dashboard load. A year of request counts by service per minute is 525,600 rows per service as raw events and 525,600 rows as a summary too, but the summary row is one small event instead of every matching raw event, which is where the licence and the search time go. Three things make it work. The summary search must be bounded to exactly the interval it runs on, or it double counts the boundary or misses a minute. The summary index needs its own retention, usually much longer than the raw index, because the point is to answer old questions cheaply. And the summary needs to be backfillable, because the day the schedule was broken is the day someone asks about. The modern alternative is tstats over an accelerated data model, which does the same job for fields the model covers, and the honest answer in an interview is that summary indexing is what you reach for when the question does not fit a data model.",
+   "code": r"""# savedsearches.conf: run every 5 minutes, write the result to a summary index
+[summary: request counts by service]
+search = index=app sourcetype=app:api earliest=-5m@m latest=@m
+  | stats count as requests, avg(duration_ms) as avg_ms by service
+  | collect index=summary marker="search_name=request_counts_by_service"
+cron_schedule = */5 * * * *
+dispatch.earliest_time = -5m@m
+dispatch.latest_time = @m
+enableSched = 1
+
+# or the built-in action, which does the same collect for you
+# action.summary_index = 1
+# action.summary_index._name = summary
+
+# the summary is now cheap to search: one row per service per interval
+index=summary marker="search_name=request_counts_by_service" earliest=-30d
+| timechart span=1h sum(requests) as requests by service
+
+# the check that the summary is complete: gaps mean the schedule skipped
+index=summary marker="search_name=request_counts_by_service" earliest=-24h
+| timechart span=5m count
+| where count = 0
+# a hole here is a missed run, and the number of holes is the backfill you owe""",
+   "lang": "bash"},
   {"name": "Saved searches and alerts: the schedule is the design",
-   "body": "A saved search is a search plus a schedule plus, optionally, an alert condition and an action. The schedule is a cron expression in the search head's timezone, and the search's own time range is relative to the run, so a search scheduled every five minutes with earliest=-5m looks at a different window each run and a search with earliest=-1h looks at an hour twelve times an hour. That mismatch is the most common reason an alert fires late, twice, or never. The alert condition is either a number of results or a custom condition, and throttling suppresses repeat notifications for a period so one ongoing problem is one page. Actions are email, webhook, script, or a lookup write. Permissions decide who can see and edit the saved search, and a search owned by a user who leaves the company stops running, which is why production alerts are owned by a role or a service account.",
+   "body": "A saved search is a search plus a schedule plus, optionally, an alert condition and an action. The schedule is a cron expression in the search head's timezone, and the search's own time range is relative to the run, so a search scheduled every five minutes with earliest=-5m looks at a different window each run and a search with earliest=-1h looks at an hour twelve times an hour. That mismatch is the most common reason an alert fires late, twice, or never. The alert condition is either a number of results or a custom condition, and throttling suppresses repeat notifications for a period so one ongoing problem is one page. Actions are email, webhook, script, or a lookup write. Permissions decide who can see and edit the saved search, and a search owned by a user who leaves the company stops running, which is why production alerts are owned by a role or a service account. The last thing to check is the scheduler's own log: a search whose previous run has not finished is skipped, not queued.",
    "code": r"""# savedsearches.conf
 [checkout errors per service]
 search = index=app sourcetype=app:api status>=500 earliest=-5m latest=now
@@ -181,7 +240,7 @@ index=_internal source=*scheduler.log* savedsearch_name="checkout errors per ser
 | table title, eai:acl.owner, eai:acl.app, is_scheduled, disabled""",
    "lang": "bash"},
   {"name": "Dashboards: a base search, post-process, and the cost of a panel",
-   "body": "A dashboard is a set of panels, and each panel is a search unless you share one. A base search runs once and its results are handed to post-process searches that filter and aggregate them, which is how a dashboard with twelve panels becomes one expensive search and twelve cheap ones. Without that, twelve panels means twelve searches over the same window, and the dashboard costs twelve times what it needs to. Tokens and inputs let a panel react to a dropdown without re-running the base search. Dashboard Studio is the current visual editor and Simple XML is the older declarative one; both end up as JSON or XML that can live in version control, which is the only way to review a dashboard change. The measure of a dashboard is the job inspector on its base search: if the base search scans more than the panels need, the panels are irrelevant.",
+   "body": "A dashboard is a set of panels, and each panel is a search unless you share one. A base search runs once and its results are handed to post-process searches that filter and aggregate them, which is how a dashboard with twelve panels becomes one expensive search and twelve cheap ones. Without that, twelve panels means twelve searches over the same window, and the dashboard costs twelve times what it needs to. Tokens and inputs let a panel react to a dropdown without re-running the base search. Dashboard Studio is the current visual editor and Simple XML is the older declarative one; both end up as JSON or XML that can live in version control, which is the only way to review a dashboard change. The measure of a dashboard is the job inspector on its base search: if the base search scans more than the panels need, the panels are irrelevant. The other measure is how many people opened it last week, because a dashboard nobody opens is a search that runs on a schedule for no reason.",
    "code": r"""# a base search and two post-process panels, the shape that scales
 <dashboard version="1.1">
   <search id="base">
@@ -213,7 +272,7 @@ index=_internal source=*splunkd_access.log* uri=/services/search/jobs
 | sort - scanCount | head 10""",
    "lang": "bash"},
   {"name": "Debugging a search that returns nothing or takes forever",
-   "body": "Two failures, two different investigations. A search that returns nothing is usually a time range, a permissions problem, or a sourcetype that never made it in: check the time range first, then whether the index exists and has recent buckets, then whether the user's role can see the index, then the forwarder's own log. A search that takes forever is a scan problem: the job inspector shows scanCount, which is how many events were read, and if it is far larger than the result count the base search is too wide. The fixes are almost always the same three: add a time bound, add index and sourcetype to the base search, and move a transforming command earlier. The _internal index holds Splunk's own logs and is the first place to look when the platform, not the data, is the problem. And when a config change does not take effect, btool shows what the process loaded, which is usually not what you edited.",
+   "body": "Two failures, two different investigations. A search that returns nothing is usually a time range, a permissions problem, or a sourcetype that never made it in: check the time range first, then whether the index exists and has recent buckets, then whether the user's role can see the index, then the forwarder's own log. A search that takes forever is a scan problem: the job inspector shows scanCount, which is how many events were read, and if it is far larger than the result count the base search is too wide. The fixes are almost always the same three: add a time bound, add index and sourcetype to the base search, and move a transforming command earlier. The _internal index holds Splunk's own logs and is the first place to look when the platform, not the data, is the problem. And when a config change does not take effect, btool shows what the process loaded, which is usually not what you edited. The one thing not to do is widen the search to find out why it was empty, because that turns a permissions problem into a slow search and teaches nothing.",
    "code": r"""# nothing returned: is it time, permission, or no data at all
 index=app | stats count                        # no time bound, is there anything?
 | eventcount summarize=false index=app         # per index counts, cheap
