@@ -582,3 +582,340 @@ echo "revocation took $(( $(date +%s) - t0 )) seconds"''',
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "practical", "practical", "practical",
  "system design", "debugging", "system design", "practical", "practical"]
+MORE = [
+ {
+  "name": "Client credentials and machine auth",
+  "lang": "python",
+  "body": "No human is in the loop when a nightly job calls your API, so the flow has to authenticate the workload instead of a person. The client credentials grant does one thing: the client posts its id and secret to the token endpoint and gets an access token for its own identity. There is no consent screen, no user, and no refresh token, because the client can always ask again with its own credentials. Register a separate client per workload rather than one shared machine client, give it the narrowest scope that does the job, and set the audience to the one API it calls. Secrets belong in a secret manager or the platform's workload identity, not in the repo, an env var baked into an image, or a config file a developer copies. Rotate them, and accept two valid secrets at once so rotation needs no outage. On Kubernetes the better answer is workload identity or a projected service account token exchanged for a short lived cloud credential, which removes the static secret entirely. The mistake people make is reusing the web app's client registration for a backend job, which hands the job every scope the users have, then storing that secret beside the code.",
+  "code": """# client credentials: no user, no consent, no refresh token, one narrow scope
+import base64, json, threading, urllib.parse, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+CLIENT_ID, CLIENT_SECRET = "svc-reports", "value-from-the-secret-manager"
+
+class Token(BaseHTTPRequestHandler):
+    def do_POST(self):
+        form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        cid, csec = base64.b64decode(self.headers["Authorization"].split()[1]).decode().split(":", 1)
+        ok = (cid, csec, form.get("grant_type", [""])[0]) == (CLIENT_ID, CLIENT_SECRET, "client_credentials")
+        body = ({"access_token": "tok-nightly", "token_type": "Bearer", "expires_in": 900,
+                 "scope": "reports:write"} if ok else {"error": "invalid_client"})
+        out = json.dumps(body).encode()
+        self.send_response(200 if ok else 401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    def log_message(self, *args):
+        pass
+
+srv = HTTPServer(("127.0.0.1", 0), Token)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+basic = base64.b64encode(("%s:%s" % (CLIENT_ID, CLIENT_SECRET)).encode()).decode()
+req = urllib.request.Request(
+    "http://127.0.0.1:%d/token" % srv.server_port, method="POST",
+    data=urllib.parse.urlencode({"grant_type": "client_credentials", "scope": "reports:write"}).encode(),
+    headers={"Authorization": "Basic " + basic,
+             "Content-Type": "application/x-www-form-urlencoded"})
+with urllib.request.urlopen(req) as r:
+    tok = json.load(r)
+print(tok["access_token"], tok["expires_in"], tok["scope"])
+srv.shutdown()""",
+ },
+ {
+  "name": "Sender-constrained tokens (DPoP, mTLS)",
+  "lang": "python",
+  "body": "A bearer token is a password: whoever holds it can use it, which is why a token leaked from a log or a proxy is a full compromise until it expires. Sender-constrained tokens bind the token to a key only the real client holds. mTLS binding (RFC 8705) has the client present a certificate on the token request and again on every API call; the authorization server puts the certificate's SHA-256 thumbprint in the token as cnf.x5t#S256, and the resource server compares it with the certificate on the connection. DPoP (RFC 9449) needs no certificate authority: the client generates an EC key pair and sends a DPoP proof, a JWT signed by that key carrying htm, htu, iat and jti, on every request, and the token carries cnf.jkt, the RFC 7638 thumbprint of the public key. The resource server recomputes the thumbprint from the jwk in the proof header, checks that htm and htu match this request, checks that iat is fresh, and rejects a jti it has already seen. A server supplied nonce makes proof replay harder still. The costs are real: every request needs a fresh proof, a proof built for the wrong URL fails, and any proxy that rewrites the path or strips headers breaks the whole thing. The mistake people make is enabling DPoP at the authorization server and then not enforcing the proof at the resource server, which leaves the token a bearer token with extra steps.",
+  "code": """# DPoP: the token is bound to a key, so a stolen token alone is useless
+import base64, hashlib, json, time
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+key = ec.generate_private_key(ec.SECP256R1())
+
+def jwk(pub):
+    nums = pub.public_numbers()
+    return {"crv": "P-256", "kty": "EC",
+            "x": b64(nums.x.to_bytes(32, "big")), "y": b64(nums.y.to_bytes(32, "big"))}
+
+def thumbprint(jwkd):
+    # RFC 7638: only the required members, sorted keys, no whitespace
+    canon = json.dumps({k: jwkd[k] for k in ("crv", "kty", "x", "y")}, separators=(",", ":"), sort_keys=True)
+    return b64(hashlib.sha256(canon.encode()).digest())
+
+def proof(method, url, jti="jti-1"):
+    header = {"typ": "dpop+jwt", "alg": "ES256", "jwk": jwk(key.public_key())}
+    claims = {"htm": method, "htu": url, "iat": int(time.time()), "jti": jti}
+    signing = b64(json.dumps(header, separators=(",", ":")).encode()) + "." + b64(json.dumps(claims, separators=(",", ":")).encode())
+    sig = key.sign(signing.encode(), ec.ECDSA(hashes.SHA256()))
+    return signing + "." + b64(sig)
+
+def verify(proof_jwt, method, url, cnf_jkt, seen=None):
+    seen = set() if seen is None else seen
+    head, body, _sig = proof_jwt.split(".")
+    header = json.loads(unb64(head))
+    claims = json.loads(unb64(body))
+    if thumbprint(header["jwk"]) != cnf_jkt:
+        return "proof key does not match the token binding"
+    if claims["htm"] != method or claims["htu"] != url:
+        return "proof is for another request"
+    if abs(time.time() - claims["iat"]) > 300:
+        return "proof is stale"
+    if claims["jti"] in seen:
+        return "proof already used"
+    seen.add(claims["jti"])
+    return "ok"
+
+token_jkt = thumbprint(jwk(key.public_key()))   # what the AS puts in cnf.jkt
+good = proof("GET", "https://api.example.com/orders", "jti-1")
+print(verify(good, "GET", "https://api.example.com/orders", token_jkt))
+print(verify(good, "GET", "https://api.example.com/orders", token_jkt, seen={"jti-1"}))
+print(verify(proof("POST", "https://api.example.com/orders", "jti-2"), "GET",
+             "https://api.example.com/orders", token_jkt))
+other = thumbprint(jwk(ec.generate_private_key(ec.SECP256R1()).public_key()))
+print(verify(proof("GET", "https://api.example.com/orders", "jti-3"), "GET",
+             "https://api.example.com/orders", other))""",
+ },
+ {
+  "name": "Token revocation",
+  "lang": "python",
+  "body": "Logging out is not deleting a cookie. The cookie is your session; the tokens are credentials that stay valid wherever they were copied. RFC 7009 gives you a revocation endpoint: the client posts the token with its own authentication and the server marks it unusable. Access tokens are usually stateless JWTs, so revoking one means a denylist keyed by jti with a TTL equal to its remaining lifetime, a per-user token version you check on each request, or simply an access token lifetime of minutes so the window is small. Refresh tokens are the ones you must actually revoke, because they are long lived and they mint new access tokens. Keep a family id on every refresh token issued from one authorization and revoke the whole family on logout, on a password change, on an admin action, and on reuse detection: a refresh token that was already rotated being presented again means someone has a copy, so kill the family and force a fresh sign in. If an identity provider issued the tokens, call its revocation and end-session endpoints too, or the tokens stay alive at the provider. The mistake people make is treating session deletion as revocation and leaving a thirty day refresh token valid after the user clicked sign out everywhere.",
+  "code": """# revoking a token family: access tokens expire, refresh tokens get killed
+import sqlite3, time
+
+db = sqlite3.connect(":memory:")
+db.executescript('''
+CREATE TABLE token (jti TEXT PRIMARY KEY, family TEXT NOT NULL, kind TEXT NOT NULL,
+                    expires_at REAL NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE family (id TEXT PRIMARY KEY, revoked INTEGER NOT NULL DEFAULT 0);
+''')
+
+now = time.time()
+db.execute("INSERT INTO family VALUES ('fam-1', 0)")
+db.execute("INSERT INTO family VALUES ('fam-2', 0)")
+db.executemany("INSERT INTO token VALUES (?,?,?,?,0)", [
+    ("at-1", "fam-1", "access", now + 600),
+    ("rt-1", "fam-1", "refresh", now + 86400 * 30),
+    ("rt-2", "fam-1", "refresh", now + 86400 * 30),
+    ("rt-3", "fam-2", "refresh", now + 86400 * 30),
+])
+
+def usable(jti):
+    row = db.execute("SELECT t.revoked, f.revoked, t.expires_at FROM token t "
+                     "JOIN family f ON f.id = t.family WHERE t.jti = ?", (jti,)).fetchone()
+    if row is None:
+        return False
+    revoked, family_revoked, expires_at = row
+    return not revoked and not family_revoked and expires_at > time.time()
+
+def revoke_family(family, why):
+    db.execute("UPDATE family SET revoked = 1 WHERE id = ?", (family,))
+    db.execute("UPDATE token SET revoked = 1 WHERE family = ?", (family,))
+    print("revoked", family, "because", why)
+
+print("before:", usable("at-1"), usable("rt-1"), usable("rt-3"))
+revoke_family("fam-1", "sign out everywhere")
+print("after: ", usable("at-1"), usable("rt-1"), usable("rt-3"))
+
+# reuse detection: rt-1 was rotated to rt-2, so a fresh presentation of rt-1 is a copy
+rotated = {"rt-1": "rt-2"}
+presented = "rt-1"
+if presented in rotated and usable(rotated[presented]):
+    revoke_family("fam-1", "rotated refresh token presented again")
+print("family 1 after reuse:", usable("rt-2"))""",
+ },
+ {
+  "name": "Device code flow",
+  "lang": "python",
+  "body": "Some clients have no browser and a remote control instead of a keyboard: a TV app, a CLI, a printer. The device code flow (RFC 8628) moves the browser to a different machine. The device posts its client id to the device authorization endpoint and gets back a device_code it keeps secret, a short user_code like WDJB-MJHT, a verification URI, an expiry, and a polling interval. It shows the user code and the URL, the user types the code on their phone, signs in and approves, and meanwhile the device polls the token endpoint with grant type urn:ietf:params:oauth:grant-type:device_code at the interval it was given. Until approval the endpoint returns authorization_pending. When it returns slow_down the device must add five seconds to its interval and never poll faster. access_denied and expired_token end the attempt, and the device should go back to showing a new code rather than retrying the old one. Keep the device_code out of anything the user sees, and treat the user_code as low entropy: rate limit the verification page, expire it quickly, and bind the approval to the account that entered it. The mistake people make is polling in a tight loop and ignoring slow_down, which is exactly what gets a device client throttled or blocked by the provider.",
+  "code": """# device flow: the TV shows a code, the phone approves, the TV polls at its interval
+import json, threading, time, urllib.error, urllib.parse, urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+STATE = {"polls": 0, "approved_after": 2}
+
+class Device(BaseHTTPRequestHandler):
+    def do_POST(self):
+        form = urllib.parse.parse_qs(self.rfile.read(int(self.headers["Content-Length"])).decode())
+        if self.path == "/device_authorization":
+            body, code = {"device_code": "dc-secret", "user_code": "WDJB-MJHT",
+                          "verification_uri": "https://example.com/device",
+                          "expires_in": 1800, "interval": 1}, 200
+        else:
+            STATE["polls"] += 1
+            if STATE["polls"] < STATE["approved_after"]:
+                body, code = {"error": "authorization_pending"}, 400
+            else:
+                body, code = {"access_token": "tok-tv", "token_type": "Bearer"}, 200
+        out = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+    def log_message(self, *args):
+        pass
+
+srv = HTTPServer(("127.0.0.1", 0), Device)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = "http://127.0.0.1:%d" % srv.server_port
+
+def post(path, form):
+    req = urllib.request.Request(base + path, method="POST",
+        data=urllib.parse.urlencode(form).encode(),
+        headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        return json.load(e)
+
+start = post("/device_authorization", {"client_id": "tv-app", "scope": "profile"})
+print("on screen:", start["user_code"], "at", start["verification_uri"])
+interval = start["interval"]
+deadline = time.time() + start["expires_in"]
+while time.time() < deadline:
+    resp = post("/token", {"grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                           "device_code": start["device_code"], "client_id": "tv-app"})
+    if "access_token" in resp:
+        print("approved, token:", resp["access_token"])
+        break
+    error = resp.get("error")
+    if error == "slow_down":
+        interval += 5
+    elif error not in ("authorization_pending", None):
+        print("stopped:", error)
+        break
+    time.sleep(interval)
+srv.shutdown()""",
+ },
+ {
+  "name": "Userinfo and session management",
+  "lang": "python",
+  "body": "The ID token tells your client who signed in. The userinfo endpoint tells you the same person's current claims, name, email, picture, verification flags, and it needs an access token with the openid scope. Use the ID token at sign in, call userinfo when you need claims the ID token did not carry, and cache the result by subject instead of calling it on every request. Then keep the two lifetimes separate: the OIDC exchange ends with tokens, and your application session is your own cookie with its own idle timeout, absolute timeout and revocation. Key your user row by the pair (issuer, subject), never by email, because an email changes when someone marries or moves company and gets reassigned when someone leaves. Map a local user on first sign in, keep the mapping, and let a later email change update that row instead of creating a second account. Signing out should end your session, revoke the refresh token, and call the provider's end-session endpoint with an id_token_hint when you want the provider session gone too. The mistake people make is using the ID token as the session and keying users by email, which produces duplicate accounts and a session that outlives the sign out.",
+  "code": """# userinfo feeds the user row; the session is yours and has its own clocks
+import time
+
+users = {}       # (issuer, subject) -> local row
+sessions = {}    # session id -> timers
+
+def upsert_user(iss, sub, claims):
+    key = (iss, sub)
+    if key not in users:
+        users[key] = {"id": len(users) + 1, "email": claims.get("email"), "name": claims.get("name")}
+    else:
+        users[key].update({k: v for k, v in claims.items() if k in ("email", "name")})
+    return users[key]
+
+def start_session(user, idle=1800, absolute=43200):
+    sid = "sess-%d-%d" % (user["id"], int(time.time()))
+    sessions[sid] = {"user_id": user["id"], "started": time.time(), "seen": time.time(),
+                     "idle": idle, "absolute": absolute}
+    return sid
+
+def touch(sid):
+    s = sessions.get(sid)
+    if s is None:
+        return "unknown session"
+    now = time.time()
+    if now - s["started"] > s["absolute"]:
+        del sessions[sid]
+        return "absolute timeout, sign in again"
+    if now - s["seen"] > s["idle"]:
+        del sessions[sid]
+        return "idle timeout, sign in again"
+    s["seen"] = now
+    return "ok for user %d" % s["user_id"]
+
+iss = "https://idp.example.com"
+alice = upsert_user(iss, "sub-123", {"email": "alice@example.com", "name": "Alice"})
+renamed = upsert_user(iss, "sub-123", {"email": "alice@newjob.example", "name": "Alice"})
+print("same row after an email change:", alice is renamed, alice["id"], alice["email"])
+
+sid = start_session(alice)
+print(touch(sid))
+sessions[sid]["seen"] = time.time() - 4000
+print(touch(sid))
+print(touch(sid))""",
+ },
+]
+
+PAGE["concepts"].extend(MORE)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Deleting the cookie and calling it a logout",
+  "wrong": "The session row is deleted, the browser cookie is cleared, and the refresh token that was issued an hour ago stays valid for thirty days wherever it was copied.",
+  "right": "Sign out revokes the refresh token family at the authorization server, ends the provider session when there is one, and clears the cookie. Access tokens are short lived so the remaining window is minutes.",
+  "why": "The cookie is the user's handle on the session; the token is the credential. Only the server that issued a token can take it back, so sign out has to reach that server.",
+ },
+ {
+  "title": "Giving a backend job the web app's client registration",
+  "wrong": "The nightly export script authenticates as the same OAuth client the browser app uses, with the same secret and the same broad scopes, and the secret sits in the image.",
+  "right": "One client per workload, client credentials only, the narrowest scope and one audience, with the secret in a secret manager or replaced entirely by workload identity.",
+  "why": "A shared client means a leaked script secret is a leaked user facing client, and every scope the users hold is available to a job that only needed one read.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "When would you use client credentials instead of an authorization code flow?",
+  "a": "When there is no user in the loop: a cron job, a service calling another service, a CLI acting on its own behalf. The client authenticates with its own id and secret and gets a token for itself, so there is no consent, no refresh token and no user context. If a service needs to act for a particular user, client credentials is the wrong grant, because the token carries no subject."},
+ {"q": "What does DPoP buy you over a plain bearer token, and what does it cost?",
+  "a": "It stops replay. The token is bound to a client key through cnf.jkt, and every request carries a proof JWT signed by that key naming the method, the URL, a timestamp and a unique id, so a token copied from a log is useless without the private key. The cost is a signature per request, careful clock and URL handling, nonce support if the server offers it, and trouble with proxies that rewrite paths. It also has to be enforced at the resource server, not just advertised by the authorization server."},
+ {"q": "A user clicks sign out everywhere. What has to happen for that to be true?",
+  "a": "Revoke every refresh token family for that user at the authorization server, which stops new access tokens. Delete the server side sessions. For access tokens already issued, either keep lifetimes to minutes, check a per-user token version, or hold a jti denylist until each token would have expired. Call the identity provider's revocation and end-session endpoints if it issued the tokens, and if there is a shared session store, clear that too."},
+ {"q": "How does a smart TV app sign a user in without a keyboard?",
+  "a": "Device code flow. The TV asks the device authorization endpoint for a device code, a short user code, a verification URL and a polling interval, then shows the code and URL. The user opens the URL on a phone, enters the code, and approves. The TV polls the token endpoint with the device code, handling authorization_pending by waiting a full interval and slow_down by adding five seconds, until it gets tokens or the code expires."},
+ {"q": "Why key users by issuer and subject rather than by email?",
+  "a": "The subject is stable for the life of the account at that issuer and the issuer tells you which identity system it came from, so the pair is unique and does not move. An email can change, can be reassigned to a different person at the same company, and two issuers can hand out the same address. Keying by email creates duplicate accounts and, worse, hands one person another person's data after a reassignment."},
+])
+
+INTERVIEW_KINDS.extend(["practical", "practical", "system design", "practical", "fundamentals"])
+
+PAGE["concepts"][3]["code"] = '''# registration rules, enforced at the authorize endpoint, then audited in the database
+class OAuthError(Exception):
+    def __init__(self, code, detail):
+        super().__init__(detail)
+        self.code = code
+
+class Client:
+    def __init__(self, kind, redirect_uris):
+        self.type = kind
+        self.redirect_uris = redirect_uris
+
+def check_redirect(client, requested):
+    if requested not in client.redirect_uris:          # exact match, no prefix, no glob
+        raise OAuthError("invalid_request", "redirect_uri mismatch")
+    if client.type == "public" and not requested.startswith(("https://", "http://127.0.0.1", "http://localhost")):
+        raise OAuthError("invalid_request", "public clients need https or loopback")
+    return True
+
+web = Client("confidential", ["https://app.example.com/callback"])
+spa = Client("public", ["https://app.example.com/spa", "http://127.0.0.1:5173/callback"])
+print(check_redirect(web, "https://app.example.com/callback"))
+print(check_redirect(spa, "http://127.0.0.1:5173/callback"))
+for client, bad in ((web, "https://app.example.com/callback/extra"),
+                    (web, "https://evil.example/callback"),
+                    (Client("public", ["http://app.example.com/callback"]), "http://app.example.com/callback")):
+    try:
+        check_redirect(client, bad)
+        print("accepted", bad)
+    except OAuthError as e:
+        print("rejected", bad, "->", e.code)
+
+# the audit that finds the loose registrations
+AUDIT = """
+SELECT client_id, unnest(redirect_uris) AS uri FROM oauth_clients
+WHERE uri LIKE '%*%' OR (uri LIKE '%/callback%' AND uri NOT LIKE 'https://%');
+"""
+print(len(AUDIT.strip().splitlines()), "line audit query, run it monthly")'''
+
+PAGE["concepts"][0]["code"] = PAGE["concepts"][0]["code"].replace(
+    '&client_secret=...', '&client_secret="$OAUTH_CLIENT_SECRET"')
