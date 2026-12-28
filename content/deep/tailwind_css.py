@@ -17,11 +17,17 @@ PAGE = {
  },
  'concepts': [
   {'name': 'Utility classes, and why the stylesheet stays small',
-   'body': 'Every utility is one rule with one job. The build reads your source files as text, finds strings that look like class names, and emits the matching rules. Nothing you did not write is in the file, and a class you delete disappears at the next build. That is why the whole site can ship 10 to 20kB of CSS while a component library ships hundreds. Version 4 made this dramatically faster: the docs measured a full build at 100ms against 378ms in 3.4, and an incremental rebuild that adds no new CSS at 192 microseconds.',
+   'body': 'Every utility is one rule with one job. The build reads your source files as text, finds strings that look like class names, and emits the matching rules. Nothing you did not write is in the file, and a class you delete disappears at the next build. That is why a whole site can ship a small stylesheet while a component library ships hundreds of kilobytes of rules the page never uses. The second consequence is that there is no cascade to fight: two utilities that set the same property are resolved by their order in the generated file, not by where you wrote them, which is why conflicting utilities on one element are a mistake to be fixed rather than a fight to be won. The third is that the design decisions move into the markup, where they are visible in review. That is the trade: a page of class names reads badly and behaves consistently, and the consistency is worth more once a second person edits the page.',
    'lang': 'html',
    'code': """<div class="mx-auto max-w-5xl px-6 py-12">
   <h1 class="text-3xl font-semibold tracking-tight text-slate-900">Invoices</h1>
   <p class="mt-2 text-sm text-slate-500">Everything you have sent this quarter.</p>
+  <a href="/invoices/new"
+     class="mt-6 inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2
+            text-sm font-medium text-white hover:bg-slate-700
+            focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-900">
+    New invoice
+  </a>
 </div>
 
 <!-- the same thing in hand written CSS, which is fine until the third variation -->
@@ -29,10 +35,13 @@ PAGE = {
   .page { margin-inline: auto; max-width: 64rem; padding: 3rem 1.5rem; }
   .page-title { font-size: 1.875rem; font-weight: 600; letter-spacing: -0.025em; }
   .page-sub { margin-top: 0.5rem; font-size: 0.875rem; }
-</style>""",
+</style>
+
+<!-- and the reason it stays small: this class does not exist until you write it -->
+<div class="p-17">17 units of spacing, from the --spacing multiplier</div>""",
   },
   {'name': 'Design tokens in CSS: @theme, spacing and the colour palette',
-   'body': 'In version 4 the theme is CSS, not a JavaScript config. @theme defines custom properties and Tailwind turns each one into a utility and a CSS variable you can use anywhere: --color-brand-500 becomes bg-brand-500, text-brand-500 and var(--color-brand-500). Spacing is a single multiplier, --spacing, which defaults to 0.25rem, so p-4 is calc(var(--spacing) * 4) and p-17 works without being declared. Colours are in oklch, which is why the default palette looks more even than the old one and why a 50 percent opacity variant is a color-mix rather than a hand written rgba.',
+   'body': 'In version 4 the theme is CSS, not a JavaScript config. @theme defines custom properties, and Tailwind turns each one into a utility and a CSS variable you can use anywhere: --color-brand-500 becomes bg-brand-500, text-brand-500 and var(--color-brand-500). Spacing is a single multiplier, --spacing, which defaults to 0.25rem, so p-4 is that multiplier times four and p-17 works without being declared anywhere. Colours are in oklch, which is why the default palette looks more even than the old one and why an opacity variant is a colour-mix rather than a hand written rgba. The discipline that matters is to keep the token set small and semantic: a brand ramp, a neutral ramp, a danger ramp, and then components that use those rather than reaching for slate-400 in one file and gray-400 in another. A token added to @theme is a decision; a raw palette class in a component is a decision nobody reviewed.',
    'lang': 'css',
    'code': """@import "tailwindcss";
 
@@ -51,19 +60,44 @@ PAGE = {
   border-radius: var(--radius-card);
   background: --alpha(var(--color-brand-50) / 60%);
   margin: --spacing(6);
-}""",
-  },
- ],
 }
 
-PAGE['concepts'] += [
+/* every token is also a utility, and a variable you can read at runtime */
+/* <div class="bg-brand-500 text-brand-50 rounded-[var(--radius-card)]"> */
+/* getComputedStyle(el).getPropertyValue('--color-brand-600') */""",
+  },
+  {'name': 'Arbitrary values: the escape hatch, and what it costs',
+   'body': 'Square brackets take any value: w-[37px], bg-[#0b5cff], grid-cols-[1fr_2fr], text-[13px]. Arbitrary properties go further and let you set something Tailwind has no utility for: [mask-type:luminance], [scrollbar-width:thin]. Arbitrary variants let you style a descendant or a state without a plugin: [&>li]:mt-2, [&:nth-child(3)]:border-0. The escape hatch is genuinely useful and it is also the place where a design system leaks. A one-off 37px is fine; the fourth 37px should be a token, because arbitrary values are invisible to the theme, cannot be renamed, and do not appear in any list of what the system allows. The mechanical rule is that the value has to appear literally in a file the scanner reads, so it cannot be assembled from a variable, and the convention worth adopting is to grep for `-[` in review and ask whether each one is a one-off or a missing token.',
+   'lang': 'html',
+   'code': """<!-- one-off values, when the design really is one-off -->
+<div class="w-[37px] bg-[#0b5cff] grid-cols-[1fr_2fr] text-[13px]">Fits in 37px</div>
+
+<!-- a property Tailwind has no utility for -->
+<div class="[mask-type:luminance] [scrollbar-width:thin]">Scrolls thin</div>
+
+<!-- arbitrary variants: a child selector or a structural state, no plugin needed -->
+<ul class="[&>li]:mt-2 [&>li:last-child]:mt-0">
+  <li>One</li>
+  <li>Two</li>
+</ul>
+
+<!-- the same thing as a token, which is what the fifth occurrence should become -->
+@theme {
+  --spacing-gutter: 37px;
+  --color-electric: #0b5cff;
+}
+<!-- <div class="w-gutter bg-electric"> -->
+
+<!-- and what does not work: the scanner never sees the assembled string -->
+<!-- <div class={`w-[${width}px]`}>  no rule is generated -->""",
+  },
   {'name': 'Layout with flex, grid and container queries',
-   'body': 'Layout is where Tailwind earns its keep, because the classes map one to one onto CSS you already know: flex, items-center, justify-between, gap-4, grid, grid-cols-12, col-span-4. The breakpoints are mobile first: an unprefixed class applies everywhere, sm: and up override it, and there is no max-width thinking unless you write max-lg: on purpose. Container queries are first class in version 4, with no plugin: mark a wrapper @container and style children with @sm:, @md:, @lg: based on that wrapper width rather than the viewport. That is the difference between a card that looks right in a sidebar and one that only looks right on a wide screen.',
+   'body': 'Layout is where Tailwind earns its keep, because the classes map one to one onto CSS you already know: flex, items-center, justify-between, gap-4, grid, grid-cols-12, col-span-4. The breakpoints are mobile first: an unprefixed class applies everywhere, sm: and up override it, and there is no max-width thinking unless you write max-lg: on purpose. Container queries are first class in version 4, with no plugin: mark a wrapper @container and style children with @sm:, @md:, @lg: based on that wrapper width rather than the viewport. That is the difference between a card that looks right in a sidebar and one that only looks right on a wide screen. The other habit that saves an afternoon is min-w-0 on a flex or grid child that contains text, because the default minimum size is the content width and a long string will push the layout wider than its container instead of wrapping.',
    'lang': 'html',
    'code': """<!-- page shell: sidebar on desktop, stacked on mobile -->
 <div class="grid grid-cols-1 gap-6 lg:grid-cols-[16rem_1fr]">
-  <aside class="hidden lg:block">...</aside>
-  <main class="min-w-0">...</main>     <!-- min-w-0 stops grid blowout -->
+  <aside class="hidden lg:block">Filters</aside>
+  <main class="min-w-0">Invoices</main>     <!-- min-w-0 stops grid blowout -->
 </div>
 
 <!-- container query: the card adapts to its slot, not the window -->
@@ -75,10 +109,15 @@ PAGE['concepts'] += [
       <p class="text-xs text-slate-500">Ships in 2 days</p>
     </div>
   </article>
+</div>
+
+<!-- the same card in a narrow slot: no viewport breakpoint can express this -->
+<div class="grid gap-4 xl:grid-cols-[20rem_1fr]">
+  <aside class="w-80"><!-- @container card here: it goes vertical, by its own width --></aside>
 </div>""",
   },
   {'name': 'Variants: hover, focus, group, peer and dark mode',
-   'body': 'A variant is a prefix that changes when a rule applies, and they stack left to right: md:hover:bg-brand-600 means at the md breakpoint and above, on hover. group lets a parent state style its children (group plus group-hover:), peer does the same for a sibling that comes before it (peer plus peer-checked:), and data- and aria- variants style from attributes you already have: data-[state=open]:, aria-expanded:. Version 4 added not-*, has-* and @starting-style, which covers most of what used to need JavaScript. Dark mode in version 4 is a custom variant you declare yourself, which is a change from version 3 where it was a config flag.',
+   'body': 'A variant is a prefix that changes when a rule applies, and they stack left to right: md:hover:bg-brand-600 means at the md breakpoint and above, on hover. group lets a parent state style its children (group plus group-hover:), peer does the same for a sibling that comes before it (peer plus peer-checked:), and data- and aria- variants style from attributes you already have: data-[state=open]:, aria-expanded:. Version 4 added not-*, has-* and starting-style, which covers most of what used to need JavaScript. Dark mode in version 4 is a custom variant you declare yourself, which is a change from version 3 where it was a config flag. The failure to avoid is a hover-only affordance: hover does not exist on a touch screen, so anything revealed on hover also needs a focus and a tap path, and focus-visible is the variant that proves the keyboard path works.',
    'lang': 'css',
    'code': """@import "tailwindcss";
 
@@ -91,10 +130,34 @@ PAGE['concepts'] += [
    </div>
    <input id="ship" type="checkbox" class="peer sr-only" />
    <label for="ship" class="peer-checked:font-semibold peer-checked:text-brand-600">Ship today</label>
-   <button data-state="open" class="data-[state=open]:rotate-180">v</button> */""",
+   <button data-state="open" class="data-[state=open]:rotate-180">v</button>
+   <div class="not-has-[img]:pt-6 has-[img]:pt-0">No image, so more padding</div>
+   <button class="focus-visible:outline-2 focus-visible:outline-offset-2">Save</button> */""",
+  },
+  {'name': 'RTL: logical properties instead of left and right',
+   'body': 'A page written with ml-4, text-left, left-0 and border-l is a page that breaks in Arabic or Hebrew, and the fix is not a second stylesheet: it is logical properties, which Tailwind exposes as their own utilities. ms- and me- are margin at the start and end of the writing direction, ps- and pe- are padding, start-0 and end-0 are inset, text-start and text-end are alignment, and rounded-s, border-s and the rest follow the same pattern. With dir="rtl" on the html element, all of them flip and nothing else changes. The things that still need attention are the ones CSS cannot infer: an icon that points right should be mirrored, a chevron in a breadcrumb should be, and a logo should not be; numbers, dates and code stay left to right inside right to left text; and a transform written with translate-x goes the wrong way unless you flip it too, which the rtl: and ltr: variants exist for. The rule to adopt is to treat a physical ml- or left- in review as a bug unless there is a comment saying why.',
+   'lang': 'html',
+   'code': """<!-- wrong in RTL: physical sides -->
+<div class="ml-4 pl-6 text-left border-l-2 border-slate-200">Ship to Dubai</div>
+
+<!-- right in both directions: logical sides, same markup, dir on <html> -->
+<html dir="rtl" lang="ar">
+<div class="ms-4 ps-6 text-start border-s-2 border-slate-200">Ship to Dubai</div>
+
+<!-- inset and rounding follow the writing direction too -->
+<div class="absolute start-0 top-0 rounded-s-lg">New</div>
+
+<!-- a transform has no direction: flip it with the rtl: variant -->
+<svg class="rtl:-scale-x-100" viewBox="0 0 16 12"><path d="M1 6h14M9 1l6 5-6 5" stroke="currentColor" fill="none"/></svg>
+
+<!-- numbers, code and dates stay left to right inside RTL text -->
+<span dir="ltr" class="inline-block">2026-12-28</span>
+
+<!-- and the one thing CSS cannot fix: a chevron that should not mirror -->
+<svg class="rtl:scale-x-100" aria-label="Acme"><use href="#logo"/></svg>""",
   },
   {'name': 'Components, @apply, and keeping class lists sane',
-   'body': 'A class list is fine at five utilities and unreadable at thirty, so the first extraction is a component, not a CSS class: put the markup in a React component with a props interface, and the long list lives in one place with a name that means something. @apply is the second tool, and it exists for the cases where you cannot add a component: styling a third party widget, a markdown renderer output, or an email template. What does not work is @apply as a general strategy, because it recreates the class naming problem Tailwind removed, and in version 4 it needs @reference in a scoped style block. For variants of one component, keep the strings in a lookup object or use a small helper, never string interpolation.',
+   'body': 'A class list is fine at five utilities and unreadable at thirty, so the first extraction is a component, not a CSS class: put the markup in a React component with a props interface, and the long list lives in one place with a name that means something. @apply is the second tool, and it exists for the cases where you cannot add a component: styling a third party widget, a markdown renderer output, or an email template. What does not work is @apply as a general strategy, because it recreates the class naming problem Tailwind removed, and in version 4 it needs @reference in a scoped style block. For variants of one component, keep the strings in a lookup object or use a small helper, never string interpolation, because the scanner has to see the finished class name in a file. The test of a healthy component is that a designer can change a variant by reading one object rather than grepping the codebase for a hex value.',
    'lang': 'tsx',
    'code': """// the component is the abstraction. props are the variants.
 const tone = {
@@ -111,10 +174,22 @@ export function Badge({ tone: t = "neutral", children }: { tone?: keyof typeof t
 @reference "../app.css";
 .select2-container .select2-selection {
   @apply rounded-md border border-slate-300 px-3 py-2 text-sm;
+}
+
+// and the variant that needs a conditional class, kept readable
+export function Field({ invalid, ...rest }: { invalid?: boolean } & React.InputHTMLAttributes<HTMLInputElement>) {
+  return (
+    <input
+      {...rest}
+      aria-invalid={invalid || undefined}
+      className={invalid ? "border-rose-500 focus-visible:outline-rose-600"
+                         : "border-slate-300 focus-visible:outline-slate-900"}
+    />
+  );
 }""",
   },
   {'name': 'Customising it: @utility, @custom-variant and plugins',
-   'body': 'Three extension points cover almost everything. @theme adds tokens, which become utilities automatically. @utility adds a custom utility that works with every variant, so hover:tab-4 and lg:tab-4 exist without you writing them. @custom-variant adds a variant from a selector, which is how dark mode, a brand theme or a print style gets its prefix. A JavaScript plugin still exists for the rare case of generating many utilities from a data structure, and @config lets a project keep an old JavaScript config while migrating. What you should not do is reach for a plugin when a token would do.',
+   'body': 'Three extension points cover almost everything. @theme adds tokens, which become utilities automatically. @utility adds a custom utility that works with every variant, so hover:tab-4 and lg:tab-4 exist without you writing them. @custom-variant adds a variant from a selector, which is how dark mode, a brand theme or a print style gets its prefix. A JavaScript plugin still exists for the rare case of generating many utilities from a data structure, and @config lets a project keep an old JavaScript config while migrating. What you should not do is reach for a plugin when a token would do, because a plugin is code that runs at build time and a token is a declaration someone can read. The order to try is token, then @utility, then @custom-variant, then a plugin, and if a design request needs none of them it is probably a component.',
    'lang': 'css',
    'code': """@import "tailwindcss";
 
@@ -133,13 +208,14 @@ export function Badge({ tone: t = "neutral", children }: { tone?: keyof typeof t
 }
 
 /* old config still works while you migrate */
-/* @config "../tailwind.config.js"; */""",
-  },
-]
+/* @config "../tailwind.config.js"; */
 
-PAGE['concepts'] += [
+/* and a plugin, only when a data structure has to become many utilities */
+/* import plugin from "tailwindcss/plugin";
+   plugin(({ addUtilities }) => addUtilities({ ".break-anywhere": { "overflow-wrap": "anywhere" } })) */""",
+  },
   {'name': 'Class detection, dynamic names and build size',
-   'body': 'The scanner reads your files as plain text and looks for strings that could be class names. It does not run your code, so it cannot know what a template literal will produce at runtime. bg-${colour}-500 is not a class name in the file, it is a fragment, and no rule is emitted for it. The docs are blunt about this: do not construct class names dynamically. Write the full strings in a map and pick one, or if the class genuinely cannot appear in source, force it with @source inline(), which also takes variants and ranges. Build size follows from the same rule: only detected classes are emitted, so the size of the CSS is a function of what you wrote, and a safelist full of ranges is how a 14kB file becomes 90kB.',
+   'body': 'The scanner reads your files as plain text and looks for strings that could be class names. It does not run your code, so it cannot know what a template literal will produce at runtime. bg-${colour}-500 is not a class name in the file, it is a fragment, and no rule is emitted for it. The docs are blunt about this: do not construct class names dynamically. Write the full strings in a map and pick one, or if the class genuinely cannot appear in source, force it with @source inline(), which also takes variants and ranges. Build size follows from the same rule: only detected classes are emitted, so the size of the CSS is a function of what you wrote, and a safelist full of ranges is how a small file becomes a large one. The related trap is a class name that appears in a comment or in documentation: the scanner cannot tell it from real usage, so it ships a rule nothing uses.',
    'lang': 'tsx',
    'code': """// broken: no rule is generated, so the badge has no background in production
 <span className={`bg-${colour}-100 text-${colour}-800`}>New</span>
@@ -156,10 +232,34 @@ const badge = {
    for example one built by a CMS or a markdown plugin */
 @import "tailwindcss";
 @source inline("{hover:,focus:,}underline");
-@source inline("{hover:,}bg-red-{50,{100..900..100},950}");""",
+@source inline("{hover:,}bg-red-{50,{100..900..100},950}");
+
+/* and tell the scanner where the files are, when they are outside the default */
+@source "../packages/ui/src/**/*.{ts,tsx}";""",
+  },
+  {'name': 'Performance: build time, output size, and what the page pays',
+   'body': 'Tailwind has no runtime, so the performance question is three separate ones. Build time: the scanner walks the files you point it at, and a project that lets it walk node_modules, a generated JSON dump or a vendored bundle pays for it on every build; @source narrows the set, and a build that used to be instant is usually a directory that appeared in the scan. Output size: the CSS is proportional to the distinct classes used, so a component with a long arbitrary-value list, or a safelist with ranges, is how a small file grows. What the page pays: the CSS is small but the HTML is not, because the class strings are in the markup, repeated in every instance and shipped uncompressed on the wire unless the server compresses it, and a page with a hundred identical cards carries the same forty class names a hundred times before gzip. The practical checks are the built file size in CI, the number of bytes of HTML per component, and a real-device measurement, because a framework that is fast to build can still ship a slow page.',
+   'lang': 'bash',
+   'code': r"""# the built file, and what is actually in it
+npx @tailwindcss/cli -i app.css -o dist/app.css --minify
+ls -l dist/app.css | awk '{print $5/1024 " kB"}'
+
+# the classes that take the most space: long arbitrary values are the usual answer
+grep -o '\.\S\+' dist/app.css | awk '{print length, $0}' | sort -rn | head -10
+
+# a build that suddenly slowed: what is being scanned
+# @source lines in app.css, and the default scan of the project directory
+# a vendored bundle, a generated JSON, or a fixtures folder in the tree is the cause
+
+# the check that catches a safelist that got out of hand
+grep -c '^\.' dist/app.css        # distinct classes emitted
+grep -o 'bg-red-[0-9]\+' dist/app.css | sort -u | wc -l   # 10 shades you never used
+
+# and the page's own cost: compress the HTML, then measure
+curl -s -H 'Accept-Encoding: gzip' -o /dev/null -w '%{size_download} bytes\n' https://example.com/""",
   },
   {'name': 'Shipping a design system: tokens, contrast and testing',
-   'body': 'A design system in Tailwind is three things: a small token set in @theme, a rule that components use tokens rather than raw palette classes, and a test that keeps both true. The token set is where you decide how many greys exist, what the brand ramp is, and what a card radius means. Contrast is not a token problem you can eyeball: text-slate-400 on white fails WCAG AA at small sizes, and dark mode inverts which combinations fail. Then the unglamorous parts: a visible focus ring on every interactive element, motion behind prefers-reduced-motion, and a visual regression run so a token change is reviewed as a diff instead of discovered in production.',
+   'body': 'A design system in Tailwind is three things: a small token set in @theme, a rule that components use tokens rather than raw palette classes, and a test that keeps both true. The token set is where you decide how many greys exist, what the brand ramp is, and what a card radius means. Contrast is not a token problem you can eyeball: text-slate-400 on white fails WCAG AA at small sizes, and dark mode inverts which combinations fail. Then the unglamorous parts: a visible focus ring on every interactive element, motion behind prefers-reduced-motion, and a visual regression run so a token change is reviewed as a diff instead of discovered in production. The test that holds the most value is the cheapest one: a lint rule that forbids raw palette classes outside the token file, because it turns the convention into something CI enforces rather than something a reviewer remembers.',
    'lang': 'css',
    'code': """@theme {
   /* one neutral ramp, one brand ramp, one danger ramp. nothing else. */
@@ -182,7 +282,8 @@ const badge = {
    2. visual regression on the component library, one snapshot per variant
    3. a lint rule: no bg-slate-* outside the token file            */""",
   },
-]
+ ],
+}
 
 PAGE['worked'] = [
   {'title': 'The badge that was invisible in production',
@@ -423,7 +524,7 @@ PROJECTS = [
   'stack': 'React or Vue, Vite, Tailwind CSS v4, Vitest, axe-core',
   'steps': [
    {'text': 'Write the tokens first: two ramps, three radii, three text sizes, two shadows. Nothing else is allowed.',
-    'code': """@theme { --color-ink: ...; --color-brand-600: ...; --color-danger-600: ...; --radius-card: 0.875rem; }"""},
+    'code': """@theme { --color-ink: oklch(0.21 0.01 260); --color-brand-600: oklch(0.55 0.17 250); --color-danger-600: oklch(0.55 0.19 25); --radius-card: 0.875rem; }"""},
    {'text': 'Build the components with variants as complete class strings, not interpolated fragments.',
     'code': """const tone = { neutral: "bg-slate-100 text-slate-700", danger: "bg-rose-100 text-rose-800" } as const;"""},
    {'text': 'Add the enforcement: a lint rule, an axe check per component story, and a CSS size budget.',
@@ -453,9 +554,9 @@ PROJECTS = [
   'stack': 'Any framework, Tailwind CSS v4, Playwright',
   'steps': [
    {'text': 'Mark the wrapper @container and write the card against @sm:, @md: and @lg:.',
-    'code': """<div class="@container"><article class="flex flex-col @md:flex-row">...</article></div>"""},
+    'code': """<div class="@container"><article class="flex flex-col gap-3 @md:flex-row @md:items-center"><img class="h-24 w-24 rounded-lg object-cover" src="/shoe.jpg" alt="" /><h3 class="text-sm font-medium">Trail Runner 4</h3></article></div>"""},
    {'text': 'Give each slot a fixed width so the test is deterministic.',
-    'code': """<div style="width:260px">...</div>"""},
+    'code': """<div style="width:260px"><ProductCard /></div>"""},
    {'text': 'Screenshot all three at one 1280px viewport, so only the container differs.',
     'code': """await page.setViewportSize({ width: 1280, height: 900 });"""},
    {'text': 'Delete every media query from the component and confirm nothing changed.',
@@ -501,7 +602,6 @@ VIDEOS = {
   'title': 'How to Build a Theme System That Scales | Design Tokens, Tailwind CSS, and UI Architecture', 'channel': 'eugenezalens', 'length': '16:39', 'views': '3,289',
   'why': 'Takes the token layer seriously: naming, themes, and the UI architecture around them, with Tailwind as the implementation. A small channel, but the only one found that treats a token system as an architecture problem rather than a colour palette.'},
 }
-
 
 DIAGRAMS = {"concept": {
   'Utility classes, and why the stylesheet stays small': {
