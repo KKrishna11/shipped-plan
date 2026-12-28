@@ -18,7 +18,11 @@ PAGE = {
  },
  "concepts": [
   {"name": "Layer four and layer seven do different jobs",
-   "body": "A layer four balancer forwards packets: it sees addresses and ports, picks a backend, and stays out of the way. It is very fast, it can handle any protocol, and it cannot retry a failed request because it never saw one. A layer seven balancer terminates the connection, reads the request, and makes a decision per request rather than per connection: route by path or header, retry a 503 on another instance, add a header, or split one percent of traffic to a canary. The cost is that it holds two connections instead of forwarding one, so it needs capacity and it becomes a place where request-level policy lives. Most public traffic goes through layer seven, most internal service-to-service traffic does not need to.",
+   "body": r"""A layer four balancer forwards packets. It sees addresses, ports and connection state, picks a backend per connection, and never looks inside. It is fast, it works for any protocol including ones it has never heard of, and it cannot retry a failed request because it never saw one. A layer seven balancer terminates the connection, parses the request, and decides per request: route by path or header, retry a 503 on another backend, add or strip a header, send one percent of traffic to a canary.
+
+The cost of layer seven is that it holds two connections instead of forwarding one, so it needs capacity proportional to concurrency, and it becomes the place where request policy accumulates until nobody knows what it does. Layer four has the opposite problem: it cannot see a request, so a backend that accepts connections and then fails every request stays in rotation until the health check notices.
+
+A worked case: public HTTPS traffic through a layer seven balancer for path routing and retries, and a database connection pool behind a layer four balancer because the protocol is not HTTP and the balancer has no business parsing it. The mistake this prevents: putting gRPC behind a layer four balancer and wondering why one backend takes all the load.""",
    "code": r"""# layer 4: forward the connection, blind and fast
 # client --TCP--> balancer --TCP--> backend-3     (one connection, one choice)
 
@@ -33,7 +37,11 @@ stream { server { listen 5432; proxy_pass postgres_pool; } }        # layer 4
 http   { server { location /api/ { proxy_pass http://api_pool; } } } # layer 7""",
    "lang": "bash"},
   {"name": "Algorithms: round robin, least connections, power of two",
-   "body": "Round robin assumes every request costs the same and every server is equal, which is true for static files and false for almost everything else. Least connections routes to the backend with the fewest in-flight requests, which adapts to slow servers automatically and is the right default for variable request cost. Power of two choices picks two backends at random and sends to the one with fewer connections, which gets most of the benefit of least connections without a global view, and is what large systems use because a shared counter at scale is its own bottleneck. Weighted variants exist for unequal hardware, and they are usually a sign that the fleet is heterogeneous and someone should either fix the hardware or stop pretending the balancer can hide it.",
+   "body": r"""Round robin assumes every request costs the same and every backend is equal, which is true for static files and false for almost everything else. Least connections routes to the backend with the fewest in-flight requests, which adapts to a slow backend automatically and is the right default when request cost varies. Power of two choices picks two backends at random and sends to the one with fewer connections, which gets most of the benefit of least connections without a global view, which is why large systems use it: a shared counter at scale is its own bottleneck.
+
+Weighted variants exist for unequal hardware, and they are usually a signal rather than a solution. If a backend can only take half the traffic, either the fleet is heterogeneous and someone should fix that, or the weights are compensating for a backend that is slow for a reason worth finding.
+
+A worked case: a fleet where one backend runs a heavier build and takes twice as long per request. Round robin gives it the same share and it queues; least connections gives it fewer requests automatically, and the tail latency flattens. The mistake this prevents: choosing round robin because it is the default, then adding weights, then wondering why the p99 is bad only during deploys.""",
    "code": r"""# round robin: fine for equal cost, wrong for mixed endpoints
 upstream api { server 10.0.1.4; server 10.0.1.5; server 10.0.1.6; }
 
@@ -47,7 +55,11 @@ upstream api { least_conn; server 10.0.1.4; server 10.0.1.5; server 10.0.1.6; }
 upstream api { server 10.0.1.4 weight=3; server 10.0.1.5 weight=1; }""",
    "lang": "bash"},
   {"name": "Health checks and connection draining",
-   "body": "A health check decides whether a backend receives new connections, and draining decides what happens to the ones it already has. Removing a backend from the pool without draining drops every in-flight request on it, which during a rolling deploy is a steady trickle of 502s that nobody can reproduce afterwards. Draining means marking the backend as not accepting new connections, waiting for in-flight requests to finish or for a timeout, and only then stopping the process. The order matters and so does the delay: a backend that stops accepting and then exits immediately has drained nothing at all, and a client that reuses connections will keep sending on the old one until it is closed.",
+   "body": r"""A health check decides whether a backend receives new connections; draining decides what happens to the connections it already has. Removing a backend from the pool without draining drops every in-flight request on it, which during a rolling deploy is a steady trickle of 502s that nobody can reproduce afterwards because by the time anyone looks, the deploy is over.
+
+Draining is a sequence, and the order is the whole point: mark the backend as not accepting new connections, wait for in-flight requests to finish or for a timeout, then stop the process. A backend that stops accepting and exits immediately has drained nothing. A client that reuses connections keeps sending on the old one until the server closes it, so the process must also stop keep-alive gracefully rather than exiting. The health check itself needs a real endpoint: a check that returns 200 when the process is up but the database is unreachable keeps a broken backend in rotation.
+
+A worked case: a rolling deploy with a pre-stop that flips readiness, a 30 second drain window longer than the slowest endpoint, and a keep-alive shutdown, which turns a deploy from a stream of 502s into no visible errors. The mistake this prevents: setting the drain timeout to the average request time, so every request slower than average is killed exactly when it is being drained.""",
    "code": r"""# the sequence that does not drop requests
 # 1. mark not ready            -> balancer stops sending new connections
 # 2. keep serving              -> in-flight requests finish
@@ -64,25 +76,40 @@ terminationGracePeriodSeconds: 30
 # nginx: max_fails and fail_timeout are not draining, they are failure detection""",
    "lang": "yaml"},
   {"name": "Session affinity, and why it undoes scaling",
-   "body": "Sticky sessions pin a client to one backend, usually by a cookie or by source IP. They are the fastest way to make a stateful application work behind a balancer, and they quietly undo most of the reasons to have one: traffic is no longer even, a backend restart logs out everyone pinned to it, and autoscaling cannot help because new capacity only serves new clients. Source-IP affinity is worse, because a corporate NAT puts thousands of users behind one address and sends all of them to one backend. The alternative is to move the state out, to a signed cookie or a shared store, so any backend can serve any request. If affinity is genuinely needed, pin by a stable key and accept that the fleet is now a set of shards rather than a pool.",
-   "code": r"""# sticky by cookie: works, and pins a user to one backend for the cookie's life
-upstream api { ip_hash; }            # or sticky cookie srv_id expires=1h;
+   "body": r"""Sticky sessions pin a client to one backend, by a cookie or by source IP. They are the fastest way to make a stateful application work behind a balancer and they quietly undo most of the reasons to have one: traffic stops being even, a backend restart logs out everyone pinned to it, and autoscaling cannot help because new capacity only serves new clients.
 
-# the symptom in the metrics: one backend hot, the rest cold, and a deploy that logs people out
-# backend 10.0.1.4  71% of requests
-# backend 10.0.1.5  11%
-# backend 10.0.1.6   9%
-# backend 10.0.1.7   9%
+Source-IP affinity is the worse version, because a corporate NAT puts thousands of users behind one address and sends all of them to one backend, so the imbalance is invisible in the balancer's own metrics until that backend falls over. Cookie affinity at least spreads by client.
 
-# the fix is not a better hash, it is moving the session out
-Set-Cookie: session=...; HttpOnly; Secure; SameSite=Lax   # signed, stateless""",
+The alternative is to move the state out: a signed cookie for the session id and a shared store for the session data, so any backend can serve any request. Where affinity is genuinely required, pin by a stable key that has many values, accept that the fleet is now a set of shards, and monitor the distribution rather than assuming it.
+
+A worked case: replacing cookie stickiness with a Redis-backed session removed a class of deploy-time logouts and made the fleet evenly loaded for the first time. The mistake this prevents: adding a backend to a sticky pool to fix load and finding that the new backend gets only new clients, so the overloaded one stays overloaded.""",
+   "code": r"""# cookie affinity: a client stays on one backend while the cookie lives
+upstream app {
+    server 10.0.1.11:8080;
+    server 10.0.1.12:8080;
+    sticky cookie srv_id expires=1h path=/;
+}
+
+# source-IP affinity: one corporate NAT, one backend
+upstream app {
+    ip_hash;                 # every user behind 203.0.113.0/24 lands on the same server
+    server 10.0.1.11:8080;
+    server 10.0.1.12:8080;
+}
+
+# the alternative that removes the problem: no affinity, state in a shared store
+# session id in a signed cookie, session data in redis, any backend can serve any request""",
    "lang": "bash"},
  ],
 }
 
 PAGE["concepts"].extend([
  {"name": "Consistent hashing, and what mod N costs",
-   "body": "When the backend choice has to be stable, because the backend holds a cache, a session or a partition of data, the mapping from key to backend has to survive the fleet changing size. The naive version, hash the key modulo the number of backends, sends nearly every key to a different backend when one is added, which empties every cache at once. Consistent hashing places backends and keys on a ring, so adding a backend moves only the keys that belong to it, about one over N of them. Virtual nodes improve the balance, because a handful of ring positions per backend gives an even distribution without needing thousands of real nodes. The ring is a data structure, and it belongs in the client library, not in a config file that someone edits by hand.",
+   "body": r"""When the backend choice must be stable, because the backend holds a cache, a session or a partition of data, the mapping from key to backend has to survive the fleet changing size. The naive version, hash the key modulo the number of backends, remaps almost every key when one backend is added or removed: with ten backends, adding one moves about 90 percent of keys, which empties every cache at once and sends the load to the database.
+
+Consistent hashing places backends and keys on a ring, so adding a backend takes over only the keys that fall in its arc, about one over N of them. Virtual nodes improve the balance: a handful of ring positions per backend gives an even distribution without thousands of real nodes, and weighting a backend by giving it more positions is how a bigger box takes more keys. The ring is a data structure and it belongs in the client library, where it can be rebuilt from the live backend list, not in a config file someone edits by hand.
+
+A worked case: a cache tier where a rolling restart of one node moved a tenth of the keys instead of everything, and the origin saw a small step rather than a cliff. The mistake this prevents: mod N with an autoscaling group, where every scale event is a cache stampede by construction.""",
    "code": r"""# mod N: adding one backend remaps almost everything
 # key k -> backend index (hash(k) % 4) -> becomes (hash(k) % 5)
 # about 80% of keys move, so every cache entry is a miss at once
@@ -98,7 +125,11 @@ backend = ring[i][1]
 # without them, three backends can own 20%, 30% and 50% of the ring""",
    "lang": "python"},
  {"name": "Global load balancing: DNS, anycast and latency routing",
-   "body": "Across regions, the balancer is DNS. A resolver returns one of several addresses based on geography, latency measurements or health, and the client connects there. The property that makes this hard is caching: resolvers and clients hold the answer for the TTL, and some ignore it entirely, so a failover takes minutes no matter what the health check interval says. Anycast is the other mechanism, where one address is announced from many locations and the network routes each client to the nearest one, which fails over in seconds because routing changes rather than DNS. Most large systems use both: anycast for the front door and DNS for regional selection, with a TTL short enough to matter and long enough not to melt the resolver.",
+   "body": r"""Across regions, the balancer is DNS. A resolver returns one of several addresses based on geography, measured latency or health, and the client connects there. The property that makes this hard is caching: resolvers and clients hold the answer for the TTL, and some ignore it entirely, so a failover takes minutes no matter what the health check interval says. Anycast is the other mechanism: one address announced from many locations, with the network routing each client to the nearest one, which fails over in seconds because routing changes rather than DNS.
+
+Most large systems use both, and the layering matters. Anycast for the front door, so a regional failure reroutes at the network level; DNS for choosing a region, with a TTL short enough to matter and long enough not to melt the resolver; and a health signal that removes a region from DNS only when the regional front door is actually down, not when one backend inside it is.
+
+A worked case: an anycast address per region and a DNS record that returns the nearest healthy region, with the TTL at 60 seconds and a documented manual step to pull a region entirely. The mistake this prevents: relying on a 30 second TTL for failover when a large share of clients and resolvers cache for much longer, so the "fast" failover is fast only for the people who were not already connected.""",
    "code": r"""# latency based DNS: the answer depends on who is asking
 # resolver in Mumbai -> ap-south-1 endpoint, ttl 30
 # resolver in Dublin -> eu-west-1 endpoint, ttl 30
@@ -114,7 +145,11 @@ for r in ap-south-1 eu-west-1 us-east-1; do
 done""",
    "lang": "bash"},
  {"name": "Where the balancer lives: ingress, sidecar, mesh",
-   "body": "Not every balancer is a box in front of the fleet. There is one at the edge, an ingress controller per cluster, a sidecar next to each pod, and a client-side balancer inside the application that chooses between instances from a service registry. Each moves the decision closer to the request and adds a hop or a library. Client-side balancing removes a network hop and gives the caller full control of retries, at the cost of every language needing the same logic. A mesh moves that logic into a sidecar so it is uniform, at the cost of two proxies per call and a control plane that is now part of your critical path. The rule that keeps this sane is that a request should cross as few balancers as possible, and each one it does cross should have a reason you can say out loud.",
+   "body": r"""Not every balancer is a box in front of the fleet. There is one at the edge, an ingress controller per cluster, a sidecar next to each pod, and a client-side balancer inside the application that chooses between instances from a service registry. Each moves the decision closer to the request and adds a hop or a library.
+
+Client-side balancing removes a network hop and gives the caller full control of retries, timeouts and load signals, at the cost of every language reimplementing the same logic and every client needing the registry. A mesh moves that logic into a sidecar so it is uniform across languages, at the cost of two proxies per call and a control plane that is now on the critical path. An ingress is the simplest thing that works for north-south traffic and the wrong tool for service-to-service calls.
+
+The rule that keeps this sane: a request should cross as few balancers as possible, and each one it crosses should have a reason you can say out loud. A worked case: edge balancer for TLS and routing, one sidecar pair for service-to-service mTLS, and no client-side balancer, because the mesh already does it and doing both means two places decide where a request goes. The mistake this prevents: stacking three balancers and then debugging a timeout that each layer applies with a different value.""",
    "code": r"""# edge (CDN, anycast) -> ingress (per cluster) -> service (kube-proxy or mesh) -> pod
 # four decisions, four chances to retry, four places a request can be dropped
 
@@ -311,6 +346,167 @@ proxy_next_upstream_tries 2;  # bounded, and only for idempotent requests
 limit_conn per_backend 200;
 limit_req zone=api burst=50 nodelay;""",
   "lang": "bash"})
+
+PAGE["concepts"].extend([
+ {
+          'name': "TLS termination and passthrough",
+          'body': r"""A balancer can end TLS or pass it through, and the choice decides which features are available. Terminating means the balancer holds the certificate, decrypts, and forwards plaintext or re-encrypts to the backend; everything layer seven offers (path routing, header rewriting, per-request retries, WAF rules) becomes possible because the request is readable, and certificate renewal happens in one place. Passthrough means the balancer forwards encrypted bytes and never sees the request: it can only balance per connection, the backend holds the certificate, and end-to-end encryption is preserved to the process.
+
+The middle ground is re-encryption: terminate at the balancer and open a new TLS connection to the backend. It keeps the L7 features and keeps the traffic encrypted on the internal network, at the cost of two handshakes and a second certificate to manage. For anything crossing a network you do not fully control, that is the default worth choosing.
+
+A worked case: an edge balancer that terminates with a managed certificate and re-encrypts to the ingress, so the plaintext exists only inside one process on one host. The mistake this prevents: terminating TLS and then forwarding plaintext across a shared VPC because "it is internal", which turns every host on that network into a place where the session cookie is readable.""",
+          'code': r"""# terminate, then re-encrypt to the backend (L7 features and encrypted internally)
+server {
+    listen 443 ssl;
+    server_name shop.example.com;
+    ssl_certificate     /etc/ssl/shop.pem;
+    ssl_certificate_key /etc/ssl/shop.key;
+
+    location /api/ {
+        proxy_pass https://api_upstream;      # a second TLS hop, not plaintext
+        proxy_ssl_verify on;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+}
+
+# passthrough (L4): the balancer never sees the request, so no path routing
+stream {
+    server {
+        listen 443;
+        proxy_pass tls_backend;               # encrypted bytes, SNI only
+    }
+}""",
+          'lang': "bash",
+ },
+ {
+          'name': "Rate limiting at the edge",
+          'body': r"""A rate limit belongs where the request is cheapest to reject: at the edge, before a parser, a database connection or a model call. The usual shape is a token bucket keyed by something that identifies the caller, with a burst allowance and a refill rate, returning 429 with Retry-After so a well-behaved client backs off instead of retrying immediately.
+
+The key is the design decision. Per-IP fails behind NAT and corporate proxies, where thousands of users share an address, and it fails for mobile clients whose address changes mid-session. Per-API-key or per-tenant is usually the right unit for an authenticated API, with a stricter per-IP limit reserved for unauthenticated endpoints. A limit enforced in several balancer instances needs a shared counter or a per-instance limit divided by the instance count, because a local counter with four replicas is four times the limit you configured.
+
+A worked case: 60 requests per minute per API key with a burst of 20 at the edge, a separate 10 per minute per IP for login attempts, and 429s with Retry-After that the client library already honours. The mistake this prevents: rate limiting inside the application after the request has been authenticated, parsed and given a database connection, which protects nothing during the exact surge that motivated the limit.""",
+          'code': r"""# nginx: a shared bucket per API key, with a burst and a 429 that says when to come back
+limit_req_zone $http_authorization zone=per_key:10m rate=60r/m;
+limit_req_zone $binary_remote_addr  zone=per_ip:10m  rate=10r/m;
+
+server {
+    location /api/ {
+        limit_req zone=per_key burst=20 nodelay;
+        limit_req_status 429;
+        add_header Retry-After 2 always;
+        proxy_pass http://api_upstream;
+    }
+    location /login {
+        limit_req zone=per_ip burst=5 nodelay;
+        proxy_pass http://api_upstream;
+    }
+}
+
+# the counter is per instance: four replicas of this config is four times the limit
+# unless the zone is backed by a shared store (or you divide the rate by the replica count)""",
+          'lang': "bash",
+ },
+ {
+          'name': "Observability: 5xx and latency percentiles",
+          'body': r"""The balancer is the only component that sees every request, which makes it the right place to measure, provided you measure the right things. Status codes split into client errors (4xx), which are usually the caller's problem, and upstream errors (5xx), which are yours; a dashboard that adds them together hides an outage behind a bot. Latency needs percentiles, not an average: an average of 80 ms is compatible with one percent of requests taking three seconds, and the p99 is the number the slowest users experience.
+
+Split the time as well as measuring it. The balancer knows the time it spent and the time the backend spent (in nginx, request_time versus upstream_response_time), and the difference is queueing and network, which points at a different fix than a slow backend. Per-backend error rate is what lets a health check or an outlier ejection remove one bad instance instead of failing the whole pool.
+
+A worked case: a p99 alert on upstream time per route, with a separate alert on 5xx rate per backend, caught an instance whose disk had filled long before the average latency moved. The mistake this prevents: alerting on average response time, which is stable through exactly the kind of partial failure that a balancer exists to survive.""",
+          'code': r"""# nginx: log the split between total time and upstream time, per backend
+log_format timed '$time_iso8601 $host $request_method $uri $status '
+                 'rt=$request_time urt=$upstream_response_time ua=$upstream_addr';
+access_log /var/log/nginx/access.log timed;
+
+# the three numbers, from the same log
+# p50 / p95 / p99 of request time, per route
+awk '{for(i=1;i<=NF;i++) if($i ~ /^rt=/){split($i,a,"="); print a[2]}}' access.log \
+  | sort -n | awk '{v[NR]=$1} END{print "p50",v[int(NR*0.50)],"p95",v[int(NR*0.95)],"p99",v[int(NR*0.99)]}'
+
+# 5xx rate per upstream backend, which is what an ejection rule keys on
+grep ' ua=' access.log | awk '$5 ~ /^5/ {print $0}' | wc -l
+
+# queueing shows up as request_time much larger than upstream_response_time""",
+          'lang': "bash",
+ },
+ {
+          'name': "WebSockets and long-lived connections",
+          'body': r"""A WebSocket is one connection that stays open, so every assumption a balancer makes about short requests breaks. The connection is pinned to a backend for its whole life, which means the balancer's load signal is connection count rather than requests per second, and a backend that restarts takes every socket on it down at once. There is nothing to retry at layer seven: the request was the upgrade, and it succeeded long ago.
+
+The idle timeout is the failure that surprises people. A balancer with a 60 second idle timeout closes sockets that have sent nothing for a minute, which looks like random disconnects in a chat application that only sends when someone types. The fixes are a heartbeat the client or server sends more often than the timeout, an explicit longer timeout for the WebSocket route, and a documented number so the client's ping interval and the balancer's limit do not drift apart.
+
+A worked case: a 55 second server-side ping, a 300 second proxy timeout on the socket route, and a drain window long enough for clients to reconnect elsewhere. The mistake this prevents: draining a WebSocket backend like an HTTP one, which closes a thousand sockets in the middle of a deploy and produces a reconnect storm against the remaining backends.""",
+          'code': r"""# the upgrade route, with a timeout that survives an idle socket
+location /ws {
+    proxy_pass http://ws_upstream;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_read_timeout 300s;        # longer than the 55s heartbeat below
+}
+
+# the heartbeat: every client (or the server) sends one well inside the timeout
+// const ws = new WebSocket('/ws');
+// setInterval(() => ws.readyState === 1 && ws.send('{"type":"ping"}'), 55000);
+
+# draining: stop accepting, let sockets reconnect elsewhere, then stop
+# connection count, not request rate, is the load signal for this route""",
+          'lang': "bash",
+ },
+ {
+          'name': "Proxy protocol and real client IP",
+          'body': r"""Behind a balancer, every request arrives from the balancer's address, so the application's logs, rate limits and audit trail all name the wrong client. The header that carries the original address is X-Forwarded-For, which is a list that each proxy appends to, and the rule is to read from the right: the last entry is the one added by the proxy you trust, and anything to its left was supplied by the client and can be forged.
+
+The consequence is that trust has to be configured rather than assumed. The application should accept forwarded headers only from known proxy addresses (a trusted-proxy setting in most frameworks), and the edge proxy should overwrite rather than append the header on the way in, so a client cannot pre-seed a value. X-Forwarded-Proto and X-Forwarded-Host answer the related questions, and at layer four there is no HTTP header at all: the PROXY protocol prepends a line to the connection that carries the original address, and both ends must be configured for it.
+
+A worked case: the edge overwrites X-Forwarded-For with the real client, internal proxies append, the application trusts two CIDR ranges, and the audit log records the client address rather than 10.0.1.5. The mistake this prevents: trusting the header from the internet, which lets any client choose the IP that appears in your rate limiter and your abuse reports.""",
+          'code': r"""# edge: overwrite, do not append, so a client cannot pre-seed the header
+proxy_set_header X-Forwarded-For $remote_addr;
+proxy_set_header X-Forwarded-Proto $scheme;
+proxy_set_header X-Forwarded-Host $host;
+
+# internal hop: append, so the chain is preserved
+proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+# the application trusts only the proxy ranges, and reads the chain from the right
+# nginx ingress -> app: trusted_proxies = ["10.0.0.0/8"]
+// Express: app.set('trust proxy', '10.0.0.0/8');  req.ip is the client, not the balancer
+
+# layer four has no headers: PROXY protocol carries the original address instead
+# stream { server { listen 5432 proxy_protocol; proxy_pass db_upstream; } }""",
+          'lang': "bash",
+ },
+ {
+          'name': "gRPC and HTTP/2 balancing",
+          'body': r"""gRPC runs over HTTP/2, and HTTP/2 multiplexes many calls over one long-lived connection. That single fact breaks layer four balancing: a client opens one connection, the balancer sends it to one backend, and every call from that client goes to the same place no matter how many backends exist. With ten clients and five backends you can end up with all the load on two backends, and the balancer's own counters will look healthy.
+
+The fix is to balance per request (or per stream) at layer seven, which means a proxy that speaks HTTP/2 to the client and opens its own connections to the backends. The second lever is connection age: forcing clients to reconnect periodically lets the balancer redistribute them, which matters when the client-side pool is long-lived. Health checking needs to understand gRPC rather than TCP, because a backend can accept a connection and fail every RPC.
+
+A worked case: gRPC behind an HTTP/2-aware proxy with a maximum connection age of a few minutes, which spreads a new backend into the pool within one cycle. The mistake this prevents: a layer four balancer in front of gRPC, where a single long-lived client connection pins a whole service to one pod and the horizontal scaling you paid for does nothing.""",
+          'code': r"""# wrong: layer four, per connection. One client connection pins one backend
+upstream grpc { server 10.0.2.11:50051; server 10.0.2.12:50051; }   # all calls go to one
+
+# right: HTTP/2 aware, per stream, with a bounded connection age so clients rebalance
+upstream grpc_backends {
+    server 10.0.2.11:50051 max_conns=100;
+    server 10.0.2.12:50051 max_conns=100;
+    keepalive 32;
+}
+server {
+    listen 50051 http2;
+    location / {
+        grpc_pass grpc://grpc_backends;
+        grpc_read_timeout 30s;
+        grpc_send_timeout 30s;
+    }
+}
+# and on the client: a max connection age (or a periodic reconnect) so a new
+# backend is picked up without waiting for a pod restart""",
+          'lang': "bash",
+ },
+])
+
 
 COMPANY = [
  {"title": "A subscription service that stopped dropping requests on deploy",
