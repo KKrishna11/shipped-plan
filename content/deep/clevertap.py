@@ -18,34 +18,37 @@ PAGE = {
  },
  'concepts': [
   {'name': 'What CleverTap is: the pieces',
-   'body': 'Five objects, and everything else is built from them. Profiles hold properties about a person: plan, city, signup date, lifetime value. Events hold what they did: order placed, video watched, search performed, with properties on each event. Segments are saved queries over profiles and events, and they are evaluated on a schedule rather than continuously, which matters when you are deciding how fresh a campaign is. Campaigns send one message to a segment or to everyone who enters it. Journeys chain campaigns and waits, triggered by an event or a segment. Everything is keyed on an identity, and the identity is the thing most integrations get wrong. The mental model that keeps you sane is that profiles are mutable current state, events are immutable history, and a segment is a question you ask of both. A campaign reads the answer at send time; a journey reads it at each step. That is why a journey whose condition depends on a profile property can behave differently on day one and day five, and why a campaign sent at 9am reflects the profile as it was at 9am.',
-   'code': '''// the two writes that define everything downstream
-clevertap.event.push("order_placed", { order_id: "ORD-9182", amount: 1890, items: 3 });
-clevertap.profile.push({ Site: { plan: "annual", city: "Mumbai", ltv: 12400 } });
+   'body': 'Strip the product tour away and an engagement platform is three things: a store of profiles and events, a query engine that turns them into audiences, and a sender that puts messages on channels. The engineering question is what you own and what it owns. It owns delivery, channel integrations, template rendering and the retry behaviour of a push provider. You own the identity contract, the event taxonomy, the definition of every segment, and the send discipline that decides how often a person hears from you. Teams that treat the platform as the owner of all six end up with duplicate profiles, event names nobody can explain, and a channel that people turn off. The mental model that keeps this honest is that the platform is a database with a mail merge attached: profiles are mutable current state, events are immutable history, segments are saved queries, and campaigns and journeys are just two ways of reading an answer and sending something. Everything downstream inherits the quality of the two writes that feed it, so the identity key and the event names are the decisions that pay back most and the ones you cannot change cheaply later.',
+   'code': '''// the two writes everything else depends on
+clevertap.onUserLogin.push({ Site: { identity: account.phone } });        // who
+clevertap.event.push("order_placed", { order_id, amount, currency });     // what happened
 
-// profile = what is true now (mutable, overwritten)
-// event   = what happened (immutable, kept forever, with its own properties)''',
+// what you own: identity, taxonomy, segment definitions, send discipline
+// what it owns: delivery, channels, templates, retries''',
    'lang': 'js'},
   {'name': 'Events, profiles and the data model',
-   'body': 'The data model is small and the discipline is in the names. An event name is a public interface: segments, journeys, dashboards and exports all reference it, so renaming an event breaks every one of them silently. Pick a convention and keep it, ideally object_action in snake case, and write the schema down with the properties each event carries and their types. Properties on an event describe that event; properties on the profile describe the person. Putting a property in the wrong place is the most common modelling mistake: a last order amount stored on the profile is overwritten by the next order, so a segment on it describes the most recent order and not the one you meant, while the same value on the event is queryable for every order forever. Identity is the other half. Every event has to arrive with the identifier that lets the platform decide whose it is, and that identifier has to be stable across sessions, devices and the server. Decide early whether your canonical key is a user id, an email hash or a phone number, write it down, and make every SDK call and every API upload use it.',
-   'code': '''// event schema, versioned in the repository
-// v2, 2026-11
-// order_placed { order_id, amount, currency, items, coupon? }  after payment success
-// cart_updated { items, value, currency }                        debounced, 5s
-// search_performed { query, results, filters }                   after results render
+   'body': 'The data model is small and the discipline is in the names and the types. An event name is a public interface: segments, journeys, dashboards, exports and every downstream warehouse table reference it, so renaming one breaks all of them quietly, at different times, and usually months apart. Pick object_action in snake case, keep it, and version the schema in the repository with the properties each event carries, their types and the moment in the product when it fires. The moment matters as much as the name: order_placed after the payment webhook and order_placed at the review screen are different events wearing the same name, and the second one will double every revenue number you report. Volume is the other thing to design rather than discover. Events that fire on scroll, keystroke or render will arrive in the millions and cost you both storage and the query speed of every segment, so debounce them at the source, sample the ones you only need for trends, and keep the ones that drive money exact. Identity is the third leg: every event has to arrive with the identifier that decides whose it is, and that identifier has to be stable across sessions, devices and the server path, so that the same person on the phone and on the web is one profile and not two.',
+   'code': '''// event schema, versioned in the repository, with the firing moment
+// v3, 2026-12
+// order_placed    { order_id, amount, currency, items }   after payment success webhook
+// cart_updated    { items, value, currency }              debounced 5s, at most 1 per 30s
+// search_performed{ query, results, filters }             after results render, sampled 20%
+// app_open        {}                                      on foreground, deduped per 30 min
 
 clevertap.event.push("order_placed", {
   order_id: order.id, amount: order.total_paise / 100, currency: "INR", items: order.lines.length,
 });''',
    'lang': 'js'},
   {'name': 'Custom events versus profile properties',
-   'body': 'The distinction sounds academic and it decides which segments you can build. An event is a point in history with its own properties, so you can ask how many times, when the last one was, and what the value was on any of them. A profile property is the current value, so you can ask what it is now and nothing about how it changed. Three rules follow. Anything you need a history of belongs on an event, even if you also copy the latest value to the profile for convenience. Anything that describes the person and changes rarely belongs on the profile, because segments on profile properties are cheaper and evaluate faster. Anything that describes a single action belongs on the event and nowhere else, because copying it to the profile loses the history and invites a segment that quietly means the most recent one. The practical test is the question you want to ask: did this person ever place three orders in a week is an event question, is this person on the annual plan is a profile question, and the two are answered by different parts of the model.',
+   'body': 'The distinction is a decision table, and getting it wrong is the most common modelling error in these platforms. Ask three questions about a fact. Do you need its history? Then it is an event. Does it describe the person and change rarely? Then it is a profile property. Does it describe one action? Then it is an event and only an event, even if you also copy the latest value to the profile for convenience. The reason the third rule matters is that a profile property is overwritten, so a segment built on it silently means the most recent value: last_order_amount on the profile answers what did they spend last time, not what have they ever spent, and the two questions look identical in a segment builder. The reason the second rule matters is cost and clarity: profile properties evaluate faster and read better in an audience definition, so current state belongs there rather than being recomputed from events every time. A practical test is to write the question you want to answer and then ask which store can answer it. Did this person place three orders in a week is an event question. Is this person on the annual plan is a profile question. Can we tell how their spend changed over six months is an event question that a profile cannot answer at all.',
    'code': '''// the same fact, two places, two meanings
-clevertap.event.push("order_placed", { order_id, amount: 1890 });      // history
-clevertap.profile.push({ Site: { last_order_amount: 1890 } });          // current only
+clevertap.event.push("order_placed", { order_id, amount: 1890, currency: "INR" });   // history
+clevertap.profile.push({ Site: { plan: "annual", city: "Mumbai" } });                // current state
 
-// segment that needs history: orders in last 7 days >= 3
-// segment that needs current state: plan == annual''',
+// decision table
+// history needed          -> event
+// current state, rare     -> profile
+// single action           -> event only, never profile''',
    'lang': 'js'},
   {'name': 'Segments and audience building',
    'body': 'A segment is a saved query, and its size depends on when it was evaluated and how identity was resolved, which is why two dashboards can disagree about the same audience. Build segments from behaviour rather than from properties where you can, because behaviour is what changes and behaviour is what you are usually trying to influence. Keep the count honest: a segment that includes anonymous profiles will include people you cannot message on every channel, and a segment that includes users who uninstalled will include people whose push will bounce. Both inflate the number and depress the delivery rate. The discipline that makes segments maintainable is a naming convention that says who owns it and what it is for, plus a rule that a segment used by a live campaign is never edited in place, because the campaign will silently change audience mid flight. Version it instead: build the new query, run it as a shadow, compare the sizes, then point the campaign at the new one and archive the old. That one habit prevents the most confusing class of incident in these platforms, where a campaign performed well and then did not, and the only change was a segment edit nobody remembers making.',
@@ -85,19 +88,23 @@ const CAP = { push: 3, in_app: 5, email: 2, sms: 1 };''',
 // exit: on order_placed, on unsubscribe, on support contact''',
    'lang': 'text'},
   {'name': 'Campaigns versus journeys',
-   'body': 'A campaign is a broadcast and a journey is a sequence, and using one where the other belongs is a design error that shows up as either spam or silence. Campaigns are right for announcements, launches, editorial sends and anything where the message is the same for everyone and the timing is yours. Journeys are right for behaviour: onboarding, abandonment, reactivation, renewal, anything where the message depends on what the person did and when. The failure modes are symmetrical. A campaign used for onboarding sends the same three emails to everyone regardless of progress, so people who already finished get told to finish. A journey used for an announcement keeps running long after the news is stale, and its waits mean some people hear about it a week late. The practical rule is that a campaign has an end date and a journey has an exit, and both should be explicit in the name. Then measure them differently: a campaign is judged on delivery, click and conversion in its window, a journey is judged on entry to completion, exit reasons and the conversion rate of people who went through it compared with a holdout who did not.',
+   'body': 'A campaign is a broadcast with an end date, and a journey is a sequence with an exit. Choosing wrong produces either spam or silence, and the choice is usually obvious once you name the trigger. If the trigger is a calendar date or an editorial decision, it is a campaign: a launch, a sale, a newsletter. If the trigger is something the person did, and the message depends on when they did it, it is a journey: onboarding, abandonment, reactivation, renewal. The cost structure differs too, which is why the distinction is not cosmetic. A campaign is a one off spend of attention with a measurable window, so you judge it on delivery, click and conversion inside that window. A journey spends attention continuously and compounds, so you judge it on entry to completion, exit reasons, and the conversion rate of people who went through it against a holdout who did not. The two failure modes are symmetrical: a campaign used for onboarding tells people who already finished to finish, and a journey used for an announcement keeps telling people about news that is a week old. The rule that keeps this legible in a list of two hundred objects is that a campaign carries an end date and a journey carries an exit condition, and both are in the name.',
    'code': '''// naming that carries the contract
 // CMP - 2026-12 - black friday announcement - ends 2026-12-01
 // JNY - onboarding v4 - exit on first_order or 14d - owner growth
-// and the holdout, which is the only way to know a journey earned its messages
-const inHoldout = hash(user.id) % 100 < 10;   // 10 percent never enter the journey''',
+
+// and the holdout that tells you a journey earned its messages
+const inHoldout = hash(user.id) % 100 < 10;''',
    'lang': 'js'},
   {'name': 'The SDK and event integration',
-   'body': 'Two paths carry data in, and they have different failure modes. The SDK runs on the device: it batches events, retries when offline, and attaches the identity it knows. It is the only way to see in-app behaviour, and it is unreliable in the ways devices are unreliable, because a batch queued offline can arrive hours later or never. The server side upload API runs from your backend: it is reliable, it can carry the truth from your database, and it cannot see anything the device did not tell the server. The pattern that works is both, with a rule about which events come from where: UI events from the SDK, money events from the server, and one identity key on both so the two streams join. Identity is where integrations fail. Decide the canonical key, identify the user at login and at app start, and handle the anonymous to identified transition explicitly, because an event sent before identification belongs to an anonymous profile and will not be attributed to the person unless the platform merges them. On the server, the same key has to be on every upload, and the upload has to be idempotent, because a retry that sends the same order twice corrupts every revenue report built on it.',
-   'code': '''# server side upload, idempotent on the event identity
-def upload(order):
+   'body': 'Two paths carry data in, and they fail differently. The SDK runs on the device: it batches, retries when offline, and attaches the identity it happens to know. It is the only way to see in-app behaviour, and it is as unreliable as devices are, so a batch queued in a tunnel can land hours late or never. The server upload API runs from your backend: reliable, idempotent by design if you make it so, and blind to anything the device never told the server. The pattern that works is both, with a rule per event: interface events from the SDK, money and lifecycle events from the server, and one canonical key on both so the streams join. Two things break that join in practice. The first is the anonymous to identified transition, because an event sent before login belongs to an anonymous profile and is only attributed to the person if the identify call carries a key the platform can merge on, which means the anonymous id has to be persisted before login and passed with it. The second is duplicate delivery, because a retry after a timeout is not distinguishable from a first attempt unless you send an idempotency key and check it on the way in. Both failures are invisible until a report is wrong, so the check that catches them is a reconciliation count: events in the warehouse for a day against events in the platform for the same day, by name, with a tolerance you can defend.',
+   'code': '''# server side upload: canonical key, idempotency key, and a reconciliation count
+def upload(order, db):
+    key = f"order_placed:{order.id}"
+    if not db.claim_idempotency(key):            # INSERT ... ON CONFLICT DO NOTHING
+        return "duplicate"
     payload = {"d": [{
-        "identity": order.user_id,                 # the canonical key, same as the SDK
+        "identity": order.user_id,               # same key the SDK identifies with
         "type": "event",
         "evtName": "order_placed",
         "evtData": {"order_id": order.id, "amount": order.total_paise / 100, "currency": "INR"},
@@ -190,23 +197,32 @@ FROM user_month WHERE month = '2026-11' GROUP BY 1 ORDER BY 1;''',
    ],
    'final': 'With a three per week cap, quiet hours and a narrower audience, opt-outs fell to 1.8 percent a month and open rate recovered to 4.9 percent on a fifth of the volume. The channel was never broken. The send discipline was, and the fix was configuration with an owner rather than a better message.'},
   {'title': 'The segment whose size nobody could explain',
-   'problem': 'A win back campaign targets users who have not opened the app in 60 days. The segment shows 84,000 users. The analytics team computes 61,000 from the warehouse. The campaign delivers to 47,000. Three numbers, one audience, and the campaign is judged on a conversion rate computed against the wrong denominator.',
+   'problem': 'A win back campaign targets users who have not opened the app in 60 days. The segment shows 84,000 users. The analytics team computes 61,000 from the warehouse. The campaign delivers to 47,000. Three numbers, one audience, and the result is judged on a conversion rate computed against the wrong denominator.',
    'steps': [
     {'text': 'Break the segment down by reachability and identity, which is where the first gap lives.',
      'code': '''SELECT COUNT(*) AS segment_size,
-       COUNT(*) FILTER (WHERE push_opt_in)      AS push_reachable,
-       COUNT(*) FILTER (WHERE email_opt_in)     AS email_reachable,
-       COUNT(*) FILTER (WHERE is_anonymous)     AS anonymous,
-       COUNT(*) FILTER (WHERE uninstalled)      AS uninstalled
+       COUNT(*) FILTER (WHERE push_opt_in)  AS push_reachable,
+       COUNT(*) FILTER (WHERE email_opt_in) AS email_reachable,
+       COUNT(*) FILTER (WHERE is_anonymous) AS anonymous,
+       COUNT(*) FILTER (WHERE uninstalled)  AS uninstalled
 FROM profiles WHERE segment_name = 'lapsed_60d';''',
      'lang': 'sql'},
-    {'text': 'Reconcile the segment definition against the warehouse query, line by line, because a difference in one condition explains the whole gap.',
+    {'text': 'Reconcile the definition against the warehouse query, line by line, because one differing condition explains most of the gap.',
      'code': '''-- platform: last app open > 60 days
 -- warehouse: no event of type app_open in 60 days
--- the difference: a session that only sends profile updates, and users who never had an app_open
+-- the difference: users who never sent app_open at all, and sessions that only sent profile updates
 SELECT COUNT(*) FROM users u WHERE NOT EXISTS (
   SELECT 1 FROM events e WHERE e.user_id = u.id AND e.name = 'app_open' AND e.ts >= now() - interval '60 days'
 );''',
+     'lang': 'sql'},
+    {'text': 'Check the join between the device stream and the server stream, because the remaining gap is usually an identity split rather than a missing event.',
+     'code': '''-- the same person, two profiles, because login identified with a different key
+SELECT s.user_id, COUNT(DISTINCT s.profile_id) AS profiles
+FROM (
+  SELECT user_id, profile_id FROM platform_profiles WHERE source = 'sdk'
+  UNION ALL
+  SELECT user_id, profile_id FROM platform_profiles WHERE source = 'server'
+) s GROUP BY s.user_id HAVING COUNT(DISTINCT s.profile_id) > 1;''',
      'lang': 'sql'},
     {'text': 'Report conversion against delivered, not against segment size, and publish the reachable count next to the segment.',
      'code': '''# the only honest denominator for a campaign result
@@ -214,7 +230,7 @@ conversion_rate = conversions / delivered
 # and the report states: segment 84,000, reachable 49,000, delivered 47,000''',
      'lang': 'python'},
    ],
-   'final': 'The 23,000 difference was anonymous profiles and uninstalled users that the segment counted and no channel could reach. Reporting against delivered changed the campaign conversion rate from 1.1 to 2.0 percent and, more importantly, made the audience size mean something: 47,000 real people who could receive a message.'},
+   'final': 'The 23,000 difference had two causes. About 14,000 were anonymous profiles and uninstalled users the segment counted and no channel could reach. The other 9,000 were one audience split across two profiles, because the SDK identified with a device id at first launch and the server upload identified with the account id, and nothing merged them. Fixing the identify call to pass the persisted anonymous id collapsed the duplicate profiles and moved 9,000 people back into the segment. Reporting against delivered changed the campaign conversion rate from 1.1 to 2.0 percent, and the audience size finally meant something: 47,000 people who could receive a message.'},
  ],
  'mistakes': [
   {'title': 'Firing the signup event before identifying the user',
