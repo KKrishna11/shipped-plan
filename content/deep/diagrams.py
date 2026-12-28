@@ -340,3 +340,43 @@ DIAGRAMS["tokens-embeddings-and-context-windows"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["function-calling-and-structured-outputs"] = {"concept": {
+    "The loop: call, execute, return, continue": {
+        "svg": chain([
+            {"t": "Your request", "s": "messages plus the tool schemas", "f": "fails here: the schema allows anything, so the model can ask for anything"},
+            {"t": "Model returns a tool call", "s": "name and JSON arguments, not text", "f": "fails here: arguments arrive with a string where an integer belongs"},
+            {"t": "Your dispatcher", "s": "validates, authorises, then executes", "f": "fails here: validation is skipped and the argument reaches a query"},
+            {"t": "Tool result", "s": "data on success, an actionable error on failure", "f": "fails here: an exception kills the turn instead of telling the model what went wrong"},
+            {"t": "Model continues", "s": "reads the result and either calls again or answers", "f": "fails here: the same failing call repeats with no step cap"},
+            {"t": "Text answer", "s": "the sentence the customer sees", "f": "fails here: the answer invents a fact the tool never returned"},
+        ]),
+        "caption": "One turn of an agent, and the six places trust is lost.",
+        "steps": steps(
+            ("Your request", "sends the conversation and the tool schemas the model may choose from", "messages plus definitions: name, description, JSON Schema", "the schema is too permissive, so the model can ask for an arbitrary string where an id belongs: constrain types, ranges and allowed values at the schema level"),
+            ("Model returns a tool call", "names a tool and supplies arguments as JSON, or answers in text", "a tool_call with an id and an arguments string", "arguments arrive malformed or with the wrong type: parse them, and treat a parse failure as data rather than a crash"),
+            ("Your dispatcher", "validates against a typed model, checks permissions, then executes", "a result object, or a structured error", "validation is skipped and the argument goes into a query or a shell command: this is the injection path, and the typed model is the fix"),
+            ("Tool result", "returns data on success and a message the model can act on when it fails", "a JSON result appended as a tool message with the call id", "the handler raises, the turn dies, and the user sees a 500 for a recoverable problem: return errors as values with a hint"),
+            ("Model continues", "reads the result and decides whether to call again or answer", "another tool call, or the final text", "the same failing call repeats because nothing caps the loop: count steps, and fall back to a human at the cap"),
+            ("Text answer", "states what the tool returned, in the customer's language", "the message the person reads", "the model adds a delivery date the tool never returned: instruct it to use only tool results, and test the failure paths where it is tempted"),
+        ),
+    },
+    "Tools have side effects, so they need permissions": {
+        "svg": chain([
+            {"t": "The user's request", "s": "what they want, in their words", "f": "fails here: the request is ambiguous and the model picks the expensive reading"},
+            {"t": "Model proposes a call", "s": "a tool name and arguments", "f": "fails here: the model proposes a write the user did not ask for"},
+            {"t": "Policy check in code", "s": "role, amount, eligibility, ownership", "f": "fails here: the policy lives in the prompt and the model judges kindly"},
+            {"t": "Approval for the expensive cases", "s": "a human token, produced outside the model", "f": "fails here: approval is a reflex click with no detail shown"},
+            {"t": "Idempotent execution", "s": "a key derived from the intent, stored before the call", "f": "fails here: a retry becomes a second refund"},
+            {"t": "Audit and reconciliation", "s": "a log before the effect, a settlement file after", "f": "fails here: nothing reconciles, so the duplicate is found by the customer"},
+        ]),
+        "caption": "From a request to a side effect, with the gate at every step.",
+        "steps": steps(
+            ("The user's request", "says what they want, sometimes ambiguously", "the text the agent reads", "the request could mean 'tell me the policy' or 'refund me': ask when the difference costs money, rather than letting the model choose the expensive reading"),
+            ("Model proposes a call", "selects a tool and fills in arguments", "a proposal, with no effect", "it proposes issue_refund when the customer asked a question: the schema and description must say when not to use the tool"),
+            ("Policy check in code", "decides whether this user, for this order, may do this at all", "allow, deny, or escalate", "the policy was a paragraph in the system prompt, so the model weighed the customer's story against it: move every limit into a function"),
+            ("Approval", "asks a person for the expensive or irreversible cases", "a token the model cannot manufacture", "the dialog says 'approve refund' with no amount or order: show what will happen, to whom, for how much, or the click means nothing"),
+            ("Idempotent execution", "performs the effect once, however many times it is asked", "a result that a replay returns identically", "the gateway processed it, your call timed out, the agent retried: without a key you control, both succeeded and the customer got double"),
+            ("Audit and reconciliation", "records what happened and compares it against the counterparty's record", "a log line before the effect and a daily settlement match", "the duplicate is invisible in your logs because both calls succeeded: the settlement file is the only place it shows"),
+        ),
+    },
+}}
