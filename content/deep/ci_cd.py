@@ -17,95 +17,475 @@ PAGE = {
  },
  'concepts': [
   {'name': 'The pipeline as the only path to production',
-   'body': 'A pipeline is a control only if there is no other route. If a person can still copy a file to a server, the pipeline describes an intention rather than the system, and the next incident will be fixed outside it. The practical version: production credentials exist only inside the pipeline, humans deploy by triggering it, and the exception path is a documented break-glass that leaves a record. That is what makes every other property true, including knowing what is running and being able to go back.',
-   'lang': 'yaml',
-   'code': """# The deploy job is the only holder of production credentials
-deploy:
-  environment: production
-  needs: [build, test]
-  permissions:
-    id-token: write      # assume a role, store no key
-    contents: read
-  steps:
-    - uses: actions/checkout@v4
-    - run: ./deploy.sh --image "$IMAGE_DIGEST"   # digest, not a tag"""},
+   'body': "A pipeline is a control only if there is no other route to production. If a person can still copy a file onto a server, the pipeline is a suggestion, and the first incident will be fixed by the person who took the shortcut rather than by the process. Making it the only route is a permissions decision, not a tooling one: no human has write access to production, the deploy identity belongs to the pipeline, and every change to production is a commit that produced a run. That also makes the audit trivial, since the question who deployed this becomes a link to a run rather than an interview. Two exceptions have to be designed rather than discovered: the break-glass path for an outage, which should be an explicit role with an alert on its use, and the data fix, which should be a job in the same pipeline rather than a query run by hand in a console nobody logged.",
+   'code': r'''# the only identity that can change production is the pipeline's, and it is assumable only by the pipeline
+resource "aws_iam_role" "deploy" {
+  name = "gh-deploy"
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = aws_iam_openid_connect_provider.github.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = {
+        StringEquals = { "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com" }
+        StringLike   = { "token.actions.githubusercontent.com:sub" = "repo:acme/orders:ref:refs/heads/main" }
+      }
+    }]
+  })
+}
+
+# break-glass: a role a human can assume only with an approval, and it pages when used
+resource "aws_iam_role" "break_glass" {
+  name                 = "prod-break-glass"
+  max_session_duration = 3600
+  assume_role_policy   = jsonencode({ Version = "2012-10-17", Statement = [{
+    Effect    = "Allow"
+    Principal = { AWS = "arn:aws:iam::111122223333:role/oncall" }
+    Action    = "sts:AssumeRole"
+  }] })
+}''',
+   'lang': 'hcl'},
   {'name': 'Build once and promote the artefact',
-   'body': 'The artefact that is tested must be the artefact that runs. Building again for production means the thing you verified and the thing you shipped differ by a compiler, a dependency resolution or a base image, and nobody can prove otherwise. The pattern is one build producing an immutable artefact tagged with the commit, referenced by digest, promoted through environments unchanged. Configuration comes from the environment, never from a rebuild, and a rebuild for a config change is the smell that the boundary is in the wrong place.',
-   'lang': 'bash',
-   'code': """# Tag with the commit for humans, deploy by digest for certainty
-docker build -t registry.example.com/app:${GIT_SHA} .
-docker push registry.example.com/app:${GIT_SHA}
-
-DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' registry.example.com/app:${GIT_SHA})
-# deploy "$DIGEST" to staging, then to production: the same bytes"""},
+   'body': "The artefact that is tested must be the artefact that runs, and the way that fails is a pipeline that builds again for each environment, which means the thing that reached production was compiled after the tests and by a machine with different cache state. The fix is structural: one build step produces an immutable artefact with a version that is the commit, every later stage downloads that artefact by version, and nothing rebuilds. That gives three properties for free. A rollback is a redeploy of a known artefact rather than a rebuild of old code against new dependencies. A staging test is meaningful because it ran the same bytes. And the artefact can be signed and its provenance recorded, which is what supply-chain checks look for. The one thing to watch is the build's own nondeterminism, a dependency resolved from a floating range or a base image pulled as latest, because that turns one artefact into a different one on the next build and the version number stops meaning anything.",
+   'code': r'''# build once, tag with the commit, and promote the same digest everywhere
+name: ci
+on: { push: { branches: [main] } }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs: { digest: ${{ steps.push.outputs.digest }} }
+    steps:
+      - uses: actions/checkout@v4
+      - id: push
+        run: |
+          IMAGE=ghcr.io/acme/orders
+          docker build -t "$IMAGE:$GITHUB_SHA" .
+          docker push "$IMAGE:$GITHUB_SHA"
+          echo "digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE:$GITHUB_SHA")" >> "$GITHUB_OUTPUT"
+  deploy_staging:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          # the digest, not the tag: the tag can be moved, the digest cannot
+          kubectl set image deploy/orders orders=${{ needs.build.outputs.digest }} -n staging
+          kubectl rollout status deploy/orders -n staging --timeout=120s''',
+   'lang': 'yaml'},
   {'name': 'Tests that fail the build, and the ones that only warn',
-   'body': 'A test suite in a pipeline has a job: to stop a change that is wrong. That requires a decision per test about whether its failure blocks, because a suite where everything blocks gets bypassed and a suite where nothing blocks is decoration. Fast deterministic tests block; flaky tests are quarantined and fixed rather than retried until green; slow suites run in parallel or after merge with a clear consequence. The most useful signal is time to feedback: if the pipeline takes forty minutes, people stop waiting for it and start merging on hope.',
-   'lang': 'yaml',
-   'code': """jobs:
-  test:
+   'body': "A test suite in a pipeline has one job: to stop a change that is wrong. That requires a decision per test about whether a failure blocks the merge, and the decision is about confidence rather than about the test's name. Unit tests and contract tests block, because a failure means the code is wrong. A flaky end-to-end test that fails one run in five blocks nothing useful and trains people to re-run, so it should be quarantined, fixed, or moved to a nightly job rather than retried in the pipeline. Linters and coverage thresholds warn by default, because a coverage number is a weak signal and a lint rule that blocks a hotfix teaches people to disable the linter. The rule that keeps the suite trusted is that a red pipeline means a real problem, and the way to keep it is to delete or quarantine the tests that are not, deliberately and with a date, rather than letting them sit there teaching everyone to ignore the colour.",
+   'code': r'''# one decision per suite, written down where the pipeline reads it
+name: test
+on: [pull_request]
+jobs:
+  unit:
+    runs-on: ubuntu-latest
     steps:
-      - run: npm ci
-      - run: npm test -- --ci          # blocks: deterministic, fast
-      - run: npm run lint              # blocks: cheap, catches real mistakes
-  integration:
-    needs: test
-    if: github.event_name == 'pull_request'
+      - uses: actions/checkout@v4
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: pytest -q tests/unit --maxfail=1        # blocks: a failure is a wrong answer
+  contract:
+    runs-on: ubuntu-latest
     steps:
-      - run: ./scripts/integration.sh  # blocks on main, warns on a draft PR"""},
+      - uses: actions/checkout@v4
+      - run: pytest -q tests/contract                # blocks: the client would break
+  lint:
+    runs-on: ubuntu-latest
+    continue-on-error: true                          # warns: never blocks a hotfix
+    steps:
+      - uses: actions/checkout@v4
+      - run: ruff check .
+  e2e:
+    runs-on: ubuntu-latest
+    continue-on-error: true                          # quarantined until it stops flaking
+    steps:
+      - uses: actions/checkout@v4
+      - run: npx playwright test --grep @journey''',
+   'lang': 'yaml'},
   {'name': 'Environments, secrets and configuration per stage',
-   'body': 'The same artefact behaves differently in staging and production because of configuration, and that difference is where most "works in staging" incidents live. Configuration belongs in the environment, injected at deploy time, with a schema so a missing value fails the deploy rather than the first request. Secrets belong in a secret store the pipeline reads at runtime, never in the repository and never baked into an image, because an image is copied to registries and caches. The environment boundary should be a set of values and a set of credentials, and nothing else.',
-   'lang': 'yaml',
-   'code': """# Values per environment, secrets fetched at deploy time
-env:
-  DATABASE_URL: ${{ secrets.DATABASE_URL }}      # from the store, not the repo
-  LOG_LEVEL: info
-  FEATURE_FLAGS: "checkout_v2=false"
-# A missing required value fails at startup, not on the first request"""},
+   'body': "The same artefact behaves differently in staging and production because of configuration, and that difference is where most deploy incidents live: a missing variable, a wrong endpoint, a secret from the wrong account. Three rules reduce it. Configuration lives outside the artefact and is versioned as infrastructure, so the diff of a change to production is reviewable. Secrets are fetched at deploy time from a secret manager by the pipeline's identity, never stored in the repository or in a pipeline variable that a viewer can read. And the environments differ only in values, not in shape, so a variable that exists in staging and not in production is a failure the pipeline catches by comparing the two schemas rather than the first request that reads it. The pattern that catches the rest is a startup check in the application that fails fast when a required variable is missing, so a bad deploy dies in the rollout rather than at the first customer.",
+   'code': r'''# configuration per environment, compared before the deploy rather than after the incident
+import os, sys
+
+REQUIRED = {
+    "DATABASE_URL", "REDIS_URL", "STRIPE_KEY", "SENTRY_DSN", "FEATURE_CHECKOUT_V2",
+}
+
+def check_env(env: dict, strict: bool = True) -> list[str]:
+    missing = sorted(REQUIRED - set(env))
+    if strict and missing:
+        sys.exit(f"missing configuration: {', '.join(missing)}")
+    return missing
+
+# in the app: fail at startup, not at the first request that needs the variable
+def require(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(f"{name} is not set")      # the rollout fails, the customers do not
+    return value
+
+if __name__ == "__main__":
+    print("staging missing:", check_env(os.environ, strict=False))
+    print("database:", require("DATABASE_URL").split("@")[-1])   # host only, never the password''',
+   'lang': 'python'},
   {'name': 'Deploy strategies: rolling, blue-green and canary',
-   'body': 'A rolling deploy replaces instances in batches and is the default because it needs no extra capacity; its weakness is that two versions run at once, so the code has to tolerate that. Blue-green runs two full environments and switches traffic, which gives an instant switch back and costs double the capacity during the change. A canary sends a small share of traffic to the new version and watches error rate and latency before widening, which catches the failures that only appear under real load. The choice is about what you can measure: a canary without a good error signal is a slow rolling deploy.',
-   'lang': 'yaml',
-   'code': """# A canary that widens only when the metrics agree
-strategy:
-  canary:
-    steps:
-      - setWeight: 5
-      - pause: {duration: 300}
-      - analysis: {templates: [error-rate, p95-latency]}
-      - setWeight: 25
-      - pause: {duration: 600}
-      - setWeight: 100"""},
+   'body': "Three ways to move traffic from the old version to the new, and the choice is about how bad a bad version is. A rolling deploy replaces instances in batches and needs no extra capacity, which is why it is the default; its weakness is that both versions serve traffic at once, so a schema change or a cache format change has to be compatible in both directions. Blue-green runs the new version alongside the old and flips the router, which gives an instant rollback and costs double the capacity during the deploy. A canary sends a small share of traffic to the new version and watches the error rate and the latency before moving the rest, which is the only strategy that catches a bug that appears under real traffic rather than in a test. The rule that makes any of them work is that the rollback decision is automated: a canary without an alarm that reverts is just a slow deploy.",
+   'code': r'''# a canary that reverts itself, so the decision is not a person watching a dashboard
+apiVersion: flagger.app/v1beta1
+kind: Canary
+metadata: { name: orders, namespace: prod }
+spec:
+  targetRef: { apiVersion: apps/v1, kind: Deployment, name: orders }
+  progressDeadlineSeconds: 120
+  service:
+    port: 80
+  analysis:
+    interval: 30s
+    threshold: 2                 # two failed checks and it rolls back
+    maxWeight: 50
+    stepWeight: 10               # 10, 20, 30, 40, 50, then promote
+    metrics:
+      - name: request-success-rate
+        thresholdRange: { min: 99 }
+        interval: 30s
+      - name: request-duration
+        thresholdRange: { max: 300 }     # p99 in milliseconds
+        interval: 30s
+    webhooks:
+      - name: load-test
+        url: http://loadtester.prod/run
+        timeout: 30s''',
+   'lang': 'yaml'},
   {'name': 'Migrations and backwards-compatible schema changes',
-   'body': 'A deploy that changes code and schema at the same time cannot be rolled back, because the old code cannot run against the new schema and the new code cannot run against the old one. The way out is to separate the two: add the new column and backfill while the old code ignores it, deploy code that writes both, then read the new one, then remove the old. Each step is deployable and reversible on its own. This is the expand and contract pattern, and it is what makes a canary meaningful for a database-backed service.',
-   'lang': 'sql',
-   'code': """-- step 1: expand, additive only, old code unaffected
-ALTER TABLE orders ADD COLUMN status_v2 text;
+   'body': "A deploy that changes code and schema at the same time cannot be rolled back, because the old code cannot run against the new schema. The way out is the expand and contract pattern: add the new column or table in one deploy while the old code ignores it, write to both in a second deploy while the read still uses the old one, switch the read in a third, and drop the old column in a fourth, weeks later. Each step is compatible with the version before and after it, which is what makes a rollback safe at any point. The other half is the migration's own mechanics: it has to be idempotent, it has to run before the new code needs it, and on a large table it has to be online, since a lock on a table with fifty million rows is an outage that the deploy caused. Two rules worth writing down: no migration that drops or renames in the same release as the code that stops using it, and every migration tested against a copy of production data at production size.",
+   'code': r'''-- expand and contract, in four releases, each compatible with the one before it
 
--- step 2: deploy code that writes both columns
--- step 3: backfill and verify counts
-UPDATE orders SET status_v2 = status WHERE status_v2 IS NULL;
+-- release 1: add the column, nullable, no default that rewrites the table
+ALTER TABLE orders ADD COLUMN total_minor BIGINT;
+UPDATE orders SET total_minor = ROUND(total * 100) WHERE total_minor IS NULL;  -- batched, in chunks
 
--- step 4: read status_v2, then stop writing status
--- step 5: contract, in a later release
-ALTER TABLE orders DROP COLUMN status;"""},
+-- release 2: the code writes both columns, reads the old one
+--   INSERT INTO orders (..., total, total_minor) VALUES (..., ?, ?)
+
+-- release 3: the code reads total_minor and stops writing total
+-- release 4, after a rollback window: the old column goes
+ALTER TABLE orders DROP COLUMN total;
+
+-- the check that a migration is safe to run while the app is live
+SELECT relname, n_live_tup, pg_size_pretty(pg_total_relation_size(relid)) AS size
+FROM pg_stat_user_tables
+WHERE relname = 'orders';''',
+   'lang': 'sql'},
   {'name': 'Rollback that is a deploy, not a repair',
-   'body': 'The ability to go back is a property of the pipeline, not of a person with a backup. Rolling back means deploying the previous artefact, which requires that the artefact still exists, that the database change was compatible, and that the pipeline can do it in one action. A rollback that needs a manual restore takes an hour and loses data written since the backup. The practice: keep the last few artefacts, deploy by digest so the previous one is addressable, and rehearse the rollback before you need it.',
-   'lang': 'bash',
-   'code': """# Roll back by deploying the previous digest, through the same pipeline
-aws ecs update-service --cluster prod --service api \\
-  --task-definition api:41        # the revision that was running before
+   'body': "The ability to go back is a property of the pipeline, not of a person with a backup. Rolling back means deploying the previous artefact, which is why build-once and immutable tags matter: the previous version still exists, unchanged, and the command is the same command with an earlier version. Three things have to be true for that to work. The database change is backward compatible, or the rollback is a data loss rather than a revert. The configuration is versioned with the artefact, since a rollback that keeps the new configuration is a half rollback. And the decision is rehearsed, because the first time a team rolls back should not be during an incident. The distinction worth keeping sharp is rollback versus roll-forward: a bad deploy is a rollback, a bad data migration is usually a roll-forward with a fix, and knowing which one you are in is the first question in the incident channel.",
+   'code': r'''#!/usr/bin/env bash
+# rollback is the same pipeline, pointed at the previous version, and it is rehearsed
+set -euo pipefail
 
-# Prove the path exists before the incident, not during it
-./deploy.sh --image "$PREVIOUS_DIGEST" --dry-run"""},
+current="$(kubectl get deploy orders -n prod -o jsonpath='{.spec.template.spec.containers[0].image}')"
+previous="$(kubectl rollout history deploy/orders -n prod --revision="$(( $(kubectl rollout history deploy/orders -n prod | tail -2 | head -1 | awk '{print $1}') ))")"
+
+echo "current:  $current"
+echo "rolling back to the previous revision"
+kubectl rollout undo deploy/orders -n prod
+kubectl rollout status deploy/orders -n prod --timeout=120s
+
+# prove it: the version endpoint reports the commit, and the error rate settles
+curl -fsS https://api.example.com/version
+kubectl logs -n prod deploy/orders --since=2m | grep -c '"level":"error"' || true''',
+   'lang': 'bash'},
   {'name': 'Pipeline security: OIDC, pinned actions and provenance',
-   'body': 'A pipeline holds the credentials that can change production, which makes it the most valuable thing in the repository. Three controls do most of the work: federation instead of stored secrets, so the credential expires and is tied to a repository and branch; pinned action versions by commit SHA, so an upstream tag cannot be moved under you; and a record of what was built from which commit, so an artefact can be traced. The failure that gets exploited is a workflow that runs untrusted pull request code with production secrets available.',
-   'lang': 'yaml',
-   'code': """# Pin by SHA: a tag can be repointed, a commit cannot
-- uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11  # v4.1.1
-- uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e034513  # v4
-  with:
-    role-to-assume: arn:aws:iam::123456789012:role/gh-deploy
-    aws-region: ap-south-1
-# pull_request from a fork: no secrets, no production role"""},
+   'body': "A pipeline holds the credentials that can change production, which makes it the most valuable thing in the repository and the usual way in. Four controls cover most of the risk. No long-lived cloud keys: the pipeline federates through OIDC, assumes a role scoped to the environment, and the trust policy restricts it to a branch and a repository. Third-party actions pinned to a commit SHA rather than a tag, because a tag can be moved and a compromised action runs with your token. The token's permissions declared explicitly and kept minimal, since a workflow that does not need write access should not have it. And provenance recorded, so the artefact carries a signed statement of which repository, commit and workflow built it, which is what lets you answer whether the thing in production came from the code you reviewed. The gap to watch is a pull request workflow that runs untrusted code with a secret available, which is the classic way a fork reads your tokens.",
+   'code': r'''name: deploy
+on: { push: { branches: [main] } }
+
+permissions:
+  contents: read
+  id-token: write          # only what OIDC needs, nothing more
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      # pinned to a commit SHA: a tag can be moved under you
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11
+      - uses: aws-actions/configure-aws-credentials@e3dd6a429d7300a6a4c196c26e071d42e034513
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/gh-deploy
+          aws-region: ap-south-1
+      - name: build with provenance
+        run: |
+          docker buildx build --provenance=true --sbom=true \
+            --tag "$IMAGE:$GITHUB_SHA" --push .
+      # a pull_request workflow must never have secrets: forks can read them
+      # on: pull_request with no secrets and no id-token: write''',
+   'lang': 'yaml'},
+  {'name': 'Quality gates and coverage',
+   'body': "A quality gate is a rule the pipeline enforces about what may merge, and the ones worth having are few. Tests pass, the contract check passes, the build produces an artefact, and the coverage of changed lines does not fall, which is stricter and more useful than a total coverage number because it asks whether the new code is tested rather than whether the old code is. A total coverage threshold is easy to satisfy with tests that assert nothing, and it punishes a team for deleting dead code. Two additions make a gate useful rather than annoying: a security scan on dependencies with a threshold that means something, and a check that the migration is reversible. Everything else, style, complexity, a lint rule, belongs in the editor and in review, because a gate that blocks a hotfix on a formatting rule teaches people to bypass gates.",
+   'code': r'''# gates that mean something, and a coverage rule about the change rather than the repo
+name: gate
+on: [pull_request]
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - name: tests
+        run: pytest -q --cov=app --cov-report=xml
+      - name: coverage of changed lines only
+        run: |
+          pip install diff-cover
+          diff-cover coverage.xml --compare-branch=origin/main --fail-under=80
+      - name: dependencies with known vulnerabilities
+        run: pip-audit --strict --ignore-vuln GHSA-xxxx-xxxx-xxxx   # an explicit, dated exception
+      - name: migration is reversible
+        run: |
+          alembic upgrade head && alembic downgrade -1 && alembic upgrade head''',
+   'lang': 'yaml'},
+  {'name': 'Feature flags and decoupling deploy from release',
+   'body': "Deploying and releasing are two different events, and separating them is what makes a pipeline safe for a team that ships often. The deploy puts code in production with the new path off; the release turns it on for a percentage, a cohort or one customer. That decoupling gives three things: a bad change is switched off in seconds without a rollback, a feature can be tested on production traffic before it is announced, and a long-lived branch stops being necessary because unfinished work can ship behind a flag. The cost is debt, because a flag is a branch in the code that nobody deletes. The discipline that keeps it manageable is a default that is safe when the flag service is unreachable, an owner and a removal date on every flag, and a test that fails when a flag has been at one hundred percent for more than a release cycle.",
+   'code': r'''# the flag lifecycle, enforced: every flag has an owner, a default and a removal date
+FLAGS = {
+    "checkout_v2":     {"owner": "payments", "default": False, "remove_by": "2027-02-01", "rollout": 10},
+    "search_rerank":   {"owner": "search",   "default": False, "remove_by": "2027-03-15", "rollout": 0},
+    "new_invoice_pdf": {"owner": "billing",  "default": True,  "remove_by": "2027-01-10", "rollout": 100},
+}
+
+import datetime, sys
+
+def stale(flags: dict, today: datetime.date) -> list[str]:
+    """Flags at 100 percent past their date are dead code with a switch attached."""
+    return [name for name, f in flags.items()
+            if f["rollout"] == 100 and datetime.date.fromisoformat(f["remove_by"]) < today]
+
+def enabled(flags: dict, name: str, user_id: str, service_ok: bool) -> bool:
+    f = flags.get(name)
+    if f is None:
+        return False
+    if not service_ok:
+        return f["default"]                  # the flag service is down: ship the shipped behaviour
+    return hash(f"{name}:{user_id}") % 100 < f["rollout"]
+
+print("stale flags:", stale(FLAGS, datetime.date(2027, 1, 15)))
+print("enabled for user:", enabled(FLAGS, "checkout_v2", "u_88", service_ok=True))''',
+   'lang': 'python'},
+  {'name': 'Approvals and manual gates',
+   'body': "A manual approval is a deliberate slow point, and the ones worth having are the ones where a person has information the pipeline does not: a change to a pricing rule that needs a commercial owner, a migration on a large table that needs a database engineer, a deploy during a freeze. The approval should be attached to the environment rather than to a person's memory, so the pipeline waits at the gate instead of someone announcing in a channel that they will deploy at four. Two failure modes are worth designing against. An approval that everyone can give is an approval nobody owns, so name the group and require one of them. And an approval that is granted automatically by a bot, because the button was the only way to make the pipeline green, is worse than no gate, since it produces a record of a decision nobody made. Keep the gates few, put the reason next to each one, and review them quarterly.",
+   'code': r'''# the gate belongs to the environment, with a named approver and a reason
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      reason: { description: "why this release now", required: true }
+
+jobs:
+  prod:
+    runs-on: ubuntu-latest
+    environment:
+      name: production          # GitHub holds the required reviewers and the wait timer
+      url: https://api.example.com
+    steps:
+      - name: record the approval
+        run: |
+          echo "approved by ${{ github.actor }} for: ${{ inputs.reason }}" | tee approval.txt
+      - name: deploy
+        run: ./deploy.sh --version "${{ github.sha }}"
+      - name: freeze check
+        run: |
+          # a code freeze is a rule the pipeline can read, not a message in a channel
+          if [ -f .freeze ] && [ "$(cat .freeze)" = "true" ]; then
+            echo "release freeze in effect"; exit 1
+          fi''',
+   'lang': 'yaml'},
+  {'name': 'Infrastructure as code in the pipeline',
+   'body': "If the infrastructure is created by hand, the pipeline deploys an application into a world it does not describe, and the first environment rebuild is an archaeology project. Infrastructure as code in the pipeline means the same flow as the application: a plan on the pull request that a reviewer reads, an apply on merge by the pipeline's identity, and state that is locked and stored remotely. The properties that matter are that the plan is reviewed as part of the change, that the apply runs with the same identity every time rather than a person's credentials, and that a drift detection job runs on a schedule, because the console will be used during an incident and the code will no longer be the truth. Two habits keep it safe: a plan that shows no changes when nothing changed, which is the sign the code actually describes the world, and destructive changes flagged separately, since a plan that deletes a database reads like every other plan line.",
+   'code': r'''# plan on the pull request, apply on merge, and detect drift on a schedule
+name: infra
+on:
+  pull_request: { paths: ["infra/**"] }
+  push: { branches: [main], paths: ["infra/**"] }
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions: { id-token: write, contents: read, pull-requests: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with: { role-to-assume: arn:aws:iam::111122223333:role/tf-plan, aws-region: ap-south-1 }
+      - working-directory: infra
+        run: |
+          terraform init -input=false
+          terraform plan -input=false -out=tfplan -no-color | tee plan.txt
+          grep -E 'will be (created|destroyed|replaced)' plan.txt || echo "no changes"
+      - name: apply on main only
+        if: github.ref == 'refs/heads/main'
+        working-directory: infra
+        run: terraform apply -input=false -auto-approve tfplan''',
+   'lang': 'yaml'},
+  {'name': 'Ephemeral and preview environments',
+   'body': "A preview environment is a full deployment of a branch, with its own URL and its own data, created when the pull request opens and destroyed when it merges. It changes review from reading a diff to using the thing, which is worth the cost for anything with a user interface or an integration, and it is the only way a product owner can approve a change before it reaches staging. The cost is real: every environment needs compute, a database and secrets, so the pattern that works is one shared cluster with a namespace or a schema per branch, seeded with a small deterministic dataset, and a hard rule that preview environments are deleted after a few days. Two failure modes are common. Preview environments that point at shared production-like data, which turns a preview into a data leak. And preview environments that nobody deletes, which is a slow bill and a slow cluster.",
+   'code': r'''# one namespace per pull request, seeded, with a TTL that deletes it
+name: preview
+on:
+  pull_request: { types: [opened, synchronize, reopened, closed] }
+
+jobs:
+  up:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          NS="preview-pr-${{ github.event.number }}"
+          kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl -n "$NS" create secret generic db --from-literal=url="$PREVIEW_DB_URL" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          helm upgrade --install orders ./chart -n "$NS" \
+            --set image.tag="${{ github.sha }}" --set seed.demoData=true
+          kubectl -n "$NS" annotate namespace "$NS" ttl-hours=72 --overwrite
+          echo "https://pr-${{ github.event.number }}.preview.example.com" >> "$GITHUB_STEP_SUMMARY"
+  down:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - run: kubectl delete namespace "preview-pr-${{ github.event.number }}" --ignore-not-found''',
+   'lang': 'yaml'},
+  {'name': 'DORA metrics and deployment frequency',
+   'body': "Four numbers describe how a delivery process is doing: deployment frequency, lead time from commit to production, change failure rate, and time to restore. They are useful because they are hard to game in isolation: shipping more often raises the first and exposes a high failure rate, and a low failure rate achieved by shipping rarely shows up in the third and fourth. Measure them from the pipeline rather than from a survey, since every deploy is already an event with a timestamp and every incident has a start and an end. Two cautions. The numbers describe a system, not people, and using them to rank teams produces smaller batches and hidden failures rather than better delivery. And the direction matters more than the absolute value, because a team at weekly deploys with a low failure rate is doing better than one at hourly deploys that breaks production twice a day.",
+   'code': r'''# the four numbers, from events the pipeline and the incident tool already record
+from datetime import datetime, timedelta
+
+deploys = [datetime(2026, 12, 1, 9), datetime(2026, 12, 1, 14), datetime(2026, 12, 2, 11),
+           datetime(2026, 12, 2, 16), datetime(2026, 12, 4, 10)]
+commits = {datetime(2026, 12, 1, 9): datetime(2026, 11, 30, 17),   # deploy time -> first commit
+           datetime(2026, 12, 1, 14): datetime(2026, 12, 1, 10),
+           datetime(2026, 12, 2, 11): datetime(2026, 12, 1, 9),
+           datetime(2026, 12, 2, 16): datetime(2026, 12, 2, 12),
+           datetime(2026, 12, 4, 10): datetime(2026, 12, 3, 15)}
+incidents = [(datetime(2026, 12, 2, 12), datetime(2026, 12, 2, 13, 10))]
+
+days = 7
+print("deployment frequency:", round(len(deploys) / days, 2), "per day")
+lead = [(d - commits[d]).total_seconds() / 3600 for d in deploys]
+print("lead time, median hours:", round(sorted(lead)[len(lead) // 2], 1))
+print("change failure rate:", round(100 * len(incidents) / len(deploys), 1), "%")
+restore = [(end - start).total_seconds() / 60 for start, end in incidents]
+print("time to restore, minutes:", [round(r) for r in restore])''',
+   'lang': 'python'},
+  {'name': 'Pipeline as code',
+   'body': "A pipeline defined in a user interface is a pipeline that cannot be reviewed, tested or reproduced, and the first time it matters is when it breaks and nobody knows what changed. Pipeline as code puts the definition in the repository next to the code it builds, so a change to the build is a pull request with a diff, a reviewer and a history. It also makes the pipeline reusable: a shared workflow or a template for the common build, test and deploy steps, with the per-repository part small enough to read. Two habits make it work in practice. Test the pipeline itself on a branch before merging, using a manual trigger and a dry-run flag, because a broken pipeline definition blocks everyone. And keep the definition small, since a five-hundred-line pipeline file with conditions for every service is a program nobody reviews, and the fix is to move the logic into a script the pipeline calls.",
+   'code': r'''# the pipeline file is small; the logic lives in scripts that can be run locally
+name: build
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:            # so the pipeline can be tested on a branch
+
+jobs:
+  build:
+    uses: acme/ci/.github/workflows/python-service.yml@v3     # the shared template
+    with:
+      service: orders
+      python: "3.12"
+      run_migrations: true
+    secrets: inherit
+
+  # and the step that would otherwise be forty lines of shell inside the yaml
+  verify:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/verify.sh --service orders --sha "$GITHUB_SHA"''',
+   'lang': 'yaml'},
+  {'name': 'Notifications and deploy observability',
+   'body': "A deploy is an event that changes production, so it belongs in the same timeline as the metrics and the errors. That means a deploy marker on the dashboards, a message in the channel that owns the service with the version, the change and the person, and a link to the run. Without it, every incident starts with a debate about whether the deploy was related, and the answer is usually visible in one graph if the deploy was marked. The other half is the noise budget: a channel that announces every green build is a channel nobody reads, so notify on failures and on production deploys, and keep the success notifications in the pipeline's own history. Two additions pay for themselves quickly: the deploy marker in the APM tool, so a latency change correlates with a version, and a check after five minutes that compares the error rate and the p99 against the previous hour and posts the result in the same thread.",
+   'code': r'''# a deploy marker plus a post-deploy check, posted once, in the thread that matters
+import time
+import requests
+
+def post_deploy_check(base_url: str, version: str, window_minutes: int = 5) -> dict:
+    time.sleep(window_minutes * 60)
+    errors = requests.get(f"{base_url}/internal/metrics/errors", params={"window": "5m"}).json()
+    latency = requests.get(f"{base_url}/internal/metrics/latency", params={"window": "5m"}).json()
+    before = requests.get(f"{base_url}/internal/metrics/baseline", params={"window": "1h"}).json()
+
+    verdict = {
+        "version": version,
+        "error_rate": errors["rate"],
+        "error_rate_before": before["error_rate"],
+        "p99_ms": latency["p99"],
+        "p99_ms_before": before["p99"],
+    }
+    verdict["ok"] = (errors["rate"] <= before["error_rate"] * 1.5 and latency["p99"] <= before["p99"] * 1.3)
+    return verdict
+
+def announce(webhook: str, verdict: dict) -> None:
+    icon = "white_check_mark" if verdict["ok"] else "rotating_light"
+    requests.post(webhook, json={"text": (
+        f":{icon}: deploy {verdict['version']}: errors {verdict['error_rate']:.2%} "
+        f"(was {verdict['error_rate_before']:.2%}), p99 {verdict['p99_ms']}ms "
+        f"(was {verdict['p99_ms_before']}ms)")})''',
+   'lang': 'python'},
+  {'name': 'Smoke tests after deploy',
+   'body': "A smoke test is the smallest set of checks that proves a deployment is alive and doing its job, and it runs against the deployed environment rather than against a mock. It should be a handful of requests: the health endpoint, one read that touches the database, one write that is safe to repeat, and one call to the most important dependency. The point is to catch the class of failure the unit tests cannot see, a missing environment variable, a migration that did not run, a security group that blocks the new pod, and to catch it in a minute rather than in the first customer's error report. Two rules keep it useful. Make the write idempotent or clean up after itself, because a smoke test that leaves data behind is a support ticket per deploy. And run it as part of the pipeline with the ability to fail the deploy, since a smoke test that reports and continues is a dashboard rather than a gate.",
+   'code': r'''# the smoke test that runs after the deploy and fails the pipeline
+import sys
+import uuid
+import requests
+
+BASE = sys.argv[1] if len(sys.argv) > 1 else "https://api.example.com"
+
+def check(name: str, ok: bool, detail: str = "") -> bool:
+    print(("PASS " if ok else "FAIL ") + name + (" " + detail if detail else ""))
+    return ok
+
+def main() -> int:
+    results = []
+    health = requests.get(f"{BASE}/healthz", timeout=5)
+    results.append(check("health", health.status_code == 200, str(health.status_code)))
+
+    listing = requests.get(f"{BASE}/v1/products", params={"limit": 1}, timeout=5)
+    results.append(check("read path", listing.status_code == 200 and "items" in listing.json()))
+
+    key = f"smoke-{uuid.uuid4()}"
+    write = requests.post(f"{BASE}/v1/carts", json={"key": key}, timeout=5)
+    results.append(check("write path", write.status_code == 201))
+    if write.status_code == 201:
+        cleanup = requests.delete(f"{BASE}/v1/carts/{key}", timeout=5)   # leave nothing behind
+        results.append(check("cleanup", cleanup.status_code == 204))
+
+    return 0 if all(results) else 1
+
+sys.exit(main())''',
+   'lang': 'python'},
+  {'name': 'Trunk-based development',
+   'body': "Trunk-based development means everyone commits to one branch, at least daily, and any change that cannot be finished in a day ships behind a flag rather than in a branch. It is the practice that makes the rest of the pipeline worth having, because a long-lived branch is a merge conflict deferred, a test suite that runs against code nobody has integrated, and a review that cannot reason about the interaction between two changes. The requirements are unglamorous and all necessary: fast tests, so a commit gets a verdict in minutes; a feature flag system, so unfinished work can merge; small pull requests, so a review is a conversation rather than an afternoon; and a pipeline that can deploy any commit, so main is always releasable. The failure mode is a team that adopts the branch model without the flags and the tests, and ends up with a broken main and a culture of re-running the pipeline until it goes green.",
+   'code': r'''# the checks that make a shared trunk safe: small changes, fast feedback, always releasable
+from datetime import datetime, timedelta
+
+def trunk_health(pull_requests: list[dict], pipeline_minutes: float) -> dict:
+    stale = [pr for pr in pull_requests if (datetime.now() - pr["opened_at"]) > timedelta(days=1)]
+    large = [pr for pr in pull_requests if pr["changed_lines"] > 400]
+    return {
+        "open_prs": len(pull_requests),
+        "older_than_a_day": len(stale),
+        "over_400_lines": len(large),
+        "pipeline_minutes": pipeline_minutes,
+        "trunk_ok": not stale and not large and pipeline_minutes <= 15,
+    }
+
+prs = [{"opened_at": datetime.now() - timedelta(hours=3), "changed_lines": 120},
+       {"opened_at": datetime.now() - timedelta(hours=30), "changed_lines": 640}]
+print(trunk_health(prs, pipeline_minutes=11))
+
+# and the rule that goes with it: a change that cannot finish today ships behind a flag
+# FLAG: checkout_v2 owner=payments default=false remove_by=2027-02-01''',
+   'lang': 'python'},
  ],
  'worked': [
   {'title': 'The deploy that could not be rolled back',
