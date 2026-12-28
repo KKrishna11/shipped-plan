@@ -92,11 +92,106 @@ deletion: profile delete + event deletion by distinct_id""",
     {
       'name': 'Export, warehouse sync, and cost control',
       'body': r"""Mixpanel is priced by event volume, so the two questions that keep the bill sane are what you send and how long you keep it. Export matters for the other direction: raw events can be exported to a warehouse through the export API or a native pipeline, which lets you join product behaviour with billing and support data. Do the join in the warehouse when the question needs other systems, and keep Mixpanel for the behavioural reports it is good at, because duplicating the same metric in two places guarantees two numbers. Plan the export around a stable event id so a re-import does not duplicate rows, and schedule it with a checkpoint rather than re-pulling everything each run. On cost, review the top events by volume monthly, stop sending what nobody queries, sample high-frequency interaction events, and bound property cardinality so a single noisy event cannot dominate the bill.""",
-      'code': r"""export: GET /api/2.0/export?from_date=...&to_date=...
-checkpoint: last exported event time, stored with the job
-warehouse join: events.distinct_id = users.id
-cost review: top 5 events by volume -> keep 2, sample the rest""",
+      'code': r"""# Mixpanel is priced by event volume, so the bill is decided at the client
+# the events nobody queries, ranked by volume, before you delete anything
+#   $pageview           4.1M / month   kept, but sampling the list-view variant
+#   product_impression  2.8M / month   never queried -> stop sending
+#   filter_applied      0.9M / month   keep, it explains the funnel drop
+
+# export with a stable id and a checkpoint, so a re-import does not duplicate
+GET /api/2.0/export?from_date=2026-12-01&to_date=2026-12-02&project_id=3
+# each row carries properties.$insert_id -> the idempotency key in the warehouse
+# store the last successful to_date, and start the next run from there""",
       'lang': 'text',
+    },
+    {
+              'name': "Debugging and live view",
+              'body': r"""Live View is the only place that shows what your instrumentation actually sent, as it arrives: the event name, every property with its type, the resolved distinct_id and the super properties attached at that moment. Reports are aggregated and delayed, so a funnel showing zero conversions tells you something is wrong without telling you what; Live View tells you whether the event fired, whether a property is a string where a number belongs, and whether the identity was still anonymous.
+
+A working loop is short. Send one event from the client with the SDK's debug flag on, open Live View filtered to that event name, and read the payload. A number arriving as the string "1250" rather than 1250, a missing super property, or a distinct_id that is still the generated anonymous id are the three failures that break every downstream report, and all three are visible in one line. Then check the Lexicon entry for the event: first seen, last seen and volume tell you whether another client is sending a different shape.
+
+A worked case: a payment event that appears in Live View with amount as a string, because the client read it from a form field. Every revenue report is empty until the type is fixed, and no report anywhere says "string". The mistake this prevents: debugging through reports. Changing a funnel's window, ordering and breakdown three times while the actual cause was a property type is an hour spent on the wrong layer.""",
+              'code': r"""// the SDK in debug mode logs every call to the console
+mixpanel.init('PROJECT_TOKEN', { debug: true, track_pageview: true });
+
+// the event as the client sends it
+mixpanel.track('order_paid', {
+  order_id: 'o-9',
+  amount: 1250,               // number, not '1250' - the report groups by type
+  currency: 'INR',
+  plan: 'pro',                // also a super property, so it is on every event
+});
+
+// then read it back in Live View, filtered to order_paid:
+//   event        order_paid
+//   distinct_id  user_42            <- not an anonymous id, so identify() ran first
+//   amount       1250 (number)      <- a string here breaks every revenue report
+//   $os / $browser / plan           <- super properties, attached automatically
+
+// and the Lexicon entry for order_paid: first seen, last seen, volume per client
+//   a second client sending amount as a string shows up as a type conflict""",
+              'lang': "js",
+    },
+    {
+              'name': "Attribution",
+              'body': r"""Attribution answers which touchpoint should get credit for a conversion, and the first thing to understand is that Mixpanel sees events, not impressions. It does not know about an ad someone saw unless something tells it: a utm parameter on the landing page, a referrer, or an explicit touchpoint event you send. The quality of every attribution report is therefore decided by what your client records at the moment of arrival.
+
+The durable approach is to store the answer at the edge. On the first visit, set first-touch properties on the profile once: source, medium, campaign, landing page and date. On every later visit, overwrite last-touch with the same fields. Those two profile properties let you compute either model, for any cohort, at any time, without re-deriving history, and they survive a change of report. Multi-touch needs touchpoint events with the same fields plus a model and a lookback window applied when the report runs.
+
+A worked case: a landing page that parses utm_source, utm_medium and utm_campaign, sets first touch once and last touch every time, then two reports comparing revenue by first touch and by last touch. The answers differ, which is the point: paid search wins on first touch, email wins on last. The mistake this prevents: reporting "the channel" from whichever property was set most recently, with no first-touch record, and then arguing about which channel works from two numbers that were never comparable.""",
+              'code': r"""// on every landing, before the first tracked event
+const params = new URLSearchParams(location.search);
+const touch = {
+  utm_source: params.get('utm_source'),
+  utm_medium: params.get('utm_medium'),
+  utm_campaign: params.get('utm_campaign'),
+  landing_page: location.pathname,
+};
+
+// first touch: written once per profile, never overwritten
+if (!mixpanel.get_property('first_touch_source')) {
+  mixpanel.people.set_once({
+    first_touch_source: touch.utm_source || 'direct',
+    first_touch_medium: touch.utm_medium || 'none',
+    first_touch_campaign: touch.utm_campaign || null,
+    first_touch_at: new Date().toISOString(),
+  });
+}
+
+// last touch: overwritten on every visit, so a later report can use either model
+mixpanel.people.set({
+  last_touch_source: touch.utm_source || 'direct',
+  last_touch_medium: touch.utm_medium || 'none',
+  last_touch_campaign: touch.utm_campaign || null,
+  last_touch_at: new Date().toISOString(),
+});
+
+// two reports, same cohort: revenue by first_touch_source and by last_touch_source
+// they disagree on purpose; report both rather than picking the flattering one""",
+              'lang': "js",
+    },
+    {
+              'name': "Paths and flows",
+              'body': r"""A Paths report takes one anchor event and shows the sequences that led to it or followed it, ranked by how many users took them, with a count at each step. It is exploratory rather than confirmatory: you do not need a hypothesis, which is what makes it useful after a funnel shows a drop you cannot explain. The settings decide the answer: direction (before or after the anchor), number of steps, whether to collapse repeated events, and whether to count users or events.
+
+Read it as a map of what happens, never as a cause. A path that appears often describes behaviour, and the same path can appear because the product encourages it or because it is the only route through the UI. High-cardinality events, such as a page_view whose name includes a URL parameter, fill the report with noise, so keep event names coarse and put detail in properties. A long tail of one-user sequences usually means the taxonomy is too granular rather than that users are unpredictable.
+
+A worked case: a checkout funnel that drops 30 percent between cart and payment, and a Paths report anchored on payment_started whose most common predecessor is a reload of the cart page. That is a hypothesis worth testing, and it came from looking rather than guessing. The mistake this prevents: reading a Paths chart as an experiment result and shipping a redesign on it, when the report only says what users did, never what would happen if the product changed.""",
+              'code': r"""# Paths, anchored on the step where the funnel drops
+anchor:      payment_started
+direction:   before            # what led here, not what followed
+steps:       5
+count by:    unique users
+collapse:    repeated events   # three cart_view in a row become one node
+
+# what it shows
+cart_view  ->  cart_view  ->  payment_started        1,840 users
+cart_view  ->  checkout_started -> payment_started   1,220 users
+cart_view  ->  cart_view  ->  cart_view -> payment_started  410 users   <- the reload tail
+
+# the reading: a large group reloads the cart before paying, which is a hypothesis
+# about a stale or slow cart, not proof of one. Test it; do not ship a redesign on it.""",
+              'lang': "text",
     },
   ],
   'worked': [
