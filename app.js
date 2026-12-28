@@ -465,7 +465,7 @@ function videoCard(v) {
     '<img loading="lazy" decoding="async" src="https://i.ytimg.com/vi/' + esc(v.id) + '/hqdefault.jpg" alt="" width="480" height="360">' +
     '<span class="video-btn" aria-hidden="true"></span></button>' +
     '<figcaption><span class="video-title">' + esc(v.title) + "</span>" +
-    '<span class="video-meta">' + esc(v.channel) + " · " + esc(v.length) + " · " + esc(v.views) + " views on YouTube</span>" +
+    '<span class="video-meta">' + esc(v.channel) + " · " + esc(v.length) + (v.views ? " · " + esc(v.views) + " views on YouTube" : "") + "</span>" +
     '<span class="video-why">Why this one: ' + esc(v.why) + "</span></figcaption></figure>";
 }
 
