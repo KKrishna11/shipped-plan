@@ -549,7 +549,8 @@ function reloadDeep(slug, again) {
 function readBar(slug) {
   return '<div class="read-bar"><button type="button" class="btn ghost read-toggle" data-read="' + esc(slug) + '">' +
     (isRead(slug) ? "Read — undo" : "Mark as read") + "</button>" +
-    '<span class="read-count">' + readCount() + " of " + totalPages() + " pages read</span></div>";
+    '<span class="read-count">' + readCount() + " of " + totalPages() + ' pages read</span>' +
+    '<a class="btn ghost read-toggle" href="#/quiz/skill/' + esc(slug) + '">Quiz me on this page</a></div>';
 }
 
 function viewDeep(slug) {
@@ -728,6 +729,169 @@ function viewDeep(slug) {
 
 
 
+
+/* ---------- quiz mode ---------- */
+var QUIZ = null;
+
+function quizPool(kind, slug) {
+  var deep = window.DEEP || {};
+  var out = [];
+  if (kind === "skill") {
+    var p = deep[slug];
+    if (!p || !p.interview) return out;
+    p.interview.forEach(function (q) {
+      out.push({ slug: slug, title: p.title || slug, q: q.q, a: q.a, kind: q.kind || "fundamentals" });
+    });
+    return out;
+  }
+  var r = roleBySlug(slug);
+  if (!r) return out;
+  r.skills.forEach(function (s) {
+    var page = deep[s.slug];
+    if (!page || !page.interview) return;
+    var weight = s.tier === "core" ? 3 : (s.tier === "important" ? 2 : 1);
+    page.interview.forEach(function (q) {
+      for (var i = 0; i < weight; i++) {
+        out.push({ slug: s.slug, title: page.title || s.slug, q: q.q, a: q.a, kind: q.kind || "fundamentals" });
+      }
+    });
+  });
+  return out;
+}
+
+function pickQuestions(pool, n) {
+  var copy = pool.slice();
+  for (var i = copy.length - 1; i > 0; i--) {
+    var j = Math.floor(Math.random() * (i + 1));
+    var t = copy[i]; copy[i] = copy[j]; copy[j] = t;
+  }
+  var seen = {}, out = [];
+  for (var k = 0; k < copy.length && out.length < n; k++) {
+    var key = copy[k].slug + "|" + copy[k].q;
+    if (seen[key]) continue;
+    seen[key] = true;
+    out.push(copy[k]);
+  }
+  return out;
+}
+
+function quizStart(kind, slug, label) {
+  var pool = quizPool(kind, slug);
+  if (!pool.length) return false;
+  QUIZ = { kind: kind, slug: slug, label: label, items: pickQuestions(pool, 10), i: 0, missed: [], done: [], started: Date.now(), timer: null };
+  return true;
+}
+
+function quizTimerText() {
+  if (!QUIZ) return "";
+  var secs = Math.round((Date.now() - QUIZ.started) / 1000);
+  var m = Math.floor(secs / 60), s = secs % 60;
+  return m + ":" + (s < 10 ? "0" : "") + s;
+}
+
+function viewQuiz(data, seg) {
+  var kind = seg[1], slug = seg[2];
+
+  if (!kind) {
+    var roles = (window.ROLES || []).map(function (r) {
+      return '<a class="quiz-pick" href="#/quiz/role/' + esc(r.slug) + '">' + esc(r.name) + "</a>";
+    }).join("");
+    main.innerHTML = '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Quiz</span></div>' +
+      '<h1 class="plan-title">Ten questions, timed</h1>' +
+      '<p class="lede">Pick a role and it pulls ten questions from the skills that role needs, weighted to its core. Or open any skill page and use the Quiz button there for that skill alone. You score yourself on the answer, and the weak spots come back at the end with links.</p>' +
+      '<h2 class="section">By role</h2><div class="quiz-picks">' + roles + "</div>";
+    document.title = "Quiz — Shipped";
+    return;
+  }
+
+  var label = kind === "role" ? ((roleBySlug(slug) || {}).name || slug) : pageTitleOf(slug);
+  if (!QUIZ || QUIZ.kind !== kind || QUIZ.slug !== slug) {
+    if (!quizStart(kind, slug, label)) {
+      main.innerHTML = '<h1 class="plan-title">No questions for that yet</h1><p class="lede">That page carries no interview questions.</p>';
+      return;
+    }
+  }
+  quizRender();
+}
+
+function quizRender() {
+  if (!QUIZ) return;
+  if (QUIZ.timer) { clearInterval(QUIZ.timer); QUIZ.timer = null; }
+
+  if (QUIZ.i >= QUIZ.items.length) return quizResults();
+
+  var item = QUIZ.items[QUIZ.i];
+  main.innerHTML = '<div class="crumbs"><a href="#/quiz">Quiz</a><span class="sep">/</span><span>' + esc(QUIZ.label) + "</span></div>" +
+    '<header class="quiz-head"><p class="eyebrow">' + esc(QUIZ.label) + "</p>" +
+    '<div class="quiz-bar"><span class="quiz-progress">Question ' + (QUIZ.i + 1) + " of " + QUIZ.items.length + "</span>" +
+    '<span class="quiz-clock" id="quiz-clock">0:00</span></div></header>' +
+    '<section class="quiz-card"><p class="quiz-kind">' + esc(item.kind) + " · " + esc(item.title) + "</p>" +
+    '<h2 class="quiz-q">' + esc(item.q) + "</h2>" +
+    '<div class="quiz-answer" id="quiz-answer" hidden><p class="label">A good answer</p><p>' + esc(item.a) + "</p></div>" +
+    '<div class="quiz-actions" id="quiz-actions">' +
+    '<button type="button" class="btn" data-quiz="reveal">Show the answer</button>' +
+    '<span class="quiz-hint">Say your answer out loud first. That is the part that transfers.</span>' +
+    "</div></section>";
+
+  document.title = "Question " + (QUIZ.i + 1) + " of " + QUIZ.items.length + " — " + QUIZ.label + " quiz — Shipped";
+  var clock = document.getElementById("quiz-clock");
+  QUIZ.timer = setInterval(function () {
+    if (clock) clock.textContent = quizTimerText();
+  }, 1000);
+
+  document.getElementById("quiz-actions").addEventListener("click", function (e) {
+    var b = e.target.closest("[data-quiz]");
+    if (!b) return;
+    var act = b.getAttribute("data-quiz");
+    if (act === "reveal") {
+      document.getElementById("quiz-answer").hidden = false;
+      document.getElementById("quiz-actions").innerHTML =
+        '<button type="button" class="btn" data-quiz="got">I got it</button>' +
+        '<button type="button" class="btn ghost" data-quiz="missed">I missed it</button>';
+      return;
+    }
+    if (act === "got" || act === "missed") {
+      QUIZ.done.push({ slug: QUIZ.items[QUIZ.i].slug, ok: act === "got", q: QUIZ.items[QUIZ.i].q, a: QUIZ.items[QUIZ.i].a });
+      if (act === "missed") QUIZ.missed.push(QUIZ.items[QUIZ.i]);
+      QUIZ.i++;
+      quizRender();
+    }
+  });
+}
+
+function quizResults() {
+  clearInterval(QUIZ.timer);
+  var total = QUIZ.items.length;
+  var score = total - QUIZ.missed.length;
+  var secs = Math.round((Date.now() - QUIZ.started) / 1000);
+  var mm = Math.floor(secs / 60), ss = secs % 60;
+  var bySkill = {};
+  QUIZ.missed.forEach(function (m) { (bySkill[m.slug] = bySkill[m.slug] || []).push(m); });
+  var weak = Object.keys(bySkill).map(function (slug) {
+    var items = bySkill[slug];
+    return '<li class="weak"><p class="weak-skill"><a href="#/skill/' + slug + '|interview">' + esc(items[0].title) + "</a>" +
+      '<span class="weak-count">' + items.length + " missed</span></p>" +
+      "<ul>" + items.map(function (m) { return "<li>" + esc(m.q) + "</li>"; }).join("") + "</ul></li>";
+  }).join("");
+  var verdict = score >= 9 ? "Solid. This is an interview-ready surface."
+    : score >= 7 ? "Close. The misses below are the ones to read tonight."
+    : score >= 4 ? "Half there. Read the pages under the misses, then run it again."
+    : "Start with the pages under the misses, then come back. Nothing here is a trick.";
+  main.innerHTML = '<div class="crumbs"><a href="#/quiz">Quiz</a><span class="sep">/</span><span>' + esc(QUIZ.label) + "</span></div>" +
+    '<h1 class="plan-title">' + score + " of " + total + "</h1>" +
+    '<p class="lede">' + esc(verdict) + " Time: " + mm + ":" + (ss < 10 ? "0" : "") + ss + ".</p>" +
+    (weak ? '<h2 class="section">Where it went wrong</h2><ul class="weak-list">' + weak + "</ul>"
+          : '<p class="lede">No misses. Try a role path quiz, which mixes the skills.</p>') +
+    '<div class="quiz-again"><button type="button" class="btn" data-again="1">Ten more</button>' +
+    '<a class="btn ghost" href="#/quiz">Another quiz</a></div>';
+
+  document.querySelector("[data-again]").addEventListener("click", function () {
+    quizStart(QUIZ.kind, QUIZ.slug, QUIZ.label);
+    quizRender();
+  });
+  document.title = "Quiz result — Shipped";
+}
+
 /* ---------- role paths ---------- */
 var TIERS = [["core", "Core"], ["important", "Important"], ["good", "Good to know"]];
 
@@ -791,7 +955,8 @@ function viewRole(data, slug) {
     '<p class="lede">' + esc(r.blurb) + "</p>" +
     '<p class="role-stats"><span><b>' + r.skills.length + "</b> skills</span><span><b>" + r.core + "</b> core</span>" +
     "<span><b>" + hoursLabel(r.hours) + "</b> estimated</span><span><b>" + readOfRole + "</b> pages read</span></p></header>" +
-    '<div class="role-actions"><a class="btn" href="#/roles">All roles</a>' +
+    '<div class="role-actions"><a class="btn" href="#/quiz/role/' + esc(r.slug) + '">Quiz me on this role</a>' +
+    '<a class="btn ghost" href="#/roles">All roles</a>' +
     '<a class="btn ghost" href="#/contents">Every skill</a></div>' +
     sections;
   document.title = r.name + " — role path — Shipped";
@@ -848,6 +1013,7 @@ function viewInterview() {
   main.innerHTML = '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Interview bank</span></div>' +
     '<h1 class="plan-title">Every interview question on the site</h1>' +
     '<p class="lede">' + total.toLocaleString() + " questions from across the site, each tagged by the kind of answer it wants. Nothing here is a trick question: the answer on each one is the answer a working engineer would give.</p>" +
+    '<p class="track-link"><a href="#/quiz">Or take ten of them as a timed quiz &rsaquo;</a></p>' +
     '<div class="finder"><input id="ib-q" class="finder-q" type="search" placeholder="Search the questions" aria-label="Search interview questions" autocomplete="off">' +
     '<div class="finder-chips">' + chipHtml + '<span id="ib-shown" class="finder-count"></span></div></div>' +
     '<div id="ib-body">' + body + "</div>";
@@ -1216,6 +1382,7 @@ function route() {
     if (seg[0] === "tracks") return viewTracks(data);
     if (seg[0] === "interview") return viewInterview();
     if (seg[0] === "roles") return seg[1] ? viewRole(data, seg[1]) : viewRoles();
+    if (seg[0] === "quiz") return viewQuiz(data, seg);
     return viewHome(data);
   }
   getData().then(paint).catch(function () {
