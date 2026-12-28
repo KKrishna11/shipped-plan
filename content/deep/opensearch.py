@@ -742,3 +742,107 @@ VIDEOS = {
     'why': 'A short AWS-managed service troubleshooting walkthrough. Its metrics are provider-specific, so use the diagnostic questions rather than copying settings to a self-managed cluster.',
   },
 }
+C = []
+
+C.append({
+ "name": "Query performance tuning",
+ "lang": "bash",
+ "body": "Most OpenSearch slowness is one of five things, and each has a specific fix. First, scoring work you do not need: a filter clause is cacheable and skips the scoring pass, while a must clause scores every hit, so anything with a yes or no answer belongs in filter. Second, deep pagination: from plus size makes every shard collect and sort from plus size documents, so page one thousand costs a thousand times page one, and search_after with a sort on a unique tiebreaker is the fix. Third, the wrong field type for the job: text fields are analyzed and cannot be sorted or aggregated efficiently, so sorting, filtering and aggregations belong on keyword fields with doc values. Fourth, shard sizing: many small shards multiply the per request overhead, one huge shard limits parallelism, and the working guidance is tens of gigabytes per shard with a count that fits on your nodes. Fifth, the shape of the index itself: heavy bulk loads should raise refresh_interval and drop replicas to zero, then restore both, and read only indices benefit from a force merge that collapses segments. The mistake people make is adding nodes when the profile API would have shown a single wildcard query scanning every term in the index.",
+ "code": """# what the profile API shows: where the time actually goes, per shard
+curl -sS -X POST "$OS_URL/products-v1/_search" \\
+  -H 'Content-Type: application/json' -d '
+{
+  "profile": true,
+  "query": { "bool": {
+    "filter": [ { "term": { "status": "active" } } ],
+    "must":   [ { "match": { "title": "running shoes" } } ]
+  } }
+}' | jq '.profile.shards[0].searches[0].query[0].breakdown'
+
+# filter context is cacheable and does not score; must does
+curl -sS -X POST "$OS_URL/products-v1/_search" \\
+  -H 'Content-Type: application/json' -d '
+{ "size": 0, "track_total_hits": false,
+  "query": { "bool": { "filter": [
+    { "term": { "status": "active" } },
+    { "range": { "price_cents": { "gte": 1000, "lte": 5000 } } }
+  ] } } }' | jq '.hits.total'
+
+# deep pagination: from plus size grows with the page, search_after does not
+curl -sS -X POST "$OS_URL/products-v1/_search" \\
+  -H 'Content-Type: application/json' -d '
+{ "size": 20,
+  "sort": [ { "created_at": "desc" }, { "id": "asc" } ],
+  "search_after": [ "2026-03-01T09:14:22Z", "sku-841233" ],
+  "query": { "term": { "status": "active" } } }' | jq '.hits.hits | length'
+
+# bulk load: stop refreshing per document and stop replicating while you write
+curl -sS -X PUT "$OS_URL/products-v1/_settings" \\
+  -H 'Content-Type: application/json' -d '
+{ "index": { "refresh_interval": "60s", "number_of_replicas": 0 } }'
+
+curl -sS -X POST "$OS_URL/products-v1/_forcemerge?max_num_segments=1"
+curl -sS -X PUT "$OS_URL/products-v1/_settings" \\
+  -H 'Content-Type: application/json' -d '
+{ "index": { "refresh_interval": "1s", "number_of_replicas": 1 } }'
+
+# segment count and shard size, the two numbers behind most slow clusters
+curl -sS "$OS_URL/_cat/indices?v&h=index,pri,rep,docs.count,store.size,pri.store.size"
+curl -sS "$OS_URL/_cat/segments/products-v1?v&h=shard,segment,docs.count,size" | head""",
+})
+
+C.append({
+ "name": "OpenSearch versus Elasticsearch",
+ "lang": "bash",
+ "body": "The two share a lineage and have diverged since. In 2021 Elastic moved Elasticsearch and Kibana from Apache 2.0 to the SSPL and the Elastic License, and AWS forked the last Apache licensed release, 7.10.2, into OpenSearch under Apache 2.0, with Kibana forked into OpenSearch Dashboards. That history explains the practical differences. Licensing is the first: OpenSearch is Apache 2.0 with no field of use restriction, which matters if you resell a product built on it, and Elastic later added AGPLv3 as an option for Elasticsearch but the SSPL path is still the default for the free tier. Managed service is the second: OpenSearch is the native engine on AWS OpenSearch Service, and Elasticsearch is offered as a service by Elastic and by some clouds, so the choice is often decided by where your data already lives. Features have drifted: Elastic has invested in newer query languages and vector features, while OpenSearch ships a security plugin, anomaly detection, SQL and PPL, and cross cluster replication as part of the distribution, so which one you want depends on which of those you would otherwise buy. Client compatibility is the trap: the 7.10 API surface is broadly compatible, later Elastic APIs are not, and a client library pinned to a recent Elasticsearch version may not talk to OpenSearch at all. The mistake people make is assuming they are interchangeable because the query DSL looks the same, then discovering a plugin, a client version or a managed feature that only exists on one side.",
+ "code": """# the same request on both, and the version check that decides client compatibility
+curl -sS "$OS_URL/" | jq '{distribution: .version.distribution, number: .version.number,
+                           build: .version.build_flavor}'
+
+# OpenSearch ships security in the distribution; every call carries a credential
+curl -sS -u "$OS_USER:$OS_PASS" "$OS_URL/_plugins/_security/api/roles" | jq 'keys | length'
+
+# the query DSL is shared for the common cases
+curl -sS -X POST "$OS_URL/products-v1/_search" \\
+  -H 'Content-Type: application/json' -d '
+{ "size": 5, "query": { "multi_match": { "query": "running shoes",
+    "fields": ["title^3", "description"] } } }' | jq '.hits.hits[]._source.title'
+
+# a feature that only exists on one side: PPL, shipped with OpenSearch
+curl -sS -X POST "$OS_URL/_plugins/_ppl" \\
+  -H 'Content-Type: application/json' -d '
+{ "query": "source = products-v1 | where status = \\"active\\" | stats count() by category" }' \\
+  | jq '.datarows'
+
+# before migrating either way, check what the client library was built against
+pip show opensearch-py | grep -E 'Name|Version'
+pip show elasticsearch | grep -E 'Name|Version'""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Scoring documents nobody ranks",
+  "wrong": "A status filter and a date range sit in must, so every matching document is scored, and the query costs far more than the answer needs.",
+  "right": "Put yes or no conditions in filter, which is cacheable and skips scoring, and keep must for the clauses that actually affect relevance.",
+  "why": "Scoring is the expensive part of a search request. Filters also populate the filter cache, so the same condition gets cheaper on the next request.",
+ },
+ {
+  "title": "Paginating with from and size at depth",
+  "wrong": "The UI asks for page 500 with from 9980 and size 20, and every shard collects and sorts ten thousand documents to return twenty.",
+  "right": "search_after with a sort on the same fields plus a unique tiebreaker, so each page is a seek rather than a growing collect.",
+  "why": "from plus size is a per shard cost, so depth multiplies by shard count. search_after has no such term, at the price of losing random page access.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "A search query is slow. What do you check first?",
+  "a": "The profile API, to see whether the time is in the query phase, the fetch phase or the sort. Then the usual suspects in order: clauses in must that belong in filter, sorting or aggregating on a text field instead of a keyword, deep from plus size, wildcard patterns, and shard count that is far too high for the data size."},
+ {"q": "How do you make a bulk load faster?",
+  "a": "Raise refresh_interval so segments are not built per document, set replicas to zero so writes are not copied, batch with the bulk API at a few megabytes per request, and restore both settings afterwards. On a read only index, a force merge to a single segment reduces the per request overhead and shrinks the store."},
+ {"q": "OpenSearch or Elasticsearch, and why?",
+  "a": "Start from licensing and hosting: OpenSearch is Apache 2.0 and is the native engine on AWS, while Elasticsearch is SSPL and Elastic License with Elastic's managed service. Then feature needs, since OpenSearch ships security, SQL and PPL, and anomaly detection in the distribution, while Elastic has moved ahead on some newer query and vector features. Then client compatibility, because the 7.10 API surface is shared but later versions are not."},
+])
+
+INTERVIEW_KINDS.extend(["debugging", "practical", "fundamentals"])
