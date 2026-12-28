@@ -17,3 +17,6 @@ KINDS["transformer-architecture"] = ["fundamentals", "fundamentals", "system des
 
 KINDS["tokens-embeddings-and-context-windows"] = ["fundamentals", "fundamentals", "system design", "fundamentals", "system design",
                                                   "system design", "debugging", "system design", "debugging", "debugging"]
+
+KINDS["function-calling-and-structured-outputs"] = ["fundamentals", "fundamentals", "system design", "system design", "fundamentals",
+                                                       "fundamentals", "debugging", "debugging", "system design", "debugging"]
