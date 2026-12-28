@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://kkrishna11.github.io/shipped-plan/sitemap.xml
