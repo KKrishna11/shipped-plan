@@ -14,27 +14,27 @@ PAGE = {
     'aside': 'The single best diagnostic: read a scenario aloud to someone outside the team. If they can tell you what the system does, the scenario is doing its job.',
   },
   'concepts': [
-    {
-      'name': 'From TDD to BDD: behaviour over implementation',
-      'body': 'TDD asks "what should this function do next" and answers in code. BDD asks "what should the system do for this user" and answers in a sentence that a non-programmer can argue with. The shift is in the vocabulary and the audience, not the rigour. A BDD scenario names an observable outcome; a unit test may name an internal method. That is why BDD scenarios survive refactors that rename everything, and why they are slow: they go through the real surface. Use both. The scenarios state the contract, the unit tests make it cheap to change the implementation.',
-      'code': r"""# TDD names the implementation
+  {'name': 'From TDD to BDD: behaviour over implementation',
+   'body': "TDD asks what should this function do next and answers in code. BDD asks what should the system do for this user and answers in a sentence a non-programmer can argue with. The shift is in vocabulary and audience, not in rigour: a BDD scenario names an observable outcome, a unit test may name an internal method, and that is why a scenario survives a refactor that renames everything while a unit test does not. The cost is real. A scenario runs through the real surface, so it is slower, it needs data, and a failure points at a rule rather than a line. The pattern that works is outside-in: write the scenario that describes the rule, let it fail, then drop into unit tests to build the pieces until the scenario passes. Use BDD where the rule is genuinely ambiguous and a conversation would help, which is pricing, eligibility, refunds, permissions and workflows. Do not use it for a sorting function, a parser or a retry policy, where an example in a unit test is clearer and a hundred times faster.",
+   'code': r'''// TDD names the implementation, so it breaks when the implementation moves
 describe('RefundPolicy', () => {
-  it('returns true when daysSinceDelivery > 1', () => { ... });
+  it('returns true when hoursLate > 24', () => {
+    expect(new RefundPolicy().isEligible({ hoursLate: 26 })).toBe(true);
+  });
 });
 
-# BDD names the outcome a person cares about
+// BDD names the outcome the business agreed to
+// features/refunds.feature
 Feature: Refunds for late deliveries
 
-  Scenario: Customer asks for a refund the day after a late delivery
-    Given a delivery that arrived 26 hours late
-    When the customer requests a refund
-    Then the refund is approved in full""",
-      'lang': 'text',
-    },
-    {
-      'name': 'Gherkin: features, scenarios, Given When Then',
-      'body': 'A feature file has one Feature with a short narrative, then scenarios. Given sets up context, When performs the single action under test, Then states the observable outcome. And and But continue the previous keyword; using them well keeps a scenario to one action. Background holds steps shared by every scenario in the file, and it is the right place for "a signed-in customer". Keep scenarios declarative: describe what the user does, not which button or endpoint is involved. A scenario that names a CSS selector is a test that will fail for reasons the business does not care about.',
-      'code': r"""Feature: Refunds for late deliveries
+  Scenario: A delivery that arrived a day late
+    Given a customer whose delivery arrived 26 hours late
+    When the customer asks for a refund
+    Then the refund is approved in full''',
+   'lang': 'text'},
+  {'name': 'Gherkin: features, scenarios, Given When Then',
+   'body': "A feature file has one Feature with a short narrative, then scenarios. Given sets up the context, When performs the single action under test, Then states the observable outcome, and And or But continue the previous keyword so a scenario can have several of each without repeating it. Background holds the steps every scenario in the file shares, which is the right home for a signed-in customer and the wrong home for a rule that only some scenarios need. Keep scenarios declarative: describe what the person does, not which endpoint or selector is involved, because a scenario that names a button fails for a reason the business does not care about. A scenario should have exactly one When, since two actions mean two behaviours and a failure tells you nothing. Scenarios must also be independent, runnable alone and in any order, so state created in one cannot be relied on by the next. Tags group scenarios for the report and for selective runs, and the Rule keyword in current Gherkin lets one file carry several rules with their own examples.",
+   'code': r'''Feature: Refunds for late deliveries
   As a customer
   I want a refund when my parcel arrives late
   So that a bad experience does not cost me money
@@ -42,33 +42,32 @@ Feature: Refunds for late deliveries
   Background:
     Given a customer with a delivered order
 
+  @refunds @money
   Scenario: Refund inside the 24 hour window
     Given the delivery arrived 26 hours late
     When the customer requests a refund
     Then the refund is approved in full
-    And the customer is told the money arrives in 3 working days
+    And the customer is told the amount and the timeline
 
-  Scenario: No refund when the parcel was on time
-    Given the delivery arrived on time
+  Scenario: Refund outside the window
+    Given the delivery arrived 2 hours late
     When the customer requests a refund
     Then the refund is refused
-    And the customer is told why""",
-      'lang': 'gherkin',
-    },
-    {
-      'name': 'Step definitions and the glue layer',
-      'body': 'Each step line is matched to a step definition: a function with a pattern and a body that drives the system. Cucumber expressions match numbers, quoted strings and alternatives without regex gymnastics. The step body should call the application the way a user would, through its HTTP surface or its UI, and store what it needs on the World, the per-scenario context object. Keep the glue thin: a step that contains business logic is a step that cannot be reused and will be duplicated. When two steps differ only in a value, pass the value, not the step.',
-      'code': r"""// steps/refunds.steps.js
+    And the customer is told why''',
+   'lang': 'text'},
+  {'name': 'Step definitions and the glue layer',
+   'body': "Each step line is matched to a step definition: a function with a pattern and a body that drives the system. Cucumber expressions match numbers, quoted strings and alternatives without regex gymnastics, and they are the default worth choosing because a regex step is a step nobody dares edit. The step body should call the application the way a user would, through its HTTP surface or its UI, and store what it needs on the World, the per-scenario context object. Keep the glue thin: a step containing business logic cannot be reused, will be duplicated, and turns a specification into a second implementation with no tests. When two steps differ only in a value, pass the value rather than writing a second step. Two mechanical failures are worth knowing about: an ambiguous step, where two patterns match the same line and Cucumber refuses to guess, and an undefined step, which is the normal state of a scenario written before the code and should read as work to do rather than as a broken build.",
+   'code': r'''// steps/refunds.steps.js
 const { Given, When, Then } = require('@cucumber/cucumber');
 const assert = require('node:assert');
 
 Given('a customer with a delivered order', async function () {
-  this.customer = await api.createCustomer({ email: 'a@example.com' });
+  this.customer = await api.createCustomer({ email: `c-${Date.now()}@example.com` });
   this.order = await api.createDeliveredOrder(this.customer.id);
 });
 
 Given('the delivery arrived {int} hours late', async function (hours) {
-  await api.setDeliveryDelay(this.order.id, hours);
+  await api.setDeliveryDelay(this.order.id, hours);   // one value, one step, reused
 });
 
 When('the customer requests a refund', async function () {
@@ -77,104 +76,230 @@ When('the customer requests a refund', async function () {
 
 Then('the refund is approved in full', function () {
   assert.equal(this.response.status, 200);
-  assert.equal(this.response.body.refund.amount, this.order.total);
-});""",
-      'lang': 'js',
-    },
-    {
-      'name': 'Three amigos and example mapping',
-      'body': 'The three amigos are the three perspectives that catch different mistakes: product knows the rule, development knows the system, testing knows what breaks. Example mapping is the 25-minute ritual that turns a story into scenarios: write the story on a yellow card, each rule on a blue card, each example on a green card, and each question nobody can answer on a red card. When the red cards outnumber the green ones, the story is not ready to build, and you have learned that in half an hour instead of in the second week of the sprint.',
-      'code': r"""Story:  Refund late deliveries
-Rules:   24 hour window after delivery | full refund | no refund if on time
-Examples: 26h late -> full     | 2h late -> none      | lost parcel -> full
-Questions: who pays the return shipping?  does the window include weekends?""",
-      'lang': 'text',
-    },
-    {
-      'name': 'Scenario outlines, data tables, and doc strings',
-      'body': 'A scenario outline runs the same steps over a table of examples, which is how you cover a rule without writing twelve near-identical scenarios. The Examples table is also documentation: a reader can see the boundaries at a glance. Data tables pass a structured grid to one step, which is right for filling a form with many fields. A doc string passes a block of text, which is right for a payload, a message body or an email template. Reach for an outline when the steps stay the same and only the values change; reach for separate scenarios when the steps themselves differ, because a twelve-row outline that hides four different behaviours is harder to read than four scenarios.',
-      'code': r"""Scenario Outline: Refund decisions by delay
+  assert.equal(this.response.body.decision, 'approved_full');
+});''',
+   'lang': 'javascript'},
+  {'name': 'Three amigos and example mapping',
+   'body': "The three amigos are the three perspectives that catch different mistakes: product knows the rule, development knows the system, and testing knows what breaks. Example mapping is the twenty-five minute ritual that turns a story into scenarios. The story goes on a yellow card, each rule on a blue card, each concrete example on a green card, and every question nobody in the room can answer on a red card. The output is a set of examples and a list of open questions, and the useful signal is the ratio: when the red cards outnumber the green ones, the story is not ready to build, and the team has learned that in half an hour instead of in the second week of the sprint. Two habits make it work. Use real values, not placeholders, because a concrete example is what surfaces the disagreement about rounding, weekends and edge cases. And write the scenarios down during the conversation rather than after it, since a scenario reconstructed from memory records what the team assumed, which is exactly what the meeting existed to test.",
+   'code': r'''Story:   Refund late deliveries
+Rule:    a delivery more than 24 hours late is refunded in full
+Rule:    a delivery on time is not refunded
+Rule:    a lost parcel is refunded regardless of time
+
+Examples (green):
+  26h late      -> approved, full
+  2h late       -> refused
+  lost parcel   -> approved, full
+  24h exactly   -> refused          (boundary agreed in the room)
+
+Questions (red):
+  who pays the return shipping on a partial refund?
+  does the 24 hours include weekends and public holidays?
+  what happens if the parcel arrives after the refund was paid?''',
+   'lang': 'text'},
+  {'name': 'Scenario outlines, data tables, and doc strings',
+   'body': "A scenario outline runs the same steps over a table of examples, which covers a rule without writing twelve near-identical scenarios, and the table doubles as documentation of the boundaries. The rule for using one is that the steps stay the same and only the values change; if the steps differ, write separate scenarios, because a twelve-row outline that hides four behaviours is harder to read than four scenarios. Choose the rows that matter: the boundary values and the interesting combinations, not every integer in a range. A data table passes a structured grid to a single step, which is right for filling a form with many fields, and it is usually worth converting the grid into an object in the step definition so the rest of the code sees a model rather than a list of rows. A doc string passes a block of text to one step, which is right for a JSON payload, an email body or a template, and it should carry a content type so the editor highlights it. Keep both small: a data table with forty rows is a fixture that belongs in a file.",
+   'code': r'''Scenario Outline: Refund decisions by delay
   Given the delivery arrived <hours> hours late
   When the customer requests a refund
   Then the refund is <decision>
 
-  Examples:
+  Examples: boundaries
     | hours | decision      |
     | 0     | refused       |
     | 23    | refused       |
+    | 24    | refused       |
     | 25    | approved full |
-    | 240   | approved full |
 
-Scenario: The refund email states the amount
+Scenario: The refund email states the amount and the date
   Given the delivery arrived 26 hours late
   When the customer requests a refund
-  Then the customer receives an email containing:
-    \"\"\"
-    We have refunded Rs 1,250 to your original payment method.
-    \"\"\"""",
-      'lang': 'gherkin',
-    },
-    {
-      'name': 'Living documentation and reporting',
-      'body': 'Because the scenarios are executed, the report is generated from the truth: which rules exist, which examples pass, and which are not implemented yet. That makes a useful artefact for people who will never read the code, and a blunt one for the team, because a failing scenario is a rule that is currently broken. Tag scenarios by area and by risk so the report groups them, and publish the report somewhere the business looks. What makes documentation living is not the tool; it is that the same commit changes the rule and the code, so they cannot drift.',
-      'code': r"""# cucumber.js
+  Then the customer receives this email:
+    """json
+    {"template": "refund_approved", "amount": "1299.00", "currency": "INR",
+     "credited_by": "2027-01-02"}
+    """
+
+Scenario: A partial refund for a damaged item
+  Given an order with these lines
+    | sku  | qty | price  | damaged |
+    | A-1  | 2   | 649.00 | yes     |
+    | B-7  | 1   | 199.00 | no      |
+  When the customer requests a refund
+  Then the refund covers only the damaged line''',
+   'lang': 'text'},
+  {'name': 'Living documentation and reporting',
+   'body': "Because the scenarios execute, the report is generated from the truth: which rules exist, which examples pass, and which are not implemented yet. That makes a useful artefact for people who will never read the code, and a blunt one for the team, because a failing scenario is a rule that is currently broken. Tag scenarios by area and by risk so the report can be grouped for the reader who cares, and publish it where the business already looks rather than in a CI artefact nobody opens. What makes documentation living is not the tool but the commit: the same change updates the rule and the code, so they cannot drift. Two honest limits. Coverage of scenarios measures rules described, not code executed, so a report full of green scenarios says nothing about the branches nobody wrote a rule for. And a report nobody reads is a test suite with extra prose, which is why the three amigos conversation matters more than the formatting of the output.",
+   'code': r'''// cucumber.js: two reports, one for the team and one for the reader
 module.exports = {
   default: {
     require: ['steps/**/*.js', 'support/**/*.js'],
-    format: ['progress', 'html:reports/cucumber.html', 'json:reports/cucumber.json'],
+    format: ['progress',
+             'html:reports/cucumber.html',        // for the business
+             'json:reports/cucumber.json',        // for the dashboard
+             'rerun:reports/rerun.txt'],          // for the fast second pass
+    formatOptions: { snippetInterface: 'async-await' },
     worldParameters: { baseUrl: process.env.BASE_URL || 'http://localhost:3000' },
-    parallel: 2,
+    parallel: 4,
+    retry: 0,                                     // a flaky scenario is a bug, not a setting
   },
 };
 
-# tags that group the report by the reader who cares
-@refunds @money @regression""",
-      'lang': 'js',
-    },
-    {
-      'name': 'Browser level BDD with Cucumber and Playwright',
-      'body': 'A scenario is most convincing when it runs through the interface a person uses. Playwright gives you a browser with reliable waiting; Cucumber gives you the sentences. The pattern that stays maintainable is a thin step layer over a page-object layer: steps say what the user does, page objects know where the button is. One browser context per scenario, reset between scenarios, and no shared login state unless the scenario says so. Keep the browser suite small and aimed at journeys; everything else belongs at the API layer, where a failure points at one thing.',
-      'code': r"""// support/world.js
-const { World, setWorldConstructor, Before, After } = require('@cucumber/cucumber');
+// tag by the reader and the risk, so the report can be sliced
+// @refunds @money @regression @blocking''',
+   'lang': 'javascript'},
+  {'name': 'Browser level BDD with Cucumber and Playwright',
+   'body': "A scenario is most convincing when it runs through the interface a person uses. Playwright gives you a browser with reliable waiting; Cucumber gives you the sentences. The pattern that stays maintainable is a thin step layer over a page-object layer: steps say what the user does, page objects know where the button is, so a redesign changes one file. One browser context per scenario, closed afterwards, and no shared login state unless the scenario says so, which is why storage state captured once and reused as a context option is the usual compromise for speed. Turn on tracing and capture a screenshot on failure, because a browser failure with no artifact is a rerun and a guess. Keep the browser suite small and aimed at journeys that cross pages; everything else belongs at the API layer, where a failure points at one thing and the run takes milliseconds. Parallel workers make the suite fast, and they also expose every piece of shared state the scenarios were quietly relying on.",
+   'code': r'''// support/world.js
+const { World, setWorldConstructor, Before, After, Status } = require('@cucumber/cucumber');
 const { chromium } = require('playwright');
 
 class BrowserWorld extends World {
   async open() {
     this.browser = await chromium.launch();
-    this.context = await this.browser.newContext({ baseURL: this.parameters.baseUrl });
+    this.context = await this.browser.newContext({
+      baseURL: this.parameters.baseUrl,
+      storageState: 'auth/consumer.json',        // a session captured once, reused
+    });
+    await this.context.tracing.start({ screenshots: true, snapshots: true });
     this.page = await this.context.newPage();
   }
+
+  async close(scenario) {
+    if (scenario.result.status === Status.FAILED) {
+      await this.page.screenshot({ path: `reports/${scenario.pickle.name}.png`, fullPage: true });
+      await this.context.tracing.stop({ path: `reports/${scenario.pickle.name}.zip` });
+    }
+    await this.context.close();
+    await this.browser.close();
+  }
 }
+
 setWorldConstructor(BrowserWorld);
-
 Before(async function () { await this.open(); });
-After(async function () { await this.browser.close(); });
-
-// steps: the step knows the intent, the page object knows the DOM
-When('the customer requests a refund', async function () {
-  await this.ordersPage.open(this.order.id);
-  await this.ordersPage.requestRefund();
-});""",
-      'lang': 'js',
-    },
-    {
-      'name': 'Keeping scenarios honest: BDD anti patterns',
-      'body': 'The failure modes are well known and all of them are about the glue drifting away from the conversation. Scenarios written after the code, which document the implementation and never surprise anyone. Steps that click by selector, which break on a redesign that changed nothing for the user. One enormous scenario that tests everything and diagnoses nothing. Gherkin used as a test script rather than a specification, so the business never reads it and the three amigos never happens. The test is simple: if the scenarios are not read by anyone outside the team and do not change before the code, the team has an expensive test suite with a marketing name.',
-      'code': r"""# anti pattern: a script, not a behaviour
+After(async function (scenario) { await this.close(scenario); });''',
+   'lang': 'javascript'},
+  {'name': 'Keeping scenarios honest: BDD anti patterns',
+   'body': "The failure modes are well known and all of them are about the glue drifting away from the conversation. Scenarios written after the code, which document the implementation and never surprise anyone. Steps that click by selector, which break on a redesign that changed nothing for the user. One enormous scenario that tests everything and diagnoses nothing. Gherkin used as a test script rather than a specification, so the business never reads it and the three amigos never happens. A step library that grows to four hundred steps, most of them used once. Shared state between scenarios that makes the suite pass only in order. The test is simple: if nobody outside the team reads the scenarios, and the scenarios never change before the code does, the team has an expensive test suite with a marketing name. The fix is not a better tool. It is to write the scenario in the conversation, delete the steps nobody reuses, and treat a scenario that needs no discussion as a unit test that got lost.",
+   'code': r'''# anti pattern: a script wearing a specification's clothes
 Scenario: refund
   Given I go to /orders/42
   When I click "#refund-btn"
   And I wait 2 seconds
   Then I see ".toast-success"
 
-# behaviour: the rule, in the reader's words
+# behaviour: the rule, in the words the business used
 Scenario: Refund inside the 24 hour window
   Given the delivery arrived 26 hours late
   When the customer requests a refund
-  Then the refund is approved in full""",
-      'lang': 'gherkin',
-    },
-  ],
+  Then the refund is approved in full
+  And the customer is told the amount and the timeline''',
+   'lang': 'text'},
+  {'name': 'Hooks (before and after)',
+   'body': "Hooks are the setup and teardown around a scenario, and they are where a BDD suite gets its isolation or loses it. A Before hook creates the world the scenario needs, a fresh browser context, a fresh customer, a clean database row set. An After hook closes what it opened and captures what a failure needs, a screenshot, a trace, the response body, so the next person can diagnose without a rerun. Both must survive failure: an After hook that throws on a missing page turns one failure into two and hides the first. Ordering matters when several hooks exist, so name them and order them explicitly rather than relying on file order, and scope a hook to a tag when it is expensive, since a login hook that runs for every scenario is minutes of the suite spent on the same three requests. Cucumber also has BeforeAll and AfterAll for work that is genuinely once per run, a database migration or a server start. Keep hooks short and dumb, and put any decision inside them behind a flag, because a hook is the hardest place in a suite to debug.",
+   'code': r'''const { Before, After, BeforeAll, AfterAll } = require('@cucumber/cucumber');
+
+let server;
+
+BeforeAll(async function () {
+  server = await startTestServer({ port: 0 });       // once per run, not per scenario
+});
+
+Before({ tags: '@database' }, async function () {
+  await db.truncate(['orders', 'refunds']);          // only the scenarios that need it
+  this.clock = fakeClock('2026-12-28T10:00:00+05:30');  // time under control
+});
+
+After(async function (scenario) {
+  try {
+    if (scenario.result.status === 'FAILED' && this.response) {
+      console.log('last response', this.response.status, this.response.body);
+    }
+  } finally {
+    await this.context?.close();                     // always, even after a failure
+  }
+});
+
+AfterAll(async function () {
+  await server?.close();
+});''',
+   'lang': 'javascript'},
+  {'name': 'Test pyramid fit and scope',
+   'body': "A BDD scenario is the most expensive test you can write: it starts a process, talks to a real surface, needs data, and takes a second where a unit test takes a millisecond. That cost sets its place. Scenarios sit at the top of the pyramid and cover rules and journeys, the things a person would describe in a meeting. Unit tests sit underneath and cover the branches inside those rules, including the ones a scenario would need twenty rows to reach. The middle, an API level scenario that calls the service without a browser, is usually the best value in a web application: it exercises the real contract, stays fast, and points at one component when it fails. A workable ratio for a product team is a few dozen scenarios covering the money and permission rules, a few hundred API tests, and thousands of unit tests. Two signs the pyramid has inverted: a suite that takes forty minutes to tell you a button moved, and a business rule with no scenario at all because writing one felt slow.",
+   'code': r'''# a runtime budget per layer, checked in CI so the pyramid cannot quietly invert
+import subprocess, sys, time
+
+LAYERS = [
+    ("unit",        ["pytest", "-q", "tests/unit"],             60),    # seconds
+    ("api",         ["pytest", "-q", "tests/api"],              180),
+    ("bdd",         ["npx", "cucumber-js", "--tags", "not @slow"], 240),
+    ("browser-bdd", ["npx", "cucumber-js", "--tags", "@journey"], 300),
+]
+
+for name, cmd, budget in LAYERS:
+    started = time.time()
+    rc = subprocess.call(cmd)
+    took = time.time() - started
+    print(f"{name}: {took:.0f}s of a {budget}s budget, exit {rc}")
+    if took > budget:
+        sys.exit(f"{name} exceeded its budget: move cases down a layer")''',
+   'lang': 'python'},
+  {'name': 'Test data management',
+   'body': "Most flaky BDD suites are a data problem wearing a timing costume. Three habits fix it. Every scenario creates the data it needs, through the application's own API where one exists and through a factory where it does not, so a scenario reads as a complete story instead of depending on a seed file somebody updated last year. Every scenario uses values that cannot collide with another run, an email with a timestamp or a uuid, so two parallel workers cannot fight over the same customer. And every scenario starts from a known state, either a truncated set of tables or a transaction rolled back at the end, so order does not matter. Production copies are tempting and dangerous: they are large, they contain personal data, and they make a suite depend on a snapshot that drifts. Where a copy is unavoidable, mask the personal columns on the way in and keep the copy versioned. Time is data too: freeze the clock in the world and advance it deliberately, or a scenario that depends on 24 hours will pass in the morning and fail at midnight.",
+   'code': r'''import uuid
+from datetime import datetime, timezone
+
+def make_customer(api, **overrides):
+    """Every scenario builds its own customer; nothing is shared, nothing collides."""
+    body = {
+        "email": f"bdd-{uuid.uuid4().hex[:12]}@example.com",   # unique per run, per worker
+        "name": "BDD Customer",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    body.update(overrides)
+    return api.post("/test/customers", json=body).json()
+
+def make_order(api, customer_id, lines=None):
+    lines = lines or [{"sku": "A-1", "qty": 1, "price_minor": 64900}]
+    return api.post("/test/orders", json={"customer_id": customer_id, "lines": lines}).json()
+
+# and the reset that runs before a @database scenario
+def reset(db):
+    db.execute("TRUNCATE orders, order_lines, refunds RESTART IDENTITY CASCADE")''',
+   'lang': 'python'},
+  {'name': 'Shared state between steps',
+   'body': "Steps in one scenario have to hand values to each other, and how they do it decides whether the suite can run in parallel. The World object is the answer: a per-scenario context that Cucumber creates fresh for every scenario, so two workers running at once never see each other's data. A module level variable, a global, or a static property on a page object looks like the same thing and is not, because it is shared across scenarios in the same process and across workers in some configurations, and the suite then passes alone and fails in CI. The second rule is that state is passed by value, not by assumption: a step that creates an order stores its id on the world, and the next step reads it, rather than both steps agreeing on a fixed id. The third is that no step should depend on another having run, which is why an implicit ordering, the third step in the file always running before the fourth, is the thing to look for when a scenario fails only in a full run. If two steps need the same thing, one of them should create it.",
+   'code': r'''// support/world.js: one fresh context per scenario, nothing module level
+const { World, setWorldConstructor } = require('@cucumber/cucumber');
+
+class ApiWorld extends World {
+  constructor(options) {
+    super(options);
+    this.ids = {};                 // per scenario: customer, order, refund
+    this.lastResponse = null;
+  }
+}
+
+setWorldConstructor(ApiWorld);
+
+// steps share through the world, never through a module scope
+Given('a customer with a delivered order', async function () {
+  this.ids.customer = (await api.createCustomer()).id;
+  this.ids.order = (await api.createDeliveredOrder(this.ids.customer)).id;
+});
+
+When('the customer requests a refund', async function () {
+  this.lastResponse = await api.requestRefund(this.ids.order);   // value, not a convention
+});
+
+Then('the refund is approved in full', function () {
+  if (!this.lastResponse) throw new Error('no response: the When step did not run');
+  if (this.lastResponse.body.decision !== 'approved_full') {
+    throw new Error(`expected approved_full, got ${this.lastResponse.body.decision}`);
+  }
+});''',
+   'lang': 'javascript'},
+ ],
   'worked': [
     {
       'title': 'A refund rule that three people described three ways',
