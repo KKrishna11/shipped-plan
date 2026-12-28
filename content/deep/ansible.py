@@ -167,6 +167,196 @@ ansible-vault encrypt_string 'the-api-token' --name 'api_token'
 # the vault password is the whole security boundary. one shared password
 # in CI means every secret in the repository is one CI variable away.''',
    "lang": "yaml"},
+  {"name": "Check mode is the proof of idempotency",
+   "body": "A play is idempotent when a second run reports no changes, and the cheap way to see that before production is check mode: ansible-playbook --check --diff runs the modules that support it, prints what would change, and touches nothing. It is not a perfect rehearsal, because a module that does not support check mode reports skipped rather than predicted, and a task that depends on a previous task's effect will fail in the rehearsal. Use it on a canary host first, then on the group, and treat a check run that proposes changes on a host that should be converged as a bug in the play rather than a fact about the host.",
+   "code": r'''# what would change, without changing it
+ansible-playbook -i inventories/prod site.yml --check --diff --limit prod-web1
+
+# what actually changed, on one host, with the reasons
+ansible-playbook -i inventories/prod site.yml --diff --limit prod-web1
+# TASK [nginx : install packages] ********************************
+# changed: [prod-web1]
+# TASK [nginx : deploy vhost] ************************************
+# --- before: /etc/nginx/conf.d/site.conf
+# +++ after: /etc/nginx/conf.d/site.conf
+# -server_name old.example.com;
+# +server_name new.example.com;
+# TASK [nginx : reload nginx] ************************************
+# changed: [prod-web1]
+
+# the second run is the test: nothing should change
+ansible-playbook -i inventories/prod site.yml --limit prod-web1
+# PLAY RECAP ****************************************************
+# prod-web1 : ok=7 changed=0 unreachable=0 failed=0''',
+   "lang": "bash"},
+  {"name": "register, changed_when and failed_when",
+   "body": "A command module cannot know whether it changed anything, so it reports changed every time, which breaks the second-run test and makes a recap useless. Register the result, then say what changed and what failed in the play's own terms: changed_when on the output you can actually inspect, failed_when on the condition that means failure rather than the exit code. This is also how you keep a genuinely non-idempotent step honest, such as a migration that must run once, by making its guard explicit in the task rather than in a comment.",
+   "code": r'''- name: check whether the migration has run
+  ansible.builtin.command:
+    cmd: psql -tAc "select count(*) from schema_migrations where version = '0042'"
+  register: migration_check
+  changed_when: false          # a read is never a change
+  failed_when: migration_check.rc != 0
+
+- name: apply migration 0042 once
+  ansible.builtin.command:
+    cmd: psql -f /srv/migrations/0042_orders_index.sql
+  when: migration_check.stdout | trim == "0"
+  register: migration
+  changed_when: migration.rc == 0
+  failed_when:
+    - migration.rc != 0
+    - "'already exists' not in migration.stderr"   # a re-run that lost the race is not a failure
+
+# the recap now tells the truth: the read task never reports changed,
+# and the migration reports changed only on the run that applied it.''',
+   "lang": "yaml"},
+  {"name": "Blocks, rescue and always: what happens when a task fails",
+   "body": "By default a failed task stops that host and moves to the next, which leaves a half-configured machine and a recap that is easy to misread. Wrap a risky group in a block with a rescue that reports or reverts, and an always that runs the cleanup you would otherwise forget. Set any_errors_fatal only where a failure on one host makes the rest of the run pointless, such as a database migration step that every other host depends on. The goal is that a failed run leaves the host in a state you can name, not a state you have to discover.",
+   "code": r'''- name: deploy the app
+  block:
+    - name: stop the service
+      ansible.builtin.service: {name: orders, state: stopped}
+    - name: sync the release
+      ansible.builtin.synchronize:
+        src: "releases/{{ version }}/"
+        dest: /srv/orders/
+    - name: start the service
+      ansible.builtin.service: {name: orders, state: started}
+  rescue:
+    - name: put the previous release back
+      ansible.builtin.file:
+        src: "/srv/releases/{{ previous_version }}"
+        dest: /srv/orders
+        state: link
+        force: true
+    - name: start the previous release
+      ansible.builtin.service: {name: orders, state: started}
+    - name: fail the play, with the reason
+      ansible.builtin.fail:
+        msg: "deploy of {{ version }} failed, rolled back to {{ previous_version }}"
+  always:
+    - name: leave a note for the next run
+      ansible.builtin.copy:
+        content: "{{ version }} attempted at {{ ansible_date_time.iso8601 }}\n"
+        dest: /srv/orders/.last-deploy''',
+   "lang": "yaml"},
+  {"name": "Rolling deploys: serial and max_fail_percentage",
+   "body": "A play against sixty hosts restarts everything at once unless you say otherwise, and that is an outage you wrote. serial breaks the run into batches, max_fail_percentage stops it when a batch fails beyond a threshold, and together they turn a deploy into a canary followed by a rollout. Put the health check inside the batch, not after it, because a batch that passes the restart and fails the check has already taken a sixth of the fleet out. The number to defend in an interview is the batch size: small enough that a bad release costs a fraction of capacity, large enough that the deploy finishes inside the change window.",
+   "code": r'''- hosts: prod-web
+  serial: "25%"                 # four batches of fifteen hosts
+  max_fail_percentage: 10       # stop the rollout after a bad batch
+  any_errors_fatal: false
+  tasks:
+    - name: drain the host from the load balancer
+      ansible.builtin.uri:
+        url: "http://{{ inventory_hostname }}:8080/drain"
+        method: POST
+    - name: restart the service
+      ansible.builtin.service: {name: orders, state: restarted}
+    - name: wait for the health endpoint
+      ansible.builtin.uri:
+        url: "http://{{ inventory_hostname }}:8080/health"
+        status_code: 200
+      retries: 10
+      delay: 3
+      register: health
+      until: health.status == 200
+    - name: return the host to the load balancer
+      ansible.builtin.uri:
+        url: "http://{{ inventory_hostname }}:8080/undrain"
+        method: POST
+
+# a batch that fails the health check stops the run before the next batch starts.''',
+   "lang": "yaml"},
+  {"name": "Facts: what is gathered, and when to turn it off",
+   "body": "The setup module runs at the start of every play and collects a large dictionary about the host, which is convenient and costs time on every host in every play. Turn gathering off for plays that do not read facts, gather once and cache them for a big inventory, and prefer explicit facts from your own system of record over inferred ones where the answer matters. A custom fact in /etc/ansible/facts.d is a cheap way to expose something the host knows about itself, such as which release is deployed, without inventing a lookup in the play.",
+   "code": r'''# per play: do not pay for facts you will not read
+- hosts: prod-web
+  gather_facts: false
+  tasks:
+    - name: read the deployed release, which the host already knows
+      ansible.builtin.slurp:
+        src: /srv/orders/.release
+      register: release_file
+
+# a custom fact, available as ansible_local.orders.release
+- name: drop a custom fact on the host
+  ansible.builtin.copy:
+    dest: /etc/ansible/facts.d/orders.fact
+    content: |
+      {"release": "2026.12.28", "tier": "web"}
+
+# cache facts so a 500 host inventory is not gathered twice
+# ansible.cfg
+# [defaults]
+# gathering = smart
+# fact_caching = jsonfile
+# fact_caching_connection = /var/cache/ansible/facts
+# fact_caching_timeout = 3600''',
+   "lang": "yaml"},
+  {"name": "Limits and tags: running part of a play on purpose",
+   "body": "A play big enough to be useful is too big to run whole every time, so two controls do the everyday work: --limit narrows the hosts, --tags narrows the tasks. Tag tasks by what they change rather than by when they were written, keep a small set of tags that people actually remember, and give the dangerous ones a name you cannot type by accident. Check what a limit selected before it runs, with --list-hosts, because a typo in a group name that matches nothing looks exactly like a successful run of zero hosts.",
+   "code": r'''# what will this actually touch?
+ansible-playbook -i inventories/prod site.yml --list-hosts --limit web
+# hosts (60): prod-web1, prod-web2, prod-web3, and so on to prod-web60
+
+# config only, on one batch, with the diff
+ansible-playbook -i inventories/prod site.yml --tags config --limit 'prod-web[1:5]' --diff
+
+# tags in the play, named for what they change
+- name: deploy
+  hosts: prod-web
+  tasks:
+    - name: template the vhost
+      ansible.builtin.template: {src: site.conf.j2, dest: /etc/nginx/conf.d/site.conf}
+      tags: [config, nginx]
+    - name: restart nginx
+      ansible.builtin.service: {name: nginx, state: restarted}
+      tags: [restart]
+    - name: run the destructive thing
+      ansible.builtin.command: /usr/local/bin/reindex --all
+      tags: [never, reindex]        # never runs unless asked for by name''',
+   "lang": "bash"},
+  {"name": "Making it fast: forks, pipelining and what to measure",
+   "body": "Ansible is slow for three measurable reasons: too few forks so hosts wait their turn, one SSH connection per task instead of a persistent one, and facts gathered and thrown away on every play. Fix them in that order. Raise forks to what the control node can actually carry, enable pipelining and the SSH connection reuse settings, and cache facts. Measure with the profile callback and the task timings rather than guessing, because a play that spends its time in a shell task is not fixed by more forks.",
+   "code": r'''# ansible.cfg: the three levers that matter most
+[defaults]
+forks = 50
+gathering = smart
+fact_caching = jsonfile
+fact_caching_connection = /var/cache/ansible/facts
+fact_caching_timeout = 3600
+
+[ssh_connection]
+pipelining = True
+ssh_args = -o ControlMaster=auto -o ControlPersist=60s
+
+# where the time actually went, before and after
+ANSIBLE_CALLBACKS_ENABLED=profile_tasks ansible-playbook -i inventories/prod site.yml --limit web
+# Tuesday 28 December 2026  09:14:02 +0530 (0:00:00.412)  0:01:12.884 *******
+# ===============================================================================
+# nginx : install packages --------------------------------------------- 41.20s
+# nginx : deploy vhost -------------------------------------------------- 3.11s
+# common : gather service facts ----------------------------------------- 0.84s''',
+   "lang": "bash"},
+  {"name": "Linting and a syntax check before the run",
+   "body": "Two cheap checks catch most of the mistakes that reach production: --syntax-check parses the play and its includes without touching a host, and ansible-lint flags the patterns that are wrong regardless of context, such as a shell task where a module exists or a task with no name. Run both in CI on every change, along with a check-mode run against a disposable host, and treat a lint failure as a build failure. The habit that matters is that the play is tested like code rather than executed like a script and hoped over.",
+   "code": r'''# in CI, before anything touches a host
+ansible-playbook -i inventories/test site.yml --syntax-check
+ansible-lint site.yml roles/nginx
+
+# a lint finding worth fixing, in words:
+# roles/nginx/tasks/main.yml:12: command-instead-of-module
+#   Use ansible.builtin.service instead of `systemctl restart nginx`
+# roles/nginx/tasks/main.yml:18: name[missing]
+#   All tasks should be named
+
+# and one rehearsal against a container or a scratch VM
+ansible-playbook -i inventories/test site.yml --check --diff
+# PLAY RECAP
+# test-web1 : ok=9 changed=0 unreachable=0 failed=0 skipped=1''',
+   "lang": "bash"},
  ],
  "worked": [
   {"title": "The playbook that reloaded nginx every single night",
@@ -222,7 +412,7 @@ ansible-playbook site.yml     # changed=0  <- the property''',
    "steps": [
     {"text": "Find out what the play actually targeted, which Ansible will tell you before it does anything.",
      "code": r'''ansible-playbook site.yml --list-hosts
-# hosts (60): prod-web1 ... prod-web60''',
+# hosts (60): prod-web1, prod-web2, prod-web3, and so on to prod-web60''',
      "lang": "bash"},
     {"text": "Remove the default inventory, so there is no such thing as the implicit production run.",
      "code": r'''# ansible.cfg: no inventory = no run
@@ -336,6 +526,16 @@ ansible-playbook site.yml --vault-id production@prompt''',
    "a": "Each task is an SSH round trip per host, and the Python start up on the host is part of the cost, so a play with forty tasks against a thousand hosts is forty thousand connections. The levers are forks to raise the parallelism, pipelining and control persist to cut the per task overhead, fact caching so facts are not gathered on every run, and the big one: fewer tasks. Roles that do one thing per task with a module are much faster than a role that shells out ten times. Above a few thousand hosts the honest answer is that a pull based system is a better fit than SSH from one control machine."},
   {"q": "Design the configuration management for 200 servers across three environments.",
    "a": "One repository with roles per service and an inventory per environment. Roles carry defaults only; the environments differ through group_vars. Production is explicit on the command line with a confirmation variable, and staging is the default for anyone experimenting. Dynamic inventory from the cloud provider, tagged by environment and role, so a host cannot be in two places. A base role for users, SSH, logging and the monitoring agent, applied to every host, then service roles on top. Every role has a lint pass, a double run idempotency check, and a container test that asserts the resulting state. Secrets in a vault per environment, the highest value ones in a secret manager. And a scheduled run in check mode that reports drift, so the fleet's divergence is a report rather than a surprise."},
+  {"q": "How do you prove a playbook is idempotent?",
+   "a": "Run it twice: the second run must report changed=0. Rehearse first with --check --diff on a canary host, and treat proposed changes on a converged host as a bug in the play. A command task needs changed_when, or it reports changed every time and the test means nothing."},
+  {"q": "A shell task always reports changed. What do you do?",
+   "a": "Register the result and set changed_when from the output you can inspect, and failed_when from the condition that means failure rather than the exit code. Better still, replace the shell task with a module that knows what changed."},
+  {"q": "How do you deploy sixty hosts without an outage?",
+   "a": "serial in batches, a health check inside each batch, and max_fail_percentage to stop the rollout when a batch fails. Drain the host before the restart and return it after the check passes, so a bad release costs a fraction of capacity."},
+  {"q": "When do you set gather_facts to false?",
+   "a": "When the play does not read facts, because gathering costs time on every host in every play. For large inventories, gather once with fact caching instead, and prefer explicit facts from your own system of record where the answer matters."},
+  {"q": "Ansible is slow on a 200 host inventory. Where do you look?",
+   "a": "Forks first, then pipelining with SSH connection reuse, then fact gathering and caching. Measure with the profile callback, because time spent in a long shell task is not a parallelism problem and more forks will not fix it."},
  ],
  "practice": [
   {"task": "Write a role that installs and configures a service, and prove it is idempotent.",
@@ -481,7 +681,8 @@ ansible-playbook -i 'base-test,' -c docker playbook.yml''',
     "lang": "bash"},
    {"text": "Run it twice and assert the second run changes nothing.",
     "code": r'''ansible-playbook -i 'base-test,' -c docker playbook.yml | tail -3
-# changed=6 ... then: changed=0''',
+# first run: changed=6, failed=0
+# second run: changed=0, failed=0''',
     "lang": "bash"},
    {"text": "Assert the resulting state, not just the exit code: the user exists, sshd refuses passwords, the clock is synced.",
     "code": r'''- name: password auth is off
