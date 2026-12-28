@@ -901,3 +901,40 @@ DIAGRAMS["nodejs"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["postgresql"] = {"concept": {
+  "Indexes: a B-tree, an order, and a cost you pay on writes": {
+    "svg": chain([
+      {"t": "A query arrives", "s": "predicates plus an ORDER BY", "f": "fails here: SELECT * over a wide table, so even a good plan reads more than it needs"},
+      {"t": "Planner estimates", "s": "statistics decide the plan", "f": "fails here: stale statistics, so the estimate says 1 row and the reality is 8,000"},
+      {"t": "Index chosen or not", "s": "a B-tree is usable from its leading column", "f": "fails here: an index on (status, customer_id) for a query that filters customer_id first"},
+      {"t": "Rows fetched", "s": "index scan, or a heap fetch per row", "f": "fails here: a filter that is not in the index, so every matching row costs a table read"},
+      {"t": "Writes pay for it", "s": "every index is maintained on insert", "f": "fails here: six indexes on a hot table, so inserts are slow and nobody knows why"},
+    ]),
+    "caption": "One indexed query, and the five places the plan goes wrong.",
+    "steps": steps(
+      ("A query arrives", "asks for specific rows and columns", "predicates and a column list", "SELECT * reads columns nobody uses and prevents an index-only scan: name the columns"),
+      ("Planner estimates", "uses statistics to choose a plan", "an estimated row count", "stale statistics make a scan look cheaper than an index: run ANALYZE after bulk loads"),
+      ("Index chosen or not", "matches the leading column", "an index scan", "a composite index on the wrong leading column cannot serve the query: equality columns first, then range or sort"),
+      ("Rows fetched", "reads the table for the rest", "rows in the result", "a filter outside the index means a table read per row: include the filtered column or accept the cost knowingly"),
+      ("Writes pay for it", "maintains every index", "slower inserts", "too many indexes make writes slow: drop what no plan uses, and check pg_stat_user_indexes"),
+    ),
+  },
+  "Transactions and isolation: the lost update": {
+    "svg": chain([
+      {"t": "Two requests at once", "s": "same row, same moment", "f": "fails here: no transaction at all, so a half-applied change is visible to the next reader"},
+      {"t": "Both read", "s": "each sees a snapshot", "f": "fails here: READ COMMITTED lets both read 1000 and both decide to write 900"},
+      {"t": "Both write", "s": "last writer wins", "f": "fails here: an update silently lost, with no error anywhere"},
+      {"t": "Lock or version check", "s": "FOR UPDATE, or WHERE version = n", "f": "fails here: a lock held across a network call, blocking everyone behind it"},
+      {"t": "Commit", "s": "one consistent result", "f": "fails here: a transaction left open, pinning a snapshot and blocking vacuum"},
+    ]),
+    "caption": "The lost update, and the five points where concurrency bites.",
+    "steps": steps(
+      ("Two requests at once", "touch the same row", "two transactions", "no transaction at all means a partial change is visible: group the statements that must be atomic"),
+      ("Both read", "each gets a snapshot", "a consistent read", "READ COMMITTED allows both to read the same value and both write: that is the lost update"),
+      ("Both write", "the second overwrites", "one surviving value", "the lost write produces no error, so only a reconciliation catches it: use a lock or a version check"),
+      ("Lock or version check", "serialises the writers", "a wait, or a retry", "a lock held across an external call blocks every writer: keep the transaction short"),
+      ("Commit", "releases the locks", "a consistent result", "an open transaction pins a snapshot and blocks vacuum: never leave one idle in transaction"),
+    ),
+  },
+}}
