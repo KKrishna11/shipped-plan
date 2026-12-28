@@ -1,189 +1,540 @@
 # -*- coding: utf-8 -*-
-"""Deep page: Hexagonal Architecture."""
-
-from diagrams import chain, steps
+"""Deep page: Hexagonal architecture."""
 
 PAGE = {
- "title": "Hexagonal Architecture",
- "standfirst": "Hexagonal architecture, or ports and adapters, puts the application in the middle and treats everything it talks to as an outside. A database, a web request, a message queue and a test are all equally external. That symmetry is the whole idea, and it is what makes the pattern easier to apply than the diagrams suggest.",
- "what": {
-  "plain": "The application core contains the use cases. Around it are ports: interfaces the core declares for what it needs, and interfaces the core exposes for what can drive it. Adapters implement those ports: an HTTP controller drives the application, a Postgres repository is driven by it, and so is a queue consumer or a test double. Nothing in the core imports a framework, a driver or a client. The name comes from a drawing where the application is a hexagon with several sides, because the original point was that there is no top and no bottom: the UI is not above the database, they are both outside.",
-  "picture": "A service needs to be callable from an HTTP request and from a nightly batch, and it needs to store data in Postgres in production and in memory in tests. With layers, the HTTP path and the batch path become two code paths that drift. With ports and adapters, there is one use case and two driving adapters, and the storage is a driven adapter swapped by configuration. The test that proves it is a test that calls the same use case from a fake adapter in microseconds.",
-  "aside": "The mental model: the hexagon is a symmetry claim, not a shape. Every way in and every way out is an adapter, and the core cannot tell which one is being used. If your core can tell, the pattern is not applied, whatever the drawing says.",
- },
- "why": {
-  "problem": "An application that talks to the world through whatever was available first ends up with its logic in the framework's controllers and its rules in the database. Then the second entry point, a batch job or a CLI, becomes a copy of the controller, and the test needs a database because the rules can only run inside one. Ports and adapters answer a specific question: what would this application look like if every external thing were a detail, including the one it was built around?",
-  "before": "The layered application put the database at the bottom and the UI at the top, and dependencies pointed down, which made the database the foundation of the design. Cockburn's objection was that this privileged the database and the UI over the application, and that neither deserves it. The hexagonal drawing removes the top and bottom and makes every side equal, which is a small change in the picture and a large change in what a codebase can do.",
-  "aside": "In an interview, the question is about symmetry and about testing. Anyone can say ports and adapters. The person who can explain why the test adapter is not a special case, and why a batch job and an HTTP request should be the same shape to the core, has used it.",
- },
- "concepts": [
-  {"name": "Ports and adapters: inside and outside",
-   "body": "A port is an interface at the boundary of the application, and there are two kinds. A driving port is what the outside uses to invoke the application: place an order, settle a batch. A driven port is what the application needs from outside: store an order, publish an event, read the clock. An adapter implements a port on the outside: a controller implements the driving side by translating HTTP into a call, a repository implements the driven side by translating a call into SQL. The core declares both kinds of interface and imports neither implementation, which is what makes the direction of dependency point inward for every side.",
-   "code": r'''# a driving port: what the outside may ask the application to do
-class PlaceOrderUseCase(Protocol):
-    def execute(self, cmd: PlaceOrderCommand) -> str: ...
+    'title': 'Hexagonal Architecture',
+    'standfirst': 'Hexagonal architecture, or ports and adapters, puts the application in the middle and treats everything it talks to as an outside. A database, a web request, a message queue and a test are all equally external. That symmetry is the whole idea, and it is what makes the pattern easier to apply than the diagrams suggest.',
+    'what': {
+     'plain': 'The application core contains the use cases. Around it are ports: interfaces the core declares for what it needs, and interfaces the core exposes for what can drive it. Adapters implement those ports: an HTTP controller drives the application, a Postgres repository is driven by it, and so is a queue consumer or a test double. Nothing in the core imports a framework, a driver or a client. The name comes from a drawing where the application is a hexagon with several sides, because the original point was that there is no top and no bottom: the UI is not above the database, they are both outside.',
+     'picture': 'A service needs to be callable from an HTTP request and from a nightly batch, and it needs to store data in Postgres in production and in memory in tests. With layers, the HTTP path and the batch path become two code paths that drift. With ports and adapters, there is one use case and two driving adapters, and the storage is a driven adapter swapped by configuration. The test that proves it is a test that calls the same use case from a fake adapter in microseconds.',
+     'aside': 'The mental model: the hexagon is a symmetry claim, not a shape. Every way in and every way out is an adapter, and the core cannot tell which one is being used. If your core can tell, the pattern is not applied, whatever the drawing says.',
+    },
+    'why': {
+     'problem': "An application that talks to the world through whatever was available first ends up with its logic in the framework's controllers and its rules in the database. Then the second entry point, a batch job or a CLI, becomes a copy of the controller, and the test needs a database because the rules can only run inside one. Ports and adapters answer a specific question: what would this application look like if every external thing were a detail, including the one it was built around?",
+     'before': "The layered application put the database at the bottom and the UI at the top, and dependencies pointed down, which made the database the foundation of the design. Cockburn's objection was that this privileged the database and the UI over the application, and that neither deserves it. The hexagonal drawing removes the top and bottom and makes every side equal, which is a small change in the picture and a large change in what a codebase can do.",
+     'aside': 'In an interview, the question is about symmetry and about testing. Anyone can say ports and adapters. The person who can explain why the test adapter is not a special case, and why a batch job and an HTTP request should be the same shape to the core, has used it.',
+    },
+    'concepts': [
+     {
+      'name': 'Ports and adapters: inside and outside',
+      'body': 'A port is a boundary the application declares, and an adapter is a thing outside that implements it. The application states what it needs from the world, a repository, a clock, a payment gateway, a message publisher, and what the world may ask of it, the use cases. The framework, the database and the queue then plug in from outside, and nothing in the middle imports them. That single rule is what the shape buys: the domain code can be read, tested and reasoned about without knowing whether it runs behind HTTP, a CLI or a consumer loop. The worked contrast that makes it concrete: a checkout use case that calls `orders.save(order)` depends on a port with two methods, while the same code calling `psycopg.connect(...).cursor().execute(...)` depends on a driver, a schema and a transaction model all at once. Both work; only the first can be tested without a database, and only the first survives a change of storage.',
+      'code': '''from typing import Protocol
 
-# a driven port: what the application needs from outside
+# a driven port: what the application needs from the outside
 class Orders(Protocol):
-    def save(self, order: Order) -> None: ...
-    def by_id(self, order_id: str) -> Order: ...
+    def save(self, order: "Order") -> None:
+        raise NotImplementedError
+    def by_id(self, order_id: str) -> "Order | None":
+        raise NotImplementedError
 
 class Clock(Protocol):
-    def now(self) -> datetime: ...
+    def now(self) -> "datetime":
+        raise NotImplementedError
 
-# the implementation, in an adapter, imports the port and not the reverse
-class HttpPlaceOrder:
-    def __init__(self, use_case: PlaceOrderUseCase): ...
-    def handle(self, request) -> Response: ...''',
-   "lang": "python"},
-  {"name": "The hexagon is not six sides: why the shape",
-   "body": "The number six is arbitrary. The shape exists to say that there is no privileged side: the database is not below the application and the UI is not above it, they are both outside and both reachable only through a port. That matters because it stops the design from assuming one kind of caller. A batch job, an HTTP request, a CLI command and a test are four driving adapters of the same core, and a database, a message broker and an in memory store are three driven adapters. Once you accept the symmetry, the questions about where logic belongs become easy: if it knows about HTTP or SQL, it is an adapter.",
-   "code": r'''# four drivers, three driven adapters, one core
-# driving:   http_controller, batch_job, cli_command, test_driver
-# driven:    postgres_orders, kafka_publisher, in_memory_orders
+# the application, depending only on ports
+class PlaceOrder:
+    def __init__(self, orders: Orders, clock: Clock) -> None:
+        self.orders = orders
+        self.clock = clock
 
-# the composition root decides which are wired, and it is the only file that knows
-def build(env):
-    orders = PostgresOrders(env.db) if env.production else InMemoryOrders()
-    publisher = KafkaPublisher(env.broker) if env.production else NullPublisher()
-    return PlaceOrder(orders, publisher, SystemClock())''',
-   "lang": "python"},
-  {"name": "Ports: the interface the application declares",
-   "body": "The important detail is who declares the interface. In hexagonal architecture the core declares what it needs, in its own vocabulary, and the adapter conforms. That is what keeps the dependency pointing inward and what keeps the interface small: a port declared by the application has three methods because the application needs three, while an interface declared by a database client has twenty because the client has twenty. Ports should be named after the domain, not after the technology: Orders, not OrderRepositoryInterface, and definitely not PostgresGateway.",
-   "code": r'''# declared by the core, in domain language, as small as the use case needs
-class Ledger(Protocol):
-    def post(self, entry: Entry) -> None: ...
-    def balance(self, account: str) -> Money: ...
+    def execute(self, cmd: "PlaceOrderCommand") -> str:
+        order = Order(id=cmd.order_id, placed_at=self.clock.now(), lines=cmd.lines)
+        self.orders.save(order)
+        return order.id
 
-# not this: an interface shaped like the driver it will be implemented with
-# class DatabaseGateway(Protocol):
-#     def execute(self, sql: str, params: list) -> list: ...
-#     def begin(self) -> None: ...
+# an adapter, outside: the only file that knows about the database
+class PostgresOrders:
+    def __init__(self, pool) -> None:
+        self.pool = pool
 
-# the second shape leaks SQL into the core through the port itself''',
-   "lang": "python"},
-  {"name": "Driving and driven adapters: two different directions",
-   "body": "The two kinds of adapter are tested differently and fail differently. A driving adapter translates an external event into a call: it parses a request, validates the shape, builds a command, calls the port, and turns the result into a response. Its bugs are about the translation, so its tests are about malformed input and status codes. A driven adapter translates a call into an external effect: it maps an entity to rows, handles the transaction, maps errors back into domain errors. Its bugs are about the mapping and the failure modes, so its tests run against the real system. Confusing the two is common: a controller that contains business rules is a driving adapter that grew, and a repository that returns a query builder is a driven adapter that leaked.",
-   "code": r'''# driving adapter: translate, do not decide
-def handle(self, request):
-    cmd = PlaceOrderCommand(customer_id=request.headers["x-customer"],
-                            lines=[Line(l["sku"], l["qty"], l["price"]) for l in request.json()["lines"]])
-    order_id = self.use_case.execute(cmd)
-    return Response(201, {"order_id": order_id})
+    def save(self, order: "Order") -> None:
+        with self.pool.connection() as conn:
+            conn.execute("insert into orders (id, placed_at) values (%s, %s)",
+                         (order.id, order.placed_at))
 
-# driven adapter: map, and translate failures into domain errors
-def save(self, order):
+    def by_id(self, order_id: str) -> "Order | None":
+        with self.pool.connection() as conn:
+            row = conn.execute("select id, placed_at from orders where id = %s", (order_id,)).fetchone()
+        return Order(id=row[0], placed_at=row[1], lines=[]) if row else None''',
+      'lang': 'python',
+     },
+     {
+      'name': 'The hexagon is not six sides: why the shape exists',
+      'body': 'The hexagon in the name is a drawing convenience: a shape with room to put several ports on every side, so nobody reads the diagram as a pipeline with a top and a bottom. What the shape encodes is that there is no "up" towards the UI and no "down" towards the database, because both are outside and both plug in the same way. That matters more than it sounds. A layered diagram implies that the UI may talk to the service layer and the service layer to the repository, which is a hierarchy the code then reproduces, and the database ends up in a special position that everything knows about. In the hexagonal drawing, the database is an adapter like the HTTP handler is an adapter, and the application is a closed region that they both point at. Once you have drawn it that way, the dependency rule becomes obvious: arrows point inwards, and anything pointing outwards is a leak.',
+      'code': '''# the dependency rule, as a check rather than as a drawing
+#   domain/            no imports outside the standard library
+#   application/       imports domain and its own ports; never a driver
+#   adapters/          imports application, and the driver it adapts
+#
+# a script that fails the build when an arrow points outwards
+import ast
+import pathlib
+import sys
+
+BANNED_IN_DOMAIN = {"psycopg", "fastapi", "flask", "sqlalchemy", "redis", "requests", "boto3"}
+
+def imports_of(path: pathlib.Path) -> set:
+    tree = ast.parse(path.read_text())
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+def check(root: str = "src/domain") -> int:
+    bad = []
+    for path in pathlib.Path(root).rglob("*.py"):
+        for name in imports_of(path) & BANNED_IN_DOMAIN:
+            bad.append("%s imports %s" % (path, name))
+    for line in bad:
+        print(line)
+    return 1 if bad else 0
+
+if __name__ == "__main__":
+    sys.exit(check())''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Ports: the interface the application declares',
+      'body': 'A port belongs to the application, not to the thing that implements it, and the distinction is practical: the interface is written in the domain\'s language, with the domain\'s types, and only then does an adapter translate it into SQL, HTTP or protobuf. So a repository port takes an `Order` and returns an `Order`, not a row, not a cursor and not a page object. Two rules keep ports honest. Keep them narrow: a port with fourteen methods is usually three ports, and the one that is only used by a test is a sign the design is following the database rather than the use case. And return domain types: a port that returns `dict` moves the mapping problem into every caller, which is exactly the coupling the port was meant to remove. The port is also where the transaction boundary is expressed, whether that is an explicit unit of work or a context manager, because "save these two things together" is a promise the application needs and the adapter has to keep.',
+      'code': '''from typing import Protocol, Iterator
+
+class OrderRepo(Protocol):
+    def add(self, order: "Order") -> None:
+        raise NotImplementedError
+    def get(self, order_id: str) -> "Order":
+        raise NotImplementedError          # raises OrderNotFound
+    def find_open_for_customer(self, customer_id: str) -> Iterator["Order"]:
+        raise NotImplementedError
+
+class UnitOfWork(Protocol):
+    # the transaction boundary is part of the port, not an accident of the driver
+    def __enter__(self) -> "UnitOfWork":
+        raise NotImplementedError
+    def __exit__(self, *exc) -> bool:
+        raise NotImplementedError
+    def commit(self) -> None:
+        raise NotImplementedError
+
+class Inventory(Protocol):
+    def reserve(self, sku: str, qty: int) -> "Reservation":
+        raise NotImplementedError
+    def release(self, reservation: "Reservation") -> None:
+        raise NotImplementedError
+
+# the anti-pattern the rule prevents: a port that leaks the database
+class BadRepo(Protocol):
+    def execute(self, sql: str, params: tuple) -> list:
+        raise NotImplementedError   # callers now know SQL
+    def cursor(self) -> object:
+        raise NotImplementedError                            # callers now know psycopg''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Driving and driven adapters: two different directions',
+      'body': "An adapter is either driving the application or driven by it, and the two have different shapes. A driving adapter is an entry point: an HTTP handler, a CLI command, a queue consumer, a scheduled job. It translates the outside request into a command or a query, calls a use case, and translates the result back into a status code, an exit code or an acknowledgement. A driven adapter is an implementation: the Postgres repository, the Stripe client, the S3 uploader. It is called by the application and translates the port's domain types into whatever the outside world wants. The confusion is always in the same direction: an HTTP handler that talks to the database directly, or a repository that knows about HTTP status codes. Two habits keep them apart: a driving adapter never contains a business rule, and a driven adapter never decides anything, it only translates and executes. When you find a decision in an adapter, it belongs in the use case, and moving it is usually a small change that removes a class of bug.",
+      'code': '''# driving adapter: translate the request, call the use case, translate the result
+from fastapi import APIRouter, HTTPException
+
+router = APIRouter()
+
+@router.post("/orders", status_code=201)
+async def place_order(body: PlaceOrderBody, use_case=Depends(place_order_use_case)):
     try:
-        self.db.execute("insert into orders ...", order.to_row())
-    except UniqueViolation:
-        raise OrderAlreadyExists(order.id) from None''',
-   "lang": "python"},
-  {"name": "Cockburn's own account, and what he insists on",
-   "body": "Alistair Cockburn published the pattern in 2005 and has spent years correcting what people made of it. His emphasis: the pattern is about the application being usable by a human, a program, a test or a batch job without change, and about the application being developed and tested in isolation from its runtime devices and databases. He is explicit that it does not require a domain model, does not forbid a framework, and does not prescribe how many layers you have. The one thing he insists on is the inside outside asymmetry: the inside knows nothing of the outside, and the outside is where every technology lives.",
-   "code": r'''# Cockburn's acceptance test for the pattern, in one question:
-# can this use case run with every driven port replaced by a fake,
-# and with no framework started?
-def test_place_order_runs_with_no_framework_and_no_database():
-    orders, publisher = InMemoryOrders(), RecordingPublisher()
-    use_case = PlaceOrder(orders, publisher, FixedClock(datetime(2026, 1, 1)))
-    order_id = use_case.execute(PlaceOrderCommand("c-1", [Line("sku-1", 2, Money(500))]))
-    assert orders.by_id(order_id).total == Money(1000)
-    assert publisher.published == [OrderPlaced(order_id)]''',
-   "lang": "python"},
-  {"name": "Testing: the reason for the shape",
-   "body": "The pattern earns its cost in the test suite. Because every driven port is an interface, the core runs against fakes with no database, no broker and no clock, so the tests for the rules are fast and deterministic. Because every driving port is also an interface, the same core can be driven by a test adapter that speaks in domain terms rather than HTTP, so the tests read as business scenarios. And because the adapters are thin, each one has a small test against its real dependency: a repository test against a container, a controller test that asserts the mapping. The shape of the suite mirrors the shape of the design, which is the clearest sign the pattern is real.",
-   "code": r'''# three kinds of test, matching the three kinds of component
-# 1. core: fast, no IO, the majority of the suite
-def test_rejects_order_over_credit_limit():
-    with pytest.raises(CreditLimitExceeded):
-        PlaceOrder(InMemoryOrders(), NullPublisher(), FixedClock()).execute(big_order())
+        order_id = use_case.execute(PlaceOrderCommand(order_id=body.id, lines=body.lines))
+    except OutOfStock as exc:
+        raise HTTPException(status_code=409, detail={"error": "out_of_stock", "skus": exc.skus})
+    return {"id": order_id}
 
-# 2. driven adapter: against the real dependency, few of them
-@pytest.mark.integration
-def test_postgres_orders_round_trips(postgres):
-    repo = PostgresOrders(postgres)
-    repo.save(sample_order())
-    assert repo.by_id(sample_order().id).total == sample_order().total
+# driven adapter: implement the port, translate, execute, decide nothing
+class StripePayments:
+    def __init__(self, client, currency: str) -> None:
+        self.client = client
+        self.currency = currency
 
-# 3. driving adapter: the mapping only
-def test_http_maps_unknown_sku_to_422(client):
-    assert client.post("/orders", json={"lines": [{"sku": "nope", "qty": 1}]}).status_code == 422''',
-   "lang": "python"},
-  {"name": "Hexagonal in a framework-heavy stack",
-   "body": "The pattern is often declared impossible in a stack where the framework owns the entry point, and it is not. The trick is that the framework lives in one adapter: the HTTP framework instantiates a thin handler that builds a command and calls a port. The core is a plain library the framework happens to call. Dependency injection is where this gets tested, because the wiring must live in one composition root and not in annotations scattered through the core. In Spring, that means the core is a plain module with no Spring imports and the adapters are the beans; in Django or FastAPI, the core is imported by the view and imports nothing back. The failure mode is a core that needs the container to start.",
-   "code": r'''# the whole framework surface of the application, in one file
-# adapters/http/app.py
-from fastapi import FastAPI, Request
-from application.place_order import PlaceOrder, PlaceOrderCommand
-from adapters.postgres.orders import PostgresOrders
-from adapters.system.clock import SystemClock
+    def charge(self, payment: "Payment") -> "ChargeResult":
+        intent = self.client.payment_intents.create(
+            amount=payment.amount_minor, currency=self.currency,
+            idempotency_key=payment.id,          # the domain's id, not a new one
+        )
+        return ChargeResult(reference=intent.id, ok=intent.status == "succeeded")''',
+      'lang': 'python',
+     },
+     {
+      'name': "Cockburn's own account, and what he insists on",
+      'body': "Alistair Cockburn's description is deliberately small, and two of his points are the ones people drop. First, the purpose is to let an application be driven equally by users, programs, tests and batch scripts, and to be developed and tested in isolation from its runtime devices and databases. That is why testing is not a benefit of the pattern but the reason for it: if the shape does not make a use case testable without a database, the shape has not been achieved. Second, the pattern is about the inside being unaware of the outside, not about a particular folder layout, a dependency injection framework or the number of layers. He also names the cost, which the summaries skip: more indirection, more interfaces, and a mapping layer that has to be written and maintained. His own framing is that it is for applications with a meaningful domain and several ways in or out, which is a narrower set than the places the pattern gets applied.",
+      'code': '''# the test that shows whether the shape was actually achieved: no database, no HTTP
+from datetime import datetime
 
-app = FastAPI()
-use_case = PlaceOrder(PostgresOrders(pool()), NullPublisher(), SystemClock())
+class FixedClock:
+    def now(self) -> datetime:
+        return datetime(2026, 3, 1, 12, 0, 0)
 
-@app.post("/orders")
-def place_order(request: Request):
-    body = request.json()
-    order_id = use_case.execute(PlaceOrderCommand(body["customer_id"], to_lines(body)))
-    return {"order_id": order_id}
-# application/ imports nothing from fastapi, and a test proves it''',
-   "lang": "python"},
-  {"name": "Hexagonal against clean and layered",
-   "body": "The three names get used interchangeably and they are not the same thing. Layered architecture is the base pattern: horizontal layers with dependencies pointing down, which usually means the database is at the bottom and everything depends on it. Hexagonal keeps the layers but removes the top and bottom: the application is central and every technology is an adapter, with no rule about how many internal layers exist. Clean architecture keeps the hexagonal boundary and adds an internal structure of entities, use cases, interface adapters and frameworks, plus a dependency rule that also governs the inside. In practice a hexagonal codebase is usually also a clean one, because the boundary and the dependency rule come together. The useful distinction is that hexagonal is about the boundary with the outside, and clean is about the shape of the inside.",
-   "code": r'''# layered: dependencies point down, the database is the foundation
-# ui -> service -> repository -> sqlalchemy -> postgres
+class InMemoryOrders:
+    def __init__(self) -> None:
+        self.rows: dict[str, "Order"] = {}
 
-# hexagonal: the core is central, everything else is an adapter
-# http | batch | cli  ->  core  ->  postgres | kafka | clock
+    def save(self, order: "Order") -> None:
+        self.rows[order.id] = order
 
-# clean: the hexagonal boundary plus a rule for the inside
-# entities <- use cases <- interface adapters <- frameworks''',
-   "lang": "text"},
- ],
- "worked": [
-  {"title": "Add a nightly batch entry point without touching the core",
-   "problem": "A settlement use case is only reachable from an HTTP endpoint. Finance wants the same settlement to run nightly over a file, and the first instinct is to copy the controller logic into a batch job. The hexagon says there is one use case and a second driving adapter.",
-   "steps": [
-    {"text": "Find the driving port. If the use case is a class with an execute method, the port is that method's signature, and the command object is the input contract.",
-     "code": r'''class SettlePeriodUseCase(Protocol):
-    def execute(self, cmd: SettlePeriodCommand) -> SettlementResult: ...'''},
-    {"text": "Write the batch adapter to build the same command from the file, not from the request. It parses, validates, builds, calls, and reports. It contains no settlement rules.",
-     "code": r'''class NightlySettlementJob:
+    def by_id(self, order_id: str) -> "Order | None":
+        return self.rows.get(order_id)
+
+def test_place_order_without_infrastructure() -> None:
+    orders, clock = InMemoryOrders(), FixedClock()
+    use_case = PlaceOrder(orders=orders, clock=clock)
+
+    order_id = use_case.execute(PlaceOrderCommand(order_id="o-1", lines=[("SKU-1", 2)]))
+
+    saved = orders.by_id(order_id)
+    assert saved is not None
+    assert saved.placed_at == datetime(2026, 3, 1, 12, 0, 0)   # the clock is a port too
+
+# if this test needs a container, a schema or a running server, the ports are in the
+# wrong place - and that is the check Cockburn's description is actually asking for.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Testing: the reason for the shape',
+      'body': 'The pattern pays for itself in tests, and the tests have a shape of their own. Use cases are tested with in-memory adapters and a fixed clock, which makes them fast, deterministic and readable: no container, no schema, no network. Adapters are tested against the real thing, with a real Postgres in a container and a contract test that every implementation of the port must pass, so the fake and the real one cannot drift. Driving adapters get a thin test of their own, which asserts the translation: a 409 for out of stock, a 201 for success, the error body the client expects. What this buys is a test suite where a failure points at one layer. What it costs is discipline: a fake that behaves differently from the real adapter is worse than no fake, which is why the contract test is the piece that keeps the whole arrangement honest.',
+      'code': '''import pytest
+
+# one contract, run against every implementation of the port
+class OrderRepoContract:
+    def make_repo(self) -> "OrderRepo":
+        raise NotImplementedError
+
+    def test_round_trip(self) -> None:
+        repo = self.make_repo()
+        order = Order(id="o-1", placed_at=datetime(2026, 3, 1), lines=[])
+        repo.save(order)
+        assert repo.by_id("o-1").id == "o-1"
+
+    def test_missing_returns_none(self) -> None:
+        assert self.make_repo().by_id("nope") is None
+
+class TestInMemory(OrderRepoContract):
+    def make_repo(self):
+        return InMemoryOrders()
+
+class TestPostgres(OrderRepoContract):
+    def make_repo(self):
+        return PostgresOrders(pool=test_pool)      # a real database, in a container
+
+# the fake and the real adapter cannot drift, because the same contract runs on both.
+# a fake that behaves differently is worse than no fake at all.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Hexagonal in a framework-heavy stack',
+      'body': "The pattern survives contact with a framework if the framework is treated as a driving adapter and nothing more. Concretely: the HTTP handler is a thin translation layer, the ORM models are not the domain entities, and the framework's session or unit of work is wrapped in a port so the use case never imports it. That last point is where most attempts fail, because ORM entities are convenient and the domain model quietly becomes the table. Two pragmatic compromises are worth naming. If the application is genuinely CRUD with no rules, skip the domain layer and let the framework do the work, because a hexagon around a table with no behaviour is indirection with no payoff. And if the team is small and the domain is simple, one module per use case with explicit ports for the two or three real dependencies is enough; the full folder structure can come when the second adapter appears.",
+      'code': '''# the wrapper that keeps the framework out of the application
+from contextlib import contextmanager
+
+class SqlAlchemyUnitOfWork:
+    def __init__(self, session_factory) -> None:
+        self.session_factory = session_factory
+        self.session = None
+
+    def __enter__(self) -> "SqlAlchemyUnitOfWork":
+        self.session = self.session_factory()
+        self.orders = SqlAlchemyOrders(self.session)      # an adapter over the session
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc_type is not None:
+            self.session.rollback()
+        self.session.close()
+        return False
+
+    def commit(self) -> None:
+        self.session.commit()
+
+# the use case sees only the port
+class CancelOrder:
+    def __init__(self, uow_factory) -> None:
+        self.uow_factory = uow_factory
+
+    def execute(self, order_id: str) -> None:
+        with self.uow_factory() as uow:
+            order = uow.orders.get(order_id)
+            order.cancel()
+            uow.orders.save(order)
+            uow.commit()
+
+# the framework appears in exactly one file per adapter, and nowhere in application/''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Hexagonal against clean and layered',
+      'body': 'The three names describe overlapping ideas and the differences are about vocabulary more than about physics. Layered is the default: presentation, business, data, each depending on the one below, with the database at the bottom and therefore in a special position. Hexagonal says there is no bottom: the application is a closed region, and everything else is an adapter on the outside, so the database is no more privileged than the HTTP handler. Clean architecture keeps the same dependency rule and adds named layers, entities, use cases, interface adapters, frameworks, with more ceremony and a stronger opinion about where the boundary sits. In practice, a codebase that follows any of the three has the same two properties: the domain does not import the framework, and the dependencies point inwards. The useful interview answer names those two properties and then says which vocabulary the team uses, rather than arguing about the diagram.',
+      'code': '''# the same code, described in each vocabulary, is the same two rules
+#
+# layered:      presentation -> business -> data -> database
+#               (the database is at the bottom, and everything knows it)
+#
+# hexagonal:    [ http adapter ] [ cli adapter ]  ->  application  ->  [ repo adapter ]
+#               (nothing is at the bottom; adapters point inwards)
+#
+# clean:        frameworks -> interface adapters -> use cases -> entities
+#               (the same rule, with more layers named)
+#
+# the two properties that decide whether any of them is real:
+#   1. no import from domain/ or application/ into a framework or driver
+#   2. a use case can be executed in a test with in-memory adapters and no server
+#
+# what differs is vocabulary and the number of folders. arguing about which diagram
+# is correct is less useful than checking those two properties in CI.''',
+      'lang': 'text',
+     },
+     {
+      'name': 'Multiple adapters per port: the payoff nobody plans for',
+      'body': 'The reason to declare a port rather than call a class is that a second implementation is coming, and the second implementation is usually not the one people expect. The obvious pair is a real adapter and a fake for tests. The useful pairs are less obvious: a Postgres repository and an in-memory one for a local run, a Stripe gateway and an invoice-based one for enterprise customers, an S3 store and a filesystem one for the on-premise deployment, an email sender and a Slack notifier behind the same `Notifier` port, a clock and a fixed clock. Each of those is a real requirement that the pattern turns from a rewrite into a class. The test of a port is exactly this: can a second adapter be written without touching the application? If the answer is no, the port is describing one implementation and the abstraction is decoration.',
+      'code': r'''# one port, four implementations, and the application does not change
+class Notifier(Protocol):
+    def send(self, to: str, subject: str, body: str) -> None:
+        raise NotImplementedError
+
+class EmailNotifier:
+    def __init__(self, smtp) -> None:
+        self.smtp = smtp
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        self.smtp.sendmail("noreply@example.com", [to], "Subject: %s\n\n%s" % (subject, body))
+
+class SlackNotifier:
+    def __init__(self, client, channel: str) -> None:
+        self.client, self.channel = client, channel
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        self.client.chat_postMessage(channel=self.channel, text="%s: %s" % (subject, body))
+
+class RecordingNotifier:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str, str]] = []
+
+    def send(self, to: str, subject: str, body: str) -> None:
+        self.sent.append((to, subject, body))
+
+def notifier_for(config, deps) -> Notifier:
+    if config.channel == "email":
+        return EmailNotifier(deps.smtp)
+    if config.channel == "slack":
+        return SlackNotifier(deps.slack, config.slack_channel)
+    return RecordingNotifier()          # the local run, and the tests''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Anti-corruption layer: the adapter that protects the model',
+      'body': "When the thing on the other side is a legacy system, a partner API or a vendor SDK with its own vocabulary, the adapter has a second job beyond translation: it protects the domain from that vocabulary. That is the anti-corruption layer, and it is more than a mapper, because it also absorbs the other system's bad behaviour: its retries, its inconsistent error codes, its nullable fields that mean something, its pagination that has three modes. The layer holds the mapping in one place, translates the foreign error model into the domain's exceptions, and keeps the foreign types out of the use case signatures. The practical test: delete the vendor SDK from the codebase and see how many files fail to compile. If the answer is more than the adapter, the layer is leaking. The cost is real too, since a full anti-corruption layer over a system you barely use is a mapping nobody maintains, which is why it earns its place when the foreign model is large, old or likely to change.",
+      'code': '''# the legacy ERP speaks in codes, nullable strings and its own error style
+class ErpGateway:
+    def __init__(self, client) -> None:
+        self.client = client
+
+    def fetch_customer(self, customer_id: str) -> "Customer":
+        raw = self.client.call("KNA1_GET", {"KUNNR": customer_id.zfill(10)})
+        if raw.get("RETURN", {}).get("TYPE") == "E":
+            # the ERP signals "not found" with a message, not a status
+            raise CustomerNotFound(customer_id)
+        return Customer(
+            id=raw["KUNNR"].lstrip("0"),
+            name=(raw.get("NAME1") or "").strip() or "unknown",
+            country=raw.get("LAND1") or "IN",
+        )
+
+# and the domain never sees a KUNNR, a RETURN block or a padding rule:
+class CustomerNotFound(Exception):
+    pass
+
+class Customer:
+    def __init__(self, id: str, name: str, country: str) -> None:
+        self.id, self.name, self.country = id, name, country
+
+# the test: delete the vendor SDK and count the files that break.
+# one file is an anti-corruption layer. eleven files is a leak with a folder name.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Side effect isolation: the part that is not a database',
+      'body': 'Most ports are about reading and writing, and the dangerous ones are about effects: sending an email, charging a card, publishing an event, calling a partner. Those cannot be wrapped in a transaction, so the design has to decide where the effect happens relative to the commit. Two patterns cover most cases. The effect goes through a port, and the adapter is idempotent on a key the domain generates, so a retry after a crash is harmless. Or the effect becomes a record: the use case writes an outbox row in the same transaction as the state change, and a separate process publishes it, which makes the pair atomic and the delivery at-least-once. Either way, the use case does not call `requests.post` inline, because that call cannot be rolled back and the test that covers it needs a network. The port is what makes the effect replaceable in a test, and the outbox is what makes it survive a crash.',
+      'code': '''# the effect as a port, recorded in the same transaction as the state change
+class Outbox(Protocol):
+    def add(self, event: "Event") -> None:
+        raise NotImplementedError
+
+class CancelOrder:
+    def __init__(self, uow_factory, outbox: Outbox, clock: Clock) -> None:
+        self.uow_factory, self.outbox, self.clock = uow_factory, outbox, clock
+
+    def execute(self, order_id: str) -> None:
+        with self.uow_factory() as uow:
+            order = uow.orders.get(order_id)
+            order.cancel(at=self.clock.now())
+            uow.orders.save(order)
+            self.outbox.add(Event(
+                type="order.cancelled",
+                key="order.cancelled:%s" % order.id,      # the idempotency key
+                payload={"order_id": order.id, "at": self.clock.now().isoformat()},
+            ))
+            uow.commit()          # state and the intent to publish commit together
+
+# a relay publishes and marks; the consumer dedupes on the key.
+# what the use case never does is call the mail API inline: that cannot roll back,
+# and the test that covers it would need a network.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Configuration at the edges',
+      'body': 'Configuration is an outside concern, so it belongs in the adapters and in the composition root, never in the domain. The practical shape: each adapter takes its own settings as constructor arguments, the composition root reads the environment once and builds the object graph, and the use case receives an interface with no knowledge of where the value came from. That keeps three things true. The domain can be tested with a literal instead of a settings object. A missing setting fails at startup rather than on the first request that needs it. And the same adapter can be pointed at a test container, a staging service and production by constructing it differently, which is the whole point of the pattern. The anti-pattern is a global settings module imported everywhere: it makes the dependency invisible, which is exactly what the ports were meant to fix, and it turns every test into a test of the environment.',
+      'code': '''import os
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class DbSettings:
+    dsn: str
+    pool_size: int
+
+@dataclass(frozen=True)
+class PaymentSettings:
+    api_key: str
+    currency: str
+
+def load_settings() -> tuple[DbSettings, PaymentSettings]:
+    # read once, at the edge, and fail loudly if something is missing
+    return (
+        DbSettings(dsn=os.environ["DATABASE_URL"], pool_size=int(os.environ.get("DB_POOL", "5"))),
+        PaymentSettings(api_key=os.environ["PAYMENTS_KEY"], currency=os.environ.get("CURRENCY", "INR")),
+    )
+
+def build_app() -> "App":
+    db, payments = load_settings()
+    pool = create_pool(db.dsn, size=db.pool_size)
+    return App(
+        place_order=PlaceOrder(orders=PostgresOrders(pool), clock=SystemClock()),
+        payments=StripePayments(client=stripe.Client(payments.api_key), currency=payments.currency),
+    )
+
+# and the test builds the same use case with a literal, no environment at all:
+#   PlaceOrder(orders=InMemoryOrders(), clock=FixedClock())''',
+      'lang': 'python',
+     },
+     {
+      'name': 'When hexagonal is overkill',
+      'body': "The pattern costs indirection, and indirection has to be paid for by something: several entry points, more than one implementation of a real dependency, a domain with rules worth isolating, or a team large enough that the boundary is a coordination tool. Without those, a hexagon around a CRUD service is a set of interfaces with one implementation each, a mapping layer between two identical shapes, and a folder structure that makes a one-line change a five-file change. The honest test is the second adapter: if you cannot name a second implementation of a port that will exist in the next six months, and the domain is mostly field assignment, then the framework's own structure is the right answer and the pattern is ceremony. The middle ground is worth knowing: keep the domain in plain classes with no framework imports, put the ports on the two dependencies that genuinely vary, and skip the rest. That gets most of the testability for a fraction of the structure.",
+      'code': '''# the decision, in the order that keeps a team out of trouble
+def shape_for(context: dict) -> str:
+    if context["entry_points"] == 1 and context["domain_rules"] == "none":
+        return "framework default: a handler, a model, a table"
+    if context["domain_rules"] == "some" and context["integrations"] <= 1:
+        return "plain domain classes + one port for the integration"
+    if context["entry_points"] >= 2 or context["integrations"] >= 2:
+        return "hexagonal: ports for what varies, adapters per entry point"
+    return "plain domain classes + ports for clock, repo, and the one external call"
+
+CASES = [
+    {"entry_points": 1, "domain_rules": "none", "integrations": 0},   # admin CRUD
+    {"entry_points": 1, "domain_rules": "some", "integrations": 1},   # one payment provider
+    {"entry_points": 3, "domain_rules": "many", "integrations": 4},   # the real candidate
+]
+for case in CASES:
+    print(shape_for(case))
+
+# the second adapter is the test. if you cannot name one that will exist in six
+# months, the interfaces are decoration and the framework's structure is enough.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Migration from a layered codebase',
+      'body': 'Nobody starts with a clean hexagon; the work is moving a layered codebase towards one without a rewrite. The order that works: start with the tests, because a use case that can be tested without a database is the definition of success and the first one proves the direction. Then pick one dependency that genuinely varies, usually the payment provider or the clock, extract a port for it, and make the existing call sites go through it. Then take one use case end to end: a driving adapter that only translates, a use case with no framework imports, a repository behind a port. Leave the rest of the codebase alone, because a big-bang restructure of a working system is a risk with no product value. The measure of progress is not the number of interfaces, it is the number of use cases that a new developer can test and change without understanding the framework, and that number goes up one at a time.',
+      'code': '''# the migration, as a sequence with a check at each step
+STEPS = [
+    ("1. tests first",
+     "extract the use case body out of the handler into a function that takes its dependencies"),
+    ("2. one port",
+     "pick the dependency that actually varies (payments, clock, mail) and put a Protocol in front of it"),
+    ("3. one use case end to end",
+     "handler translates, use case decides, repository adapter executes; no framework import in the middle"),
+    ("4. the contract test",
+     "run the same repository contract against the real adapter and the in-memory one"),
+    ("5. repeat",
+     "one use case per change, behind a feature flag, with the old path deleted in the same release"),
+]
+
+def progress(use_cases: list) -> dict:
+    total = len(use_cases)
+    converted = [u for u in use_cases if u["testable_without_infra"] and not u["imports_framework"]]
+    return {"converted": len(converted), "total": total,
+            "percent": round(100 * len(converted) / total) if total else 0}
+
+for step, detail in STEPS:
+    print(step + ": " + detail)
+
+# the measure is not the number of interfaces. it is the number of use cases a new
+# developer can change and test without understanding the framework.''',
+      'lang': 'python',
+     },
+    ],
+    'worked': [
+     {
+      'title': 'Add a nightly batch entry point without touching the core',
+      'problem': 'A settlement use case is only reachable from an HTTP endpoint. Finance wants the same settlement to run nightly over a file, and the first instinct is to copy the controller logic into a batch job. The hexagon says there is one use case and a second driving adapter.',
+      'steps': [
+       {
+        'text': "Find the driving port. If the use case is a class with an execute method, the port is that method's signature, and the command object is the input contract.",
+        'code': '''class SettlePeriodUseCase(Protocol):
+    def execute(self, cmd: SettlePeriodCommand) -> SettlementResult: ...''',
+       },
+       {
+        'text': 'Write the batch adapter to build the same command from the file, not from the request. It parses, validates, builds, calls, and reports. It contains no settlement rules.',
+        'code': '''class NightlySettlementJob:
     def __init__(self, use_case: SettlePeriodUseCase): self.use_case = use_case
     def run(self, path):
         for row in csv.DictReader(open(path)):
             try:
                 self.use_case.execute(SettlePeriodCommand(row["period"], Money(row["amount"])))
             except DomainError as e:
-                log.warning("skipped %s: %s", row["period"], e)'''},
-    {"text": "The batch adapter imports the port and the command, never the other way. Nothing in the application package changed, which is the test of whether the boundary was real.",
-     "code": r'''# git diff --stat on the commit that added the batch job
+                log.warning("skipped %s: %s", row["period"], e)''',
+       },
+       {
+        'text': 'The batch adapter imports the port and the command, never the other way. Nothing in the application package changed, which is the test of whether the boundary was real.',
+        'code': '''# git diff --stat on the commit that added the batch job
 # adapters/batch/nightly_settlement.py | 24 ++++++
-# 1 file changed, 24 insertions(+)'''},
-   ],
-   "final": "One use case, two driving adapters, and the core diff is empty. The next entry point costs a file, not a copy."},
-  {"title": "Run the core against an in-memory store in tests",
-   "problem": "The test suite needs Postgres for every rule test, which makes it slow and flaky. The port already exists, so the fix is an adapter, not a mocking library.",
-   "steps": [
-    {"text": "Write the in-memory adapter against the port's own semantics, including the errors. If the port raises OrderAlreadyExists, the fake must too, or the tests prove nothing about production.",
-     "code": r'''class InMemoryOrders:
+# 1 file changed, 24 insertions(+)''',
+       },
+      ],
+      'final': 'One use case, two driving adapters, and the core diff is empty. The next entry point costs a file, not a copy.',
+     },
+     {
+      'title': 'Run the core against an in-memory store in tests',
+      'problem': 'The test suite needs Postgres for every rule test, which makes it slow and flaky. The port already exists, so the fix is an adapter, not a mocking library.',
+      'steps': [
+       {
+        'text': "Write the in-memory adapter against the port's own semantics, including the errors. If the port raises OrderAlreadyExists, the fake must too, or the tests prove nothing about production.",
+        'code': '''class InMemoryOrders:
     def __init__(self): self.rows: dict[str, Order] = {}
     def save(self, order):
         if order.id in self.rows: raise OrderAlreadyExists(order.id)
         self.rows[order.id] = order
     def by_id(self, order_id):
         if order_id not in self.rows: raise OrderNotFound(order_id)
-        return self.rows[order_id]'''},
-    {"text": "Point the rule tests at the fake and keep one integration test on the real adapter. The split is the point: many fast tests on the fake, few slow tests on Postgres.",
-     "code": r'''@pytest.fixture
+        return self.rows[order_id]''',
+       },
+       {
+        'text': 'Point the rule tests at the fake and keep one integration test on the real adapter. The split is the point: many fast tests on the fake, few slow tests on Postgres.',
+        'code': '''@pytest.fixture
 def use_case():
     return PlaceOrder(InMemoryOrders(), RecordingPublisher(), FixedClock(NOW))
 
 def test_duplicate_order_is_rejected(use_case):
     use_case.execute(cmd("o-1"))
-    with pytest.raises(OrderAlreadyExists): use_case.execute(cmd("o-1"))'''},
-    {"text": "Guard against fake drift: run the same conformance test against both adapters, so the fake cannot quietly disagree with the real one.",
-     "code": r'''@dataclass
+    with pytest.raises(OrderAlreadyExists): use_case.execute(cmd("o-1"))''',
+       },
+       {
+        'text': 'Guard against fake drift: run the same conformance test against both adapters, so the fake cannot quietly disagree with the real one.',
+        'code': '''@dataclass
 class OrdersContract:
     orders: Orders
     def test_save_then_load(self): ...
@@ -191,36 +542,48 @@ class OrdersContract:
     def test_duplicate_raises(self): ...
 
 class TestInMemory(OrdersContract, ...): orders = InMemoryOrders()
-class TestPostgres(OrdersContract, ...): orders = PostgresOrders(pg)'''},
-   ],
-   "final": "The suite drops from minutes to under a second for the rule tests, and the contract test keeps the fake honest. The integration suite stays small because it now tests one adapter, not the application."},
-  {"title": "Swap a payment provider behind a driven port",
-   "problem": "A payment integration is called directly from the order service, and a second provider is needed for a new market. Direct calls mean a branch in the business logic and a provider SDK in the core.",
-   "steps": [
-    {"text": "Declare the port in the core's language: charge, refund, and the failures the business cares about. No provider vocabulary, no tokens, no HTTP status codes.",
-     "code": r'''class Payments(Protocol):
+class TestPostgres(OrdersContract, ...): orders = PostgresOrders(pg)''',
+       },
+      ],
+      'final': 'The suite drops from minutes to under a second for the rule tests, and the contract test keeps the fake honest. The integration suite stays small because it now tests one adapter, not the application.',
+     },
+     {
+      'title': 'Swap a payment provider behind a driven port',
+      'problem': 'A payment integration is called directly from the order service, and a second provider is needed for a new market. Direct calls mean a branch in the business logic and a provider SDK in the core.',
+      'steps': [
+       {
+        'text': "Declare the port in the core's language: charge, refund, and the failures the business cares about. No provider vocabulary, no tokens, no HTTP status codes.",
+        'code': '''class Payments(Protocol):
     def charge(self, ref: str, amount: Money, token: str) -> ChargeId: ...
     def refund(self, charge_id: ChargeId, amount: Money) -> None: ...
 
 class CardDeclined(DomainError): ...
-class ProviderUnavailable(DomainError): ...'''},
-    {"text": "Implement one adapter per provider, each translating its SDK's failures into the same two domain errors. The mapping table is the adapter's whole job.",
-     "code": r'''class StripePayments:
+class ProviderUnavailable(DomainError): ...''',
+       },
+       {
+        'text': "Implement one adapter per provider, each translating its SDK's failures into the same two domain errors. The mapping table is the adapter's whole job.",
+        'code': '''class StripePayments:
     def charge(self, ref, amount, token):
         try:
             return ChargeId(self.sdk.charge(amount.minor, token, idempotency_key=ref))
         except self.sdk.CardError: raise CardDeclined() from None
-        except self.sdk.APIConnectionError: raise ProviderUnavailable() from None'''},
-    {"text": "Choose the adapter in the composition root, per market. The core has one code path and the branch lives in wiring, where a wrong choice is visible in one file.",
-     "code": r'''def build_payments(market):
-    return StripePayments(...) if market == "us" else AdyenPayments(...)'''},
-   ],
-   "final": "The second provider is an adapter plus a wiring line, and the refund path was written once because both providers speak the same two errors."},
-  {"title": "Lay out a repository so the hexagon is visible",
-   "problem": "The pattern is agreed on but the directory tree does not show it, so new code lands wherever the author was working. A layout that names the boundary makes the rule enforceable by eye.",
-   "steps": [
-    {"text": "Three top-level packages: the application, the adapters, and the composition root. The application has no imports outside itself, which is a property you can test.",
-     "code": r'''src/
+        except self.sdk.APIConnectionError: raise ProviderUnavailable() from None''',
+       },
+       {
+        'text': 'Choose the adapter in the composition root, per market. The core has one code path and the branch lives in wiring, where a wrong choice is visible in one file.',
+        'code': '''def build_payments(market):
+    return StripePayments(...) if market == "us" else AdyenPayments(...)''',
+       },
+      ],
+      'final': 'The second provider is an adapter plus a wiring line, and the refund path was written once because both providers speak the same two errors.',
+     },
+     {
+      'title': 'Lay out a repository so the hexagon is visible',
+      'problem': 'The pattern is agreed on but the directory tree does not show it, so new code lands wherever the author was working. A layout that names the boundary makes the rule enforceable by eye.',
+      'steps': [
+       {
+        'text': 'Three top-level packages: the application, the adapters, and the composition root. The application has no imports outside itself, which is a property you can test.',
+        'code': '''src/
   application/          # the core: use cases, domain, ports
     orders/place_order.py
     orders/ports.py
@@ -229,258 +592,145 @@ class ProviderUnavailable(DomainError): ...'''},
     postgres/orders.py
     kafka/publisher.py
   bootstrap/
-    main.py             # the only file that knows both sides'''},
-    {"text": "Put the ports next to the use case that needs them, not in a shared interfaces package. A port used by one use case is easier to keep small when it lives beside it.",
-     "code": r'''# application/orders/ports.py
+    main.py             # the only file that knows both sides''',
+       },
+       {
+        'text': 'Put the ports next to the use case that needs them, not in a shared interfaces package. A port used by one use case is easier to keep small when it lives beside it.',
+        'code': '''# application/orders/ports.py
 class Orders(Protocol): ...
 class Payments(Protocol): ...
-class Clock(Protocol): ...'''},
-    {"text": "Keep the composition root explicit. One function, named build, that takes configuration and returns the wired use cases. Nothing else in the codebase constructs an adapter.",
-     "code": r'''def build(config) -> dict[str, object]:
+class Clock(Protocol): ...''',
+       },
+       {
+        'text': 'Keep the composition root explicit. One function, named build, that takes configuration and returns the wired use cases. Nothing else in the codebase constructs an adapter.',
+        'code': '''def build(config) -> dict[str, object]:
     orders = PostgresOrders(config.db) if config.db else InMemoryOrders()
-    return {"place_order": PlaceOrder(orders, KafkaPublisher(config.broker), SystemClock())}'''},
-   ],
-   "final": "The tree reads as the pattern, the composition root is one file, and the import test has something specific to check: no module under application imports adapters or a framework."},
- ],
- "mistakes": [
-  {"title": "Putting the ports in the wrong place",
-   "wrong": "A shared interfaces package at the same level as the application and the adapters, imported by both, with an OrderRepository interface that mirrors the ORM's methods.",
-   "right": "Ports declared inside the application, in its own vocabulary, with three methods because the use case needs three.",
-   "why": "A port shared with the outside is an interface the driver shapes, which is the dependency the pattern was meant to invert. The tell is method names like execute, session or find_all that describe a database rather than a need. Catch it by reading the port aloud: if it sounds like SQL or HTTP, it is in the wrong place."},
-  {"title": "A core that needs the framework to run",
-   "wrong": "Use case classes annotated as services, with @Autowired or @Inject fields, so the application package imports the container and cannot be instantiated with a plain constructor in a test.",
-   "right": "Plain constructors, dependencies passed in, and the framework's wiring confined to the composition root or the adapter module.",
-   "why": "The moment the core imports the container, the tests need the container, and the isolation the pattern exists for is gone. It arrives one annotation at a time, always for a good local reason. Catch it with an import test that fails when any module under application imports a framework package."},
-  {"title": "One port per table instead of one per need",
-   "wrong": "A repository interface for every entity, with save, delete, find_by_id, find_all, find_by_status and a query method, generated from the schema.",
-   "right": "Ports written for what the use cases need, which is usually one or two methods per use case, sometimes grouped, and never a query method.",
-   "why": "A schema-shaped port makes the core depend on the shape of the database just as surely as a direct SQL call, and it is much harder to fake in a test. It also tends to grow a query method, which is the database leaking through. Catch it by counting: if a port has more methods than the use cases that use it, it is a table in disguise."},
-  {"title": "Adapters that decide",
-   "wrong": "A controller that validates credit limits, computes tax and decides whether to retry, because it was the shortest place to put it at the time.",
-   "right": "The controller translates input into a command and the result into a response. Rules live in the use case, where every adapter gets them.",
-   "why": "Logic in a driving adapter is invisible to the second adapter, so the batch job quietly behaves differently, and it cannot be tested without the HTTP layer. The pattern's promise of one behaviour per entry point breaks silently. Catch it by adding the second driving adapter: every rule that has to be copied is in the wrong place."},
-  {"title": "Treating hexagonal as a folder structure",
-   "wrong": "Directories named domain, application, infrastructure and interfaces, with infrastructure imported directly by the application because the interface felt like ceremony for one implementation.",
-   "right": "The boundary is about imports, not folders. If the application imports the adapter, the folders are decoration.",
-   "why": "The pattern's entire value is the direction of the dependency, and a tree that looks right with imports that point the wrong way is worse than no tree because it hides the problem. Catch it with the import test, and by deleting the adapter in a branch to see what fails to compile."},
- ],
- "interview": [
-  {"q": "What problem does hexagonal architecture solve that a layered architecture does not?",
-   "a": "Layered architecture puts the database at the bottom and points dependencies down, which makes storage and UI the foundation of the design. Hexagonal keeps the idea of a central application but removes the top and bottom: every external thing, database included, is an adapter behind a port the application declares. The practical difference is that the application can then be driven by a batch job or a test without either of them being a special case, and the storage can be swapped without the core noticing. The symmetry is the point, not the number of sides."},
-  {"q": "What is the difference between a driving port and a driven port?",
-   "a": "A driving port is the interface through which the outside invokes the application: an HTTP controller, a queue consumer or a test driver calls it. A driven port is the interface the application uses to reach the outside: a repository, a publisher, a clock. Both are declared by the core, both are implemented outside it, and the dependency points inward for both. The distinction matters for testing, because a driving port is what you fake to drive scenarios and a driven port is what you fake to isolate the core."},
-  {"q": "Why does the hexagon have six sides?",
-   "a": "It does not mean anything. Cockburn drew a hexagon because it has enough sides to place several ports around the application without implying an order, and because it is obviously not a box with a top and a bottom. Any number of sides would do. If a design discussion starts from the number, the discussion has drifted from the pattern, which is about symmetry and the direction of dependencies."},
-  {"q": "How do you keep the core from depending on the framework in a Spring or Django codebase?",
-   "a": "The core is a plain package with plain constructors and no framework imports, and the framework appears only in the adapter modules and the composition root. In Spring that means the beans are the adapters and the use cases are instantiated in configuration; in Django or FastAPI the view constructs or receives the use case and the application package imports nothing back. The rule needs a test, because it decays: an import check that fails the build when anything under application imports the framework is the only thing that holds it over a year."},
-  {"q": "Where do transactions belong in this architecture?",
-   "a": "In the driven adapter that owns the storage, or in a unit of work the composition root provides. The core expresses intent, which may be one use case call that touches two ports, and the adapter or the unit of work makes that atomic. What must not happen is a transaction object appearing in the use case signature, because that puts the database's concept of atomicity into the application's vocabulary. If a use case genuinely needs a boundary across two adapters, that is a design smell pointing at a missing aggregate or an outbox, not a reason to hand the use case a session."},
-  {"q": "How many adapters should a port have before it is worth having?",
-   "a": "Two, and one of them is a test double. A port with a single production implementation and no fake is ceremony, and the honest answer is to introduce the port when the second user arrives: a test that needs to run without the database, a second provider, a second entry point. The exception is a driven port you know will be faked heavily from the start, such as a clock or a payment provider, because those earn their interface on the first test. The mistake to avoid is a port per table, which is a schema with extra files."},
-  {"q": "What is the difference between hexagonal and clean architecture?",
-   "a": "Hexagonal is about the boundary: the application is central and every technology is an adapter, with the core declaring the ports. Clean architecture keeps that boundary and adds a rule for the inside, with entities and use cases as distinct circles and interface adapters between them and the frameworks. In practice they converge, because the dependency rule is what makes both work. The distinction worth stating is that hexagonal answers where the outside goes, and clean answers how the inside is divided."},
-  {"q": "How do you test the adapters themselves?",
-   "a": "Each adapter has a small test against its real dependency, and those are the only tests that need containers. A repository adapter gets an integration test against a real Postgres, including the error mapping, because the fake cannot prove that. A controller gets a test that asserts the translation: request shape to command, result to status code. A port with two implementations, production and fake, gets a shared contract test run against both, so the fake cannot drift from the real one."},
-  {"q": "When would you not use this architecture?",
-   "a": "On a short-lived service with one entry point and one datastore, where the boundary buys nothing and the extra interfaces cost a file each. Also inside a CRUD admin tool, where the framework's scaffolding is the whole application. The pattern pays when there are two or more ways in, when the rules are the valuable part and need fast tests, or when an external dependency is expected to change. Applying it everywhere produces a codebase where every entity has a port and no one can find the logic."},
-  {"q": "How do you handle a use case that needs to call two adapters atomically, like writing to a database and publishing an event?",
-   "a": "Not with a distributed transaction in the core. The usual answer is the outbox pattern: the adapter writes the domain change and the event to the same database in one local transaction, and a separate process publishes from the outbox. The core declares one port, something like an event store, and the adapter does both writes. The use case stays unaware of the mechanism. The wrong answer is a port with begin, commit and rollback on it, which hands the transaction to the application and loses the atomicity guarantee as soon as the publisher is a broker."},
- ],
- "practice": [
-  {"task": "Take one use case in a service you own and add a second driving adapter for it: a CLI command or a batch job that builds the same command object and calls the same port.",
-   "good": "The core diff is empty. If the second adapter needed a rule copied, that rule was in the first adapter and you have found a real bug: the batch path would have behaved differently."},
-  {"task": "Write an import test for the application package that fails if any module under it imports a framework, a driver or an adapter package.",
-   "good": "The test passes on a fresh clone and names the offending module when it fails. Run it once with a deliberate import to see the message, because a guard no one has seen fail is a guard no one trusts."},
-  {"task": "Replace one driven port's real adapter with an in-memory fake in a test, and add a contract test that runs the same assertions against both.",
-   "good": "The fake raises the same domain errors as the real adapter, and the contract test would catch a fake that returns None instead of raising. The rule tests should now run in milliseconds."},
- ],
- "next": [
-  ["Clean Architecture", "#/skill/clean-architecture"],
-  ["Domain-Driven Design", "#/skill/domain-driven-design"],
-  ["Dependency Injection", "#/skill/dependency-injection"],
-  ["Testing Strategy", "#/skill/testing-strategy"],
- ],
+    return {"place_order": PlaceOrder(orders, KafkaPublisher(config.broker), SystemClock())}''',
+       },
+      ],
+      'final': 'The tree reads as the pattern, the composition root is one file, and the import test has something specific to check: no module under application imports adapters or a framework.',
+     },
+    ],
+    'mistakes': [
+     {
+      'title': 'Putting the ports in the wrong place',
+      'wrong': "A shared interfaces package at the same level as the application and the adapters, imported by both, with an OrderRepository interface that mirrors the ORM's methods.",
+      'right': 'Ports declared inside the application, in its own vocabulary, with three methods because the use case needs three.',
+      'why': 'A port shared with the outside is an interface the driver shapes, which is the dependency the pattern was meant to invert. The tell is method names like execute, session or find_all that describe a database rather than a need. Catch it by reading the port aloud: if it sounds like SQL or HTTP, it is in the wrong place.',
+     },
+     {
+      'title': 'A core that needs the framework to run',
+      'wrong': 'Use case classes annotated as services, with @Autowired or @Inject fields, so the application package imports the container and cannot be instantiated with a plain constructor in a test.',
+      'right': "Plain constructors, dependencies passed in, and the framework's wiring confined to the composition root or the adapter module.",
+      'why': 'The moment the core imports the container, the tests need the container, and the isolation the pattern exists for is gone. It arrives one annotation at a time, always for a good local reason. Catch it with an import test that fails when any module under application imports a framework package.',
+     },
+     {
+      'title': 'One port per table instead of one per need',
+      'wrong': 'A repository interface for every entity, with save, delete, find_by_id, find_all, find_by_status and a query method, generated from the schema.',
+      'right': 'Ports written for what the use cases need, which is usually one or two methods per use case, sometimes grouped, and never a query method.',
+      'why': 'A schema-shaped port makes the core depend on the shape of the database just as surely as a direct SQL call, and it is much harder to fake in a test. It also tends to grow a query method, which is the database leaking through. Catch it by counting: if a port has more methods than the use cases that use it, it is a table in disguise.',
+     },
+     {
+      'title': 'Adapters that decide',
+      'wrong': 'A controller that validates credit limits, computes tax and decides whether to retry, because it was the shortest place to put it at the time.',
+      'right': 'The controller translates input into a command and the result into a response. Rules live in the use case, where every adapter gets them.',
+      'why': "Logic in a driving adapter is invisible to the second adapter, so the batch job quietly behaves differently, and it cannot be tested without the HTTP layer. The pattern's promise of one behaviour per entry point breaks silently. Catch it by adding the second driving adapter: every rule that has to be copied is in the wrong place.",
+     },
+     {
+      'title': 'Treating hexagonal as a folder structure',
+      'wrong': 'Directories named domain, application, infrastructure and interfaces, with infrastructure imported directly by the application because the interface felt like ceremony for one implementation.',
+      'right': 'The boundary is about imports, not folders. If the application imports the adapter, the folders are decoration.',
+      'why': "The pattern's entire value is the direction of the dependency, and a tree that looks right with imports that point the wrong way is worse than no tree because it hides the problem. Catch it with the import test, and by deleting the adapter in a branch to see what fails to compile.",
+     },
+    ],
+    'interview': [
+     {
+      'q': 'What is the difference between a port and an adapter?',
+      'a': 'A port is an interface the application declares in its own language and types; an adapter is an outside implementation that translates between that interface and a driver, a protocol or a vendor API. The application depends on the port and never on the adapter, which is what makes the storage, the framework and the vendor replaceable and the use case testable.',
+     },
+     {
+      'q': 'Why is the shape a hexagon rather than layers?',
+      'a': 'Because the drawing is meant to have no top and no bottom: the UI and the database are both outside and both plug in the same way. A layered diagram puts the database at the bottom and makes it special, and the code then reproduces that hierarchy. The shape is a reminder of the dependency rule, not a count of sides.',
+     },
+     {
+      'q': 'What belongs in a port and what does not?',
+      'a': 'Domain types and domain operations, and the transaction boundary if the application needs one. Not rows, cursors, SQL, HTTP status codes or vendor objects. A port that returns a dict or exposes a cursor moves the mapping into every caller, which is the coupling the port existed to remove.',
+     },
+     {
+      'q': 'How do driving and driven adapters differ in what they may contain?',
+      'a': 'A driving adapter translates a request into a command and the result into a response, and contains no business rule. A driven adapter translates a domain type into a driver call and executes it, and decides nothing. A decision in either place is a rule that belongs in the use case, and moving it usually removes a class of bug.',
+     },
+     {
+      'q': 'What does Cockburn actually insist on?',
+      'a': 'That the application can be driven equally by users, programs, tests and batch scripts, and developed and tested in isolation from its runtime devices and databases. Testing is the reason for the pattern, not a side benefit. He also names the cost: more indirection and a mapping layer to maintain, for applications with a meaningful domain and several ways in or out.',
+     },
+     {
+      'q': 'How does the pattern change your test suite?',
+      'a': 'Use cases run with in-memory adapters and a fixed clock, so they are fast and deterministic. Adapters are tested against the real thing, and every implementation of a port runs the same contract test so the fake and the real one cannot drift. Driving adapters get a thin test of the translation only, such as a 409 for out of stock.',
+     },
+     {
+      'q': 'Does hexagonal work with a framework like FastAPI or Spring?',
+      'a': 'Yes, if the framework is treated as a driving adapter and the ORM session is wrapped in a port. The handler translates, the use case decides, the adapter executes. What fails is letting the ORM entities become the domain model, because then the domain has a framework dependency and the mapping has quietly disappeared.',
+     },
+     {
+      'q': 'Hexagonal, clean and layered: what is the actual difference?',
+      'a': 'Vocabulary and ceremony, not physics. All three aim at the same two properties: the domain does not import the framework, and dependencies point inwards. Hexagonal says there is no bottom and everything outside is an adapter; clean names more layers. The useful answer is those two properties, then which vocabulary the team uses.',
+     },
+     {
+      'q': 'How do you know a port is real rather than decoration?',
+      'a': 'When a second adapter can be written without touching the application. The second one is usually not the test fake: it is an in-memory repository for local development, an invoice-based payment path for enterprise customers, a filesystem store for an on-premise deployment. If no second implementation is plausible, the interface is ceremony.',
+     },
+     {
+      'q': 'What is an anti-corruption layer, and how do you know it is leaking?',
+      'a': "An adapter that protects the domain from a foreign model: it maps the vocabulary and absorbs the other system's bad behaviour, its error codes, its nullable fields, its pagination. The test is to delete the vendor SDK and count the files that break. One file is a layer; eleven is a leak that happens to live in a folder called adapters.",
+     },
+     {
+      'q': 'Where do side effects like sending an email belong?',
+      'a': 'Behind a port, either idempotent on a key the domain generates, or recorded as an outbox row in the same transaction as the state change and published by a separate process. What they must not be is an inline HTTP call in the use case, because it cannot be rolled back and the test that covers it needs a network.',
+     },
+     {
+      'q': 'Where does configuration live in this architecture?',
+      'a': 'At the edges: each adapter takes its settings as constructor arguments, the composition root reads the environment once and builds the graph, and the use case receives an interface. A global settings module imported everywhere hides the dependency and turns every test into a test of the environment.',
+     },
+     {
+      'q': 'When is hexagonal overkill?',
+      'a': 'When there is one entry point, no domain rules, one implementation per dependency and no second adapter on the horizon. Then it is interfaces with one implementation, a mapping layer between identical shapes, and a one-line change that touches five files. Plain domain classes plus ports for the two things that genuinely vary gets most of the testability for a fraction of the structure.',
+     },
+     {
+      'q': 'How do you migrate a layered codebase without a rewrite?',
+      'a': 'Tests first, then one port on a dependency that actually varies, then one use case end to end behind a flag, then a contract test that runs against both the real adapter and the fake, then repeat. The measure of progress is the number of use cases a new developer can change and test without understanding the framework, not the number of interfaces.',
+     },
+    ],
+    'practice': [
+     {
+      'task': 'Take one use case in a service you own and add a second driving adapter for it: a CLI command or a batch job that builds the same command object and calls the same port.',
+      'good': 'The core diff is empty. If the second adapter needed a rule copied, that rule was in the first adapter and you have found a real bug: the batch path would have behaved differently.',
+     },
+     {
+      'task': 'Write an import test for the application package that fails if any module under it imports a framework, a driver or an adapter package.',
+      'good': 'The test passes on a fresh clone and names the offending module when it fails. Run it once with a deliberate import to see the message, because a guard no one has seen fail is a guard no one trusts.',
+     },
+     {
+      'task': "Replace one driven port's real adapter with an in-memory fake in a test, and add a contract test that runs the same assertions against both.",
+      'good': 'The fake raises the same domain errors as the real adapter, and the contract test would catch a fake that returns None instead of raising. The rule tests should now run in milliseconds.',
+     },
+    ],
+    'next': [
+     [
+      'Clean Architecture',
+      '#/skill/clean-architecture',
+     ],
+     [
+      'Domain-Driven Design',
+      '#/skill/domain-driven-design',
+     ],
+     [
+      'Dependency Injection',
+      '#/skill/dependency-injection',
+     ],
+     [
+      'Testing Strategy',
+      '#/skill/testing-strategy',
+     ],
+    ],
 }
-
-COMPANY = [
-  {"title": "How Cockburn arrived at the pattern",
-   "context": "Alistair Cockburn described ports and adapters in 2005 after years of watching the same failure: an application whose logic could only run inside its UI, and later could only run inside its database session, so nobody could test the business rules without the whole stack. He wanted a way to talk about the application as the thing that matters and everything else as replaceable.",
-   "flow": [
-    {"step": "Name the problem as a shape: the application needs to be usable by a person, a program, a test and a batch job, and developed in isolation from its runtime devices and databases.",
-     "code": r'''# Cockburn's framing, in one line:
-# the inside knows nothing of the outside; the outside is where technology lives'''},
-    {"step": "Draw the application as a shape with no top and no bottom, so that neither the UI nor the database gets to be the foundation.",
-     "code": r'''# not this          this
-# ui                http  batch  cli  test
-#  |                  \    |    /   /
-# service             [ application ]
-#  |                  /    |    \   \
-# repository     postgres kafka clock fake'''},
-    {"step": "Insist that the pattern does not require a domain model, a framework or a particular number of internal layers, because the value is the boundary and the direction of dependencies.",
-     "code": r'''# the acceptance question, whatever the internals look like:
-# can the use case run with every driven port faked and no framework started?'''},
-   ],
-   "failures": [
-    {"what": "The pattern got flattened into a folder convention, with domain, application and infrastructure directories whose imports still point at the database.",
-     "why": "Directories are easy to copy and the dependency direction is not visible in a tree, so teams reproduced the look and skipped the rule.",
-     "fix": "Test the property instead of drawing it: an import check that fails when the application package imports an adapter or a framework."},
-    {"what": "Teams added a port for every entity and a repository per table, which produced more interfaces than use cases and hid the logic.",
-     "why": "The port became a schema artefact generated alongside the ORM rather than a statement of what a use case needs.",
-     "fix": "Declare ports beside the use case that needs them, in domain words, and delete any port with more methods than its callers."},
-   ],
-   "question": "If the pattern has no required internal structure, what exactly is it that a reviewer should check?"},
-  {"title": "Ports and adapters in a payments platform",
-   "context": "A payments platform has to support several acquiring banks, each with its own SDK, error codes and settlement file format. The business rules are the same for all of them, and the failure that keeps happening is a rule implemented once per provider, drifting.",
-   "flow": [
-    {"step": "Declare the port in the platform's language: authorize, capture, refund, and the failures the business reacts to, with no provider vocabulary.",
-     "code": r'''class Acquirer(Protocol):
-    def authorize(self, ref: str, amount: Money, card: CardToken) -> AuthId: ...
-    def capture(self, auth: AuthId, amount: Money) -> CaptureId: ...
-    def refund(self, capture: CaptureId, amount: Money) -> None: ...
-
-class Declined(DomainError): ...
-class AcquirerDown(DomainError): ...'''},
-    {"step": "Write one adapter per bank, whose only job is translation: its SDK in, the two domain errors out, and a table of its error codes in between.",
-     "code": r'''PROVIDER_A_CODES = {"51": Declined, "91": AcquirerDown, "05": Declined}
-
-class ProviderA:
-    def authorize(self, ref, amount, card):
-        r = self.sdk.auth(amount.minor, card.token, ref)
-        if r.code != "00": raise PROVIDER_A_CODES.get(r.code, AcquirerDown)()
-        return AuthId(r.auth_id)'''},
-    {"step": "Route by market in the composition root, so a wrong acquirer is one line in one file and the core has a single path.",
-     "code": r'''def acquirer_for(market, config):
-    return {"us": ProviderA, "eu": ProviderB, "in": ProviderC}[market](config)'''},
-   ],
-   "failures": [
-    {"what": "Retry and decline handling lived in the HTTP controller, so the settlement batch retried differently and double-captured a set of payments.",
-     "why": "The rule was written where the first integration needed it, and the second entry point had no way to see it.",
-     "fix": "Move the retry policy into the use case or a driven port the use case calls, and add a contract test that runs the same scenarios through both driving adapters."},
-    {"what": "The provider's error codes leaked into the domain as an enum, so adding a bank meant editing the domain and every switch statement.",
-     "why": "The adapter's mapping table was placed in the core because it was easier than converting at the edge.",
-     "fix": "Keep one provider-to-domain mapping per adapter and let the core see only the domain errors; a new bank then touches one new file."},
-   ],
-   "question": "Where should the retry policy for a flaky acquirer live, and how do you prove both entry points behave the same?"},
-]
-
-PROJECTS = [
-  {"title": "Port a service's storage behind a driven port",
-   "brief": "Take one repository that is called directly from services and put a port in front of it, with the real adapter and an in-memory fake, without changing any behaviour.",
-   "time": "One day",
-   "stack": "Python or Java, pytest or JUnit, the project's existing database",
-   "steps": [
-    {"text": "Declare the port beside the use cases that need it, with only the methods those use cases call.",
-     "code": r'''class Orders(Protocol):
-    def save(self, order: Order) -> None: ...
-    def by_id(self, order_id: str) -> Order: ...'''},
-    {"text": "Move the existing database code into an adapter that implements the port and translates driver errors into domain errors.",
-     "code": r'''class PostgresOrders:
-    def by_id(self, order_id):
-        row = self.db.one("select * from orders where id=%s", order_id)
-        if row is None: raise OrderNotFound(order_id)
-        return Order.from_row(row)'''},
-    {"text": "Write the in-memory fake, then a contract test class that both adapters run.",
-     "code": r'''class OrdersContract:
-    def test_missing_raises(self):
-        with pytest.raises(OrderNotFound): self.orders.by_id("nope")'''},
-    {"text": "Switch the use cases to the port and delete the direct database imports, then check the rule tests no longer need a database.",
-     "code": r'''# before: from db import session
-# after:  def __init__(self, orders: Orders): self.orders = orders'''},
-   ],
-   "done": ["The application package imports no database module", "Rule tests run without a database", "The same contract test passes for both adapters"],
-   "learn": "The port only earns its keep when the fake exists and the contract test keeps it honest. Without that, it is an interface with one implementation."},
-  {"title": "Add a second driving adapter",
-   "brief": "Expose one existing use case through a CLI or a scheduled job that builds the same command object as the HTTP endpoint, and prove the behaviour is identical.",
-   "time": "Half a day",
-   "stack": "Any language, the service's existing use case",
-   "steps": [
-    {"text": "Extract the command object from the controller, so both entry points build the same thing.",
-     "code": r'''@dataclass(frozen=True)
-class PlaceOrderCommand:
-    customer_id: str
-    lines: list[Line]'''},
-    {"text": "Write the second adapter as pure translation: parse, build, call, report. No rules.",
-     "code": r'''def main(argv):
-    cmd = PlaceOrderCommand(argv.customer, [Line(*l.split(":")) for l in argv.line])
-    print(build_use_case().execute(cmd))'''},
-    {"text": "Write a scenario test that runs the same inputs through both adapters and compares the outcomes and the errors.",
-     "code": r'''@pytest.mark.parametrize("drive", [drive_http, drive_cli])
-def test_declined_card_behaves_the_same(drive):
-    assert drive(bad_card()) == "declined"'''},
-   ],
-   "done": ["No rule was copied into the second adapter", "Both adapters produce the same result and the same error for the same input", "The core diff for the change is empty"],
-   "learn": "The second adapter is the cheapest audit of whether the boundary is real. Every rule you have to copy is a rule that was in the wrong place."},
-  {"title": "Build an import guard and a composition root",
-   "brief": "Add the two pieces that keep a hexagonal codebase honest over time: one place that wires everything, and a test that fails when the dependency rule breaks.",
-   "time": "Half a day",
-   "stack": "Python with ast, or ArchUnit on the JVM",
-   "steps": [
-    {"text": "Write the composition root as a single build function that takes configuration and returns wired use cases.",
-     "code": r'''def build(config):
-    orders = PostgresOrders(config.db)
-    return PlaceOrder(orders, KafkaPublisher(config.broker), SystemClock())'''},
-    {"text": "Write an import test that walks the application package's AST and fails on any import of a framework, a driver or an adapter.",
-     "code": r'''FORBIDDEN = ("fastapi", "sqlalchemy", "kafka", "adapters")
-def test_application_imports_nothing_outward():
-    for path in Path("src/application").rglob("*.py"):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.Import):
-                for a in node.names:
-                    assert not a.name.startswith(FORBIDDEN), f"{path} imports {a.name}"'''},
-    {"text": "Run it once against a deliberate violation to see the failure message, then wire it into CI next to the unit tests.",
-     "code": r'''# CI: pytest tests/architecture -q   # fast, no services needed'''},
-   ],
-   "done": ["A deliberate framework import in the core fails the build with a clear message", "No adapter is constructed anywhere except the composition root", "The guard runs in CI on every pull request"],
-   "learn": "The boundary is a property, and properties decay unless something checks them. One small test is worth more than a page of conventions in a wiki."},
- ]
-
-
-INTERVIEW_KINDS = ["fundamentals", "fundamentals", "practical", "practical", "practical", "system design", "system design", "debugging", "debugging", "system design"]
-
-DIAGRAMS = {"concept": {
-  "Ports and adapters: inside and outside": {
-   "svg": chain([
-    {"t": "Driving adapters", "s": "HTTP controller, batch job, CLI, test driver", "f": "A rule written here is invisible to the other entry points"},
-    {"t": "Driving ports", "s": "Use case interfaces the core exposes", "f": "A port shaped like a request instead of a need"},
-    {"t": "Application core", "s": "Use cases and domain rules, no framework imports", "f": "The core starts needing the container to run"},
-    {"t": "Driven ports", "s": "Orders, Payments, Clock, declared in domain words", "f": "A port per table with a query method on it"},
-    {"t": "Driven adapters", "s": "Postgres, Kafka, provider SDKs, in-memory fakes", "f": "Driver errors escaping to the core unmapped"},
-   ]),
-   "caption": "The application sits in the middle and every technology is an adapter. The arrows point inward: the core declares the ports, and the outside implements them.",
-   "steps": steps(
-    ("Start at an entry point", "A caller arrives as a request, a batch row or a test", "The driving adapter", "It contains a rule, so the second entry point behaves differently"),
-    ("Translate", "The adapter builds a command in the core's language", "A command object", "It passes a request object straight into the use case"),
-    ("Cross the driving port", "The use case interface the core publishes", "A call into the core", "The port mirrors HTTP verbs or status codes"),
-    ("Run the core", "Rules execute with no framework and no IO", "A decision or a new state", "The rule needs a session or a container to run"),
-    ("Reach outward", "The core asks a driven port for what it needs", "A port call in domain words", "The port exposes SQL or a query builder"),
-    ("Effect", "A driven adapter performs the real work", "A row, an event, a charge", "A driver exception escapes without being mapped"),
-   ),
-  },
-  "Testing: the reason for the shape": {
-   "svg": chain([
-    {"t": "Rule tests", "s": "Core driven by fakes, milliseconds", "f": "Fakes that drift from the real adapters"},
-    {"t": "Contract tests", "s": "The same assertions run against fake and real", "f": "Only the fake is tested, so the port is unproven"},
-    {"t": "Adapter tests", "s": "One per adapter, against the real dependency", "f": "A repository tested only through mocks"},
-    {"t": "Scenario tests", "s": "The same inputs through every driving adapter", "f": "Only the HTTP path is covered"},
-    {"t": "Import guard", "s": "A test that fails when the core imports outward", "f": "The boundary decays with no signal"},
-   ]),
-   "caption": "The test suite mirrors the design: many fast rule tests on fakes, few contract and adapter tests on real dependencies, and one guard that keeps the dependency direction intact.",
-   "steps": steps(
-    ("Fake the driven side", "Every outbound port gets an in-memory implementation", "An in-memory adapter", "The fake returns None where the real one raises"),
-    ("Prove the fake", "The same assertions run against fake and real", "A shared contract test", "The contract only exists for the fake"),
-    ("Drive scenarios", "The same command through HTTP, CLI and batch", "A parametrised scenario test", "Only the newest adapter is exercised"),
-    ("Test the mapping", "Each adapter against its real dependency", "An integration test per adapter", "Adapters are mocked, so their mapping is untested"),
-    ("Guard the rule", "An import check over the core package", "A failing build on violation", "Nothing checks it and the imports drift inward-out"),
-   ),
-  },
- }}
-VIDEOS = {
-  "Ports and adapters: inside and outside": {"id": "bDWApqAUjEI", "title": "Hexagonal Architecture, Ports and Adapters explained", "channel": "Alex Hyett", "length": "8:16", "views": "209,684", "why": "The clearest short explanation of the two adapter directions, with a diagram that matches how the pattern is usually drawn in a codebase."},
-  "The hexagon is not six sides: why the shape": {"id": "92eWCQrcsvQ", "title": "Hexagonal Architecture: What, Why and How", "channel": "Marco Lenzo", "length": "11:24", "views": "20,194", "why": "Spends its time on why the shape is symmetric and what that buys, rather than on folder names, which is the part most tutorials skip."},
-  "Ports: the interface the application declares": {"id": "KEuaRdBJGTY", "title": "Hexagonal Architecture explained with Java examples", "channel": "HappyCoders", "length": "35:31", "views": "14,687", "why": "Long and concrete on writing the ports, including the mistake of letting the port take on the driver's vocabulary."},
-  "Driving and driven adapters: two different directions": {"id": "AAh7pQ9Il4c", "title": "Hexagonal Architecture in 10 minutes", "channel": "codippa", "length": "10:43", "views": "2,744", "why": "A small channel, but it separates primary and secondary adapters more explicitly than the larger videos do, which is the distinction people mix up."},
-  "Cockburn's own account, and what he insists on": {"id": "ChUlRa0xsWo", "title": "Alistair Cockburn on Hexagonal Architecture", "channel": "iSAQB", "length": "44:41", "views": "4,062", "why": "The pattern's author correcting what people made of it. Worth it for the parts he says are not required, which are the parts argued about most."},
-  "Testing: the reason for the shape": {"id": "k0ykTxw7s0Y", "title": "Hexagonal Architecture and testing", "channel": "Tech Excellence", "length": "56:16", "views": "33,709", "why": "A long session built around the test suite rather than the diagram, which is the argument that actually convinces a team."},
-  "Hexagonal in a framework-heavy stack": {"id": "zZDbw_lKBT0", "title": "Hexagonal Architecture in a Spring application", "channel": "Developer Summit", "length": "56:11", "views": "1,928", "why": "Only a small channel covers the framework-specific wiring question, and this one shows where the composition root lives in a Spring codebase."},
-  "Hexagonal against clean and layered": {"id": "Ef5YLERLU7Y", "title": "Clean Architecture vs Hexagonal Architecture", "channel": "Nexus Dots", "length": "8:40", "views": "2,337", "why": "A short direct comparison of the three names that get used interchangeably. Small channel, but the comparison is the point of the video."},
- }
