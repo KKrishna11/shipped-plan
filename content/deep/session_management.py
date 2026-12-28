@@ -33,6 +33,8 @@ PAGE = {
   {'name': 'Session identifiers and weak IDs',
    'body': 'A session identifier is a bearer credential: whoever has it is the user. That makes it the thing to get right first. It must come from a cryptographically secure random source, be at least 128 bits, and be encoded so it survives a cookie without ambiguity. It must not be predictable, which rules out timestamps, counters, user ids, and anything derived from them. It must not be sequential, because an attacker with one identifier can guess the next. And it must not be guessable from a pattern, which is what the classic weak identifiers were: a hash of the username, a base64 of the login time, an incrementing number with a checksum. The practical check is to generate a few million identifiers from your implementation and look at the entropy and the structure, because a bug in this code is invisible in normal use. Store a hash of the identifier rather than the identifier itself, so a database read does not hand an attacker live sessions, and compare with a constant time comparison.',
    'code': '''// 256 bits from the platform CSPRNG, base64url, hashed at rest
+const crypto = require("crypto");
+const base64url = (buf) => buf.toString("base64url");
 const id = base64url(crypto.randomBytes(32));
 const idHash = crypto.createHash("sha256").update(id).digest();
 
@@ -46,12 +48,18 @@ res.cookie("sid", id, cookieOptions);''',
   {'name': 'Session fixation',
    'body': 'Session fixation is the attack where an attacker gets a session identifier into a victim browser before login, so that when the victim logs in the attacker session becomes an authenticated one. Three ways it happens: the application accepts an identifier from the URL or a form parameter, the application does not issue a new identifier on login, or a subdomain can set cookies for the parent domain. The defence is one rule and it is easy: always issue a brand new identifier at the moment authentication succeeds, and destroy the old record. The same rule applies at every privilege change, including impersonation, a role change, and switching tenant, because the risk is identical. The subtle failure is a framework that regenerates the id on login but keeps the old record alive for a grace period, which leaves the attacker session valid; regenerate means destroy and replace, not copy. And a login form that accepts a session id in the query string is a fixation vulnerability by design, so never accept identifiers from anywhere except the cookie. The test that proves the rule is two requests: capture the cookie before login, log in, and assert the cookie value afterwards is different and that the old value no longer resolves to a session. Run it for every path that changes privilege, not only for login, because impersonation and tenant switching are the paths people forget and they are the ones where the consequence is worst.',
    'code': '''// regenerate on every privilege change, destroying the old record
+const crypto = require("crypto");
+const base64url = (buf) => buf.toString("base64url");
+
 async function regenerateOnPrivilegeChange(req, res, user) {
-  const oldHash = hash(req.cookies.sid);
-  await db.query("DELETE FROM sessions WHERE id_hash = $1", [oldHash]);
+  await db.query("DELETE FROM sessions WHERE id_hash = $1", [hash(req.cookies.sid)]);
   const id = base64url(crypto.randomBytes(32));
-  await db.query("INSERT INTO sessions (...) VALUES (...)", [hash(id), user.id, ...]);
-  res.cookie("sid", id, cookieOptions);       // new value, same cookie name
+  await db.query(
+    "INSERT INTO sessions (id_hash, user_id, tenant_id, created_at, last_seen, expires_at, privilege_version) " +
+    "VALUES ($1, $2, $3, now(), now(), now() + interval '12 hours', $4)",
+    [hash(id), user.id, user.tenantId, user.privilegeVersion],
+  );
+  res.cookie("__Host-sid", id, cookieOptions);   // new value, same cookie name
 }''',
    'lang': 'js'},
   {'name': 'Server side sessions versus stateless tokens',
@@ -115,7 +123,7 @@ await db.tx(async (t) => {
    'problem': 'A security assessment finds that after logout, a copied session cookie still works for the full twelve hours. The logout endpoint clears the cookie in the browser, the user sees the login page, and the session record sits in Redis until it expires. Nothing in the product looks broken.',
    'steps': [
     {'text': 'Reproduce it with two clients: log in, copy the cookie, log out in the first client, then use the copy.',
-     'code': '''curl -c jar -X POST /login -d user=... -d pass=...
+     'code': '''curl -c jar -X POST /login -d 'user=priya@example.com' -d 'pass=correct-horse-battery'
 SID=$(grep sid jar | awk '{print $7}')
 curl -X POST -b "sid=$SID" /logout            # 204
 curl -b "sid=$SID" /api/me                     # 200  <- still authenticated''',
@@ -148,6 +156,7 @@ curl -b "sid=$SID" /api/me                     # 200  <- still authenticated''',
      'code': '''async function impersonate(req, res, customerId) {
   const agentSession = req.session;
   const id = base64url(crypto.randomBytes(32));
+  const version = agentSession.privilegeVersion;
   await db.query(`INSERT INTO sessions (id_hash, user_id, tenant_id, created_at, last_seen,
                     expires_at, privilege_version, impersonator_session)
                   VALUES ($1, $2, $3, now(), now(), now() + interval '1 hour', $4, $5)`,
@@ -171,7 +180,9 @@ VALUES ($agent, $customer, 'impersonation_start', now());
 WHERE user_id = $1 AND expires_at > now();       -- 6, including two from unknown devices''',
      'lang': 'sql'},
     {'text': 'Bump a privilege version in the same transaction as the password change, so every session and token becomes invalid immediately.',
-     'code': '''await db.tx(async (t) => {
+     'code': '''const h = await hashPassword(newPassword);
+const uid = user.id;
+await db.tx(async (t) => {
   await t.query("UPDATE users SET password_hash = $1, privilege_version = privilege_version + 1 WHERE id = $2", [h, uid]);
   await t.query("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1", [uid]);
 });
@@ -193,8 +204,13 @@ FROM sessions WHERE expires_at > now() GROUP BY 1 ORDER BY 1;''',
      'lang': 'sql'},
     {'text': 'Find the code path that never checks expiry: a background job and a websocket handler that both authenticate once at connection time.',
      'code': '''// websocket: authenticated at connect, then trusted forever
+const IDLE = 30 * 60_000;
+const verifyAtConnect = (req) => loadSession(req.cookies["__Host-sid"]);
+const isExpired = (s) =>
+  !s || s.expires_at <= new Date() || s.last_seen < new Date(Date.now() - IDLE);
+
 wss.on("connection", (socket, req) => {
-  const s = verifyAtConnect(req);                 // never rechecked
+  const s = verifyAtConnect(req);                 // never rechecked after this line
   setInterval(() => { if (isExpired(s)) socket.close(); }, 60_000);   // the missing line
 });''',
      'lang': 'js'},
@@ -539,3 +555,188 @@ echo "revocation window: $(( $(date +%s) - t0 ))s"''',
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "debugging", "system design", "practical",
  "system design", "debugging", "system design", "system design", "practical"]
+
+PAGE["concepts"].extend([
+ {"name": "Concurrent session limits and what they protect",
+  "body": "A cap on sessions per user is a security control and a support tool at once. Security: a stolen password used to log in shows up as an extra device, and a cap of five means the attacker either cannot get in or evicts something the user notices. Support: the device list gives the user a way to end a session they do not recognise, which is the only remedy a user has without a password reset. The mechanics are a count, an eviction policy and a lock. On login, count the live sessions for the user, evict the oldest by last_seen if the count is at the limit, then insert, and do all three in one transaction or under a per-user advisory lock, because two simultaneous logins otherwise both read count four and both insert. Decide whether a new login refuses with a message or evicts silently; eviction is friendlier and refusal is safer for admin roles, and either way the eviction has to be recorded or the device list starts lying. Watch the case where a mobile app registers a new session on every launch, which burns through the cap and logs the user out of their laptop: identify a device by a stable install id, not by each launch.",
+  "code": r"""-- the count and the eviction, in one transaction with a per-user lock
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtext('sessions:' || $1));
+
+WITH live AS (
+  SELECT id_hash FROM sessions
+  WHERE user_id = $1 AND expires_at > now()
+  ORDER BY last_seen ASC
+)
+DELETE FROM sessions
+WHERE id_hash IN (SELECT id_hash FROM live OFFSET 4);   -- keep the four newest
+
+INSERT INTO sessions (id_hash, user_id, tenant_id, created_at, last_seen, expires_at, privilege_version, device)
+VALUES ($2, $1, $3, now(), now(), now() + interval '12 hours', $4, $5);
+COMMIT;
+
+-- the device list the user acts on, which is the point of the limit
+SELECT device, ip, last_seen FROM sessions
+WHERE user_id = $1 AND expires_at > now() ORDER BY last_seen DESC;""",
+  "lang": "sql"},
+ {"name": "Refresh tokens and how they link to the session",
+  "body": "A refresh token exists so the access token can stay short. The access token lives minutes and is checked without a lookup; the refresh token lives days or weeks and is the thing you can revoke, which means it has to be a row, not a signed blob you cannot delete. Link it to the session: the refresh row carries the session id, so signing out one device deletes one session and its refresh token, and sign out everywhere deletes the family. Rotate on every use and detect reuse: issue a new token with each refresh, mark the old one used, and if a used token is presented again treat it as theft, revoke the whole family and force a login. Store a hash of the token, never the token. Bind it loosely: a refresh from a different device or country than the one it was issued to is a signal, so raise a risk score or require a second factor rather than hard failing, or you will sign out everyone whose phone changed network. Two failure modes to avoid: a refresh token that outlives the session it belongs to, which makes sign out everywhere a lie, and a rotation that issues the new token before the old one is marked, which leaves a window where both work.",
+  "code": r"""import hashlib, secrets
+
+SESSIONS = {}   # session_id -> {"current": hash, "used": set of hashes}
+TOKENS = {}     # token hash -> session_id
+
+def issue(session_id):
+    token = secrets.token_urlsafe(32)
+    h = hashlib.sha256(token.encode()).hexdigest()
+    SESSIONS.setdefault(session_id, {"current": None, "used": set()})
+    SESSIONS[session_id]["current"] = h
+    TOKENS[h] = session_id
+    return token
+
+def refresh(presented):
+    h = hashlib.sha256(presented.encode()).hexdigest()
+    sid = TOKENS.get(h)
+    if sid is None or sid not in SESSIONS:
+        raise PermissionError("unknown or revoked")       # sign out everywhere lands here
+    if h in SESSIONS[sid]["used"]:
+        del SESSIONS[sid]                                 # reuse: revoke the whole family
+        raise PermissionError("reuse detected, family revoked")
+    SESSIONS[sid]["used"].add(h)                          # mark before issuing the next
+    return issue(sid)
+
+t1 = issue("s1")
+t2 = refresh(t1)
+print(t1 != t2)                                           # True: rotated on use
+try:
+    refresh(t1)                                           # the old token presented again
+except PermissionError as e:
+    print(e)                                              # reuse detected, family revoked
+try:
+    refresh(t2)                                           # the family is now gone
+except PermissionError as e:
+    print(e)                                              # unknown or revoked""",
+  "lang": "python"},
+ {"name": "Sticky sessions versus a shared store",
+  "body": "Sticky sessions keep a user on one instance so an in-memory session stays valid. They work, and they fail in specific ways: a deploy or a crash loses every session on that instance, the balancer's hashing makes load uneven when a few users are heavy, and autoscaling cannot move existing sessions onto the new instances. Sticky is defensible only when the session is small, losing it costs a re-login, and no shared store is available; even then a signed cookie that any instance can validate is better, because it has the same property without the affinity. A shared store costs one lookup per request, usually well under a millisecond inside the same network, and buys three things: any instance can serve any request, deploys stop being a logout event, and revocation is a delete. The migration is mechanical: move the payload into the store, keep the cookie as an opaque id, and for one deploy window accept both the old in-memory session and the new store record so nobody is signed out mid-rollout. The trap in the other direction is a store that is not highly available, because then the session store becomes the single point of failure that the stateless application was supposed to remove.",
+  "code": r"""# sticky: the balancer hashes the cookie, one instance owns the session
+upstream app {
+    hash $cookie___Host_sid consistent;      # consistent hashing, so a lost node moves few users
+    server 10.0.1.11:8080;
+    server 10.0.1.12:8080;
+}
+
+# shared: the cookie is an id, any instance can serve, revocation is a delete
+# session read on every request: 1 GET, about 0.2ms in the same network
+# session write on last_seen: 1 SET with a TTL, or once a minute instead of per request
+
+# what a deploy does to each
+# sticky: every session on a restarted instance is gone (a re-login wave)
+# shared: nothing, because the record was never in the process""",
+  "lang": "bash"},
+ {"name": "Scaling the session store",
+  "body": "Sessions are a small-value, high-read, high-write workload: one read per request, one write per request if you update last_seen every time, and a TTL on every key. Size it before choosing a topology. A 500-byte record for a million concurrent users is 500MB, which fits in one instance, so the first answer is usually a bigger box rather than a cluster. Then cut the writes, because updating last_seen on every request doubles the load for no user-visible benefit: update it at most once a minute per session, and treat the idle timeout as coarse. Shard by a hash of the session id when one instance is genuinely not enough, and note that read replicas do not help a session read that follows its own write, so reads go to the primary or you accept that a session written a millisecond ago might not be visible. Set maxmemory-policy to noeviction, because evicting a session signs a user out silently and a store that fills up should page you instead. Decide persistence explicitly: losing the store on restart means a re-login wave, which is acceptable for a shop and not for a bank, and the answer belongs in the design rather than in an incident review.",
+  "code": r"""# size it first: bytes per session, times concurrent users
+per_session = 500
+users = 1_000_000
+print(per_session * users / 1e6, "MB")          # 500 MB: one instance, not a cluster
+
+# then cut the write amplification: last_seen once a minute, not once a request
+reads_per_s = 200_000
+writes_if_per_request = reads_per_s
+writes_if_per_minute = reads_per_s / 60
+print(writes_if_per_request, writes_if_per_minute)   # 200000 vs 3333
+
+# the redis settings that matter for a session store
+# maxmemory-policy noeviction        <- never evict a session to make room
+# maxmemory 2gb                     <- and alert at 70% of it
+# save ""                           <- no snapshot, if a re-login wave is acceptable
+# appendonly no""",
+  "lang": "python"},
+ {"name": "Cookie size limits and what belongs in the cookie",
+  "body": "A cookie has to fit in an HTTP header, and browsers allow about 4KB per cookie with a cap on how many a domain may hold. That limit is not the real constraint. The real constraint is that every request carries every cookie, so a 3KB session cookie adds 3KB to every image, script and API call unless the path scopes it away, and on a mobile network that is latency and data the user pays for. Signed cookies that carry the name, roles and permissions of the user grow until they hit the limit, and then the failure is not an error: the browser drops the cookie or truncates it, and the user is signed out or, worse, the application reads a partial set of claims. Keep the cookie to an opaque identifier, which is 43 characters in base64url for 256 bits, and put everything else in the record. If you must carry claims, keep the whole cookie under a few hundred bytes and measure it, because frameworks that chunk large cookies into several cookies multiply both the header cost and the number of things that can go wrong. The check is one line in a test: assert the Set-Cookie header is under your budget.",
+  "code": r"""import base64, os
+
+# an opaque identifier: 32 bytes, base64url, no padding
+sid = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+print(len(sid), "chars")                  # 43
+
+# a signed cookie carrying claims grows with the claims, not with the user
+claims = {"sub": "u-9182", "roles": ["admin", "billing", "support"], "tenant": "acme"}
+import json
+payload = json.dumps(claims, separators=(",", ":"))
+print(len(payload), "bytes of JSON before signing")     # 70, and the signature adds about 44
+
+# the test that keeps it honest
+LIMIT = 1024                              # your budget, well under the 4KB browser limit
+def assert_cookie_budget(set_cookie_header):
+    assert len(set_cookie_header) < LIMIT, f"cookie is {len(set_cookie_header)} bytes"
+
+assert_cookie_budget(f"__Host-sid={sid}; Path=/; HttpOnly; Secure; SameSite=Lax")""",
+  "lang": "python"},
+ {"name": "Cross-domain and SSO sessions",
+  "body": "A session cookie belongs to one site, and site is narrower than most teams expect: app.example.com and api.example.com are the same site for SameSite, different origins for CORS, and a cookie set with Domain=example.com is shared with every subdomain, including the marketing site a vendor controls. Third-party cookie blocking ended the old silent-renew pattern, where an invisible iframe on the identity provider's domain refreshed the token: browsers now block storage in that context, which is why current designs use a top-level redirect or a backend for frontend that holds the tokens server side and gives the browser only its own session cookie. With SSO there are two sessions, and both have to be reasoned about: the identity provider session, which decides whether the user is asked to authenticate again, and the application session, which decides what they may do. Logout has to reach both, which means the provider must send a back-channel logout POST to each application (or a front-channel redirect chain), signed, carrying the session id that application issued. An application that ignores that POST leaves its session alive, and the next visit silently signs the user back in through the still-valid provider session, which is the most common SSO logout bug.",
+  "code": r"""# the back-channel logout the identity provider POSTs to every application
+# Content-Type: application/x-www-form-urlencoded
+# logout_token=eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSJ9
+
+# decoded payload (abridged)
+{
+  "iss": "https://idp.example.com",
+  "aud": "shop",
+  "iat": 1798000000,
+  "exp": 1798000300,
+  "jti": "b7c1",
+  "events": { "http://schemas.openid.net/event/backchannel-logout": {} },
+  "sid": "08a5019c-17e7-40f0-8e2b-1a1f2c9d",
+  "sub": "u-9182"
+}
+
+# the application has to do exactly two things with it
+# 1. verify the signature against the provider's JWKS, and that aud is this application
+# 2. delete the session whose sid matches, or every session for sub if sid is absent
+DELETE FROM sessions WHERE idp_sid = $1;""",
+  "lang": "text"},
+ {"name": "Privacy: what a session record may hold",
+  "body": "A session record is personal data. It says who was using a device, from which address, and when, and that makes it subject to the same rules as any other personal data even though it lives in a cache-like store. Keep the minimum the feature needs: user id, timestamps, a device label, and an approximate location only if the device list shows one. An IP address is personal data in most regimes, so give it a retention period and truncate or hash it when the session ends if the address is only there for a support question. Never log the raw session identifier: logs get copied to systems with weaker access control, and an identifier in a log file is a live credential. Cookies split into strictly necessary, which includes the session cookie, and everything else, which under the ePrivacy rules most EU-facing products follow needs consent, so an analytics cookie set on the login page is a compliance bug rather than a marketing choice. Retention has to be enforced by a job, not by good intentions, and a subject access request has to be answerable, which means the record should be able to say which devices and when, and be deletable by user id.",
+  "code": r"""-- retention: expired sessions go, and addresses are truncated on the way out
+DELETE FROM sessions WHERE expires_at < now() - interval '7 days';
+
+UPDATE sessions
+SET ip = set_masklen(ip, 24)                 -- keep the network, drop the host
+WHERE expires_at < now();
+
+-- what a subject access request needs, and nothing more
+SELECT device, host(ip) AS network, created_at, last_seen
+FROM sessions WHERE user_id = $1 ORDER BY last_seen DESC;
+
+-- deletion on request, which also ends the sessions
+DELETE FROM sessions WHERE user_id = $1;
+
+-- and the logging rule: log the hash, never the identifier
+-- good: session=9f2c1a4e (first 8 hex of the hash)
+-- bad:  session=<the whole cookie value>""",
+  "lang": "sql"},
+ {"name": "Mobile app sessions",
+  "body": "A mobile app has no cookie jar, so its session is a token the app stores, and where it stores that token decides how bad a lost phone is. On iOS the Keychain, on Android the Keystore with hardware backing, and nowhere else: shared preferences in plain text are a credential sitting on the file system, readable on a rooted device and included in some backups. Keep the access token short and refresh it, keep the refresh token in the secure store, and bind the refresh token to the device with a stable install id so a copy used elsewhere can be refused. Use the platform biometric gate for the refresh step on sensitive actions rather than for every request, because a fingerprint prompt on every API call is a feature nobody uses twice. Handle the lifecycle honestly: an app can be backgrounded for days, so last seen is not still active, and the session should be re-checked when it returns to the foreground. And give the server a way to end it remotely: revocation that makes the next refresh fail, plus a push that tells the app to clear its tokens, because a push alone can be ignored by a device that is offline.",
+  "code": r"""// Android: the refresh token goes in the Keystore-backed store, not in preferences
+val store = EncryptedSharedPreferences.create(
+    context, "session", MasterKey.Builder(context).setKeyScheme(AES256_GCM).build(),
+    AES256_SIV, AES256_GCM)
+
+store.edit().putString("refresh_token", token).apply()   // encrypted at rest, hardware backed
+
+// the refresh call carries the install id, so a copied token from another device is refused
+val body = JSONObject()
+    .put("refresh_token", store.getString("refresh_token", null))
+    .put("install_id", installId())          // stable for the install, reset on reinstall
+
+// on foreground: do not trust the token, refresh it
+override fun onStart() {
+    super.onStart()
+    lifecycleScope.launch { session.refreshIfOlderThan(minutes = 5) }
+}
+
+// on revocation: the next refresh returns 401, and the app clears the store and shows login""",
+  "lang": "text"}
+])
