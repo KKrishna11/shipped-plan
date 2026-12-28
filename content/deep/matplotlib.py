@@ -147,6 +147,124 @@ fig, (top, bottom) = plt.subplots(2, 1, sharex=True, figsize=(9, 6))
 # colour that survives greyscale and colour blindness
 palette = ['#1f4e79', '#d97706', '#4b5563']""",
    "lang": "py"},
+  {
+           'name': "Large data and rasterisation",
+           'body': r"""A million points is a data problem before it is a plotting problem. Vector output stores every point as a path, so a scatter of a million points written to PDF or SVG produces a file measured in hundreds of megabytes and a viewer that gives up. Rasterising the collection keeps the axes, labels and text as vectors and turns the points into one embedded image, which is the single change that makes a large scatter printable. In code it is one argument: rasterized=True on the artist, or set_rasterized(True) on the collection.
+
+Two other habits carry the rest. When the shape of a dense cloud is the question, a two-dimensional histogram (hexbin or hist2d) is smaller, faster and more honest than overplotting, because it shows density instead of the last point drawn. When the data is a line, path simplification removes points that do not change the drawn shape, controlled by the path.simplify rcParam and its threshold, and markevery draws a marker every nth sample so the legend still says what the line is.
+
+A worked case: one million normally distributed points saved to PDF three ways, as a plain scatter, as a rasterised scatter, and as a hexbin. The first file is unusable, the second is a normal size, the third answers "where is the mass" without any of the ink. The mistake this prevents: shipping a vector chart that takes a browser ten seconds to open, then deciding the charting library is slow.""",
+           'code': r"""import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+rng = np.random.default_rng(7)
+x = rng.normal(size=1_000_000)
+y = rng.normal(size=1_000_000)
+
+# vector file, but the points become one embedded raster: axes and text stay sharp
+fig, ax = plt.subplots(figsize=(6, 4), dpi=120)
+ax.scatter(x, y, s=1, alpha=0.25, rasterized=True)
+fig.savefig('big-scatter.pdf')
+plt.close(fig)
+
+# density instead of overplotting: smaller file, and the shape is the point
+fig, ax = plt.subplots(figsize=(6, 4), dpi=120)
+h = ax.hexbin(x, y, gridsize=60, cmap='viridis')
+fig.colorbar(h, ax=ax, label='points')
+fig.savefig('big-hexbin.png', bbox_inches='tight')
+plt.close(fig)
+
+# lines: simplify the path, and draw a marker every 50th sample
+plt.rcParams['path.simplify'] = True
+plt.rcParams['path.simplify_threshold'] = 0.5
+t = np.linspace(0, 100, 200_000)
+fig, ax = plt.subplots(figsize=(6, 3), dpi=120)
+ax.plot(t, np.sin(t), markevery=5000, linewidth=1)
+fig.savefig('big-line.svg', bbox_inches='tight')
+plt.close(fig)""",
+           'lang': "py",
+  },
+  {
+           'name': "Twin axes and secondary y",
+           'body': r"""A twin axis is a second y axis on the same plot area, sharing the x axis and nothing else: ax2 = ax.twinx() gives you an axes whose y scale is independent, and each axis has its own limits, ticks and colour. It is the right tool when two series have genuinely different units and the reader must compare their shapes. It is the wrong tool when the point is to imply a relationship, because the two scales can be set so the lines cross wherever you like: move either limit and the "correlation" reverses. That is why a chart with two y axes needs both axes labelled with their units and both tick sets coloured to match their series, and why it still deserves a second look before it goes into a report.
+
+The honest version of the same need is a secondary axis with a conversion function: ax.secondary_yaxis('right', functions=(c_to_f, f_to_c)) draws a second set of ticks that is a function of the first, so the two scales cannot drift apart and the chart says the same thing at any zoom. A worked case: revenue in rupees on the left and the same revenue in thousands on the right, which is a unit change and not a second variable. The mistake this prevents: a margin line on a revenue chart with an auto-scaled right axis, which makes a flat margin look like a collapse in one quarter and a boom in the next, purely because the plot area was taller.""",
+           'code': r"""import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+months = np.arange(1, 13)
+revenue = np.array([820, 910, 880, 940, 1020, 990, 1100, 1180, 1140, 1210, 1290, 1350])  # thousands
+margin_pct = np.array([21, 22, 20, 23, 22, 21, 24, 23, 22, 24, 23, 25])
+
+# two units, two axes: label both, colour both tick sets to match their series
+fig, ax = plt.subplots(figsize=(7, 4), dpi=120)
+l1, = ax.plot(months, revenue, color='#2563eb', linewidth=2, label='Revenue')
+ax.set_ylabel('Revenue (thousand INR)', color='#2563eb')
+ax.tick_params(axis='y', colors='#2563eb')
+
+ax2 = ax.twinx()
+l2, = ax2.plot(months, margin_pct, color='#dc2626', linewidth=2, label='Margin')
+ax2.set_ylabel('Margin (%)', color='#dc2626')
+ax2.tick_params(axis='y', colors='#dc2626')
+ax2.set_ylim(0, 40)              # set it deliberately; an auto limit invents a story
+fig.legend(handles=[l1, l2], loc='upper left', frameon=False)
+fig.savefig('twin.png', bbox_inches='tight')
+plt.close(fig)
+
+# the honest variant: one quantity, two units, a fixed conversion
+fig, ax = plt.subplots(figsize=(7, 4), dpi=120)
+ax.plot(months, revenue, color='#2563eb', linewidth=2)
+ax.set_ylabel('Revenue (thousand INR)')
+sec = ax.secondary_yaxis('right', functions=(lambda k: k / 1000, lambda m: m * 1000))
+sec.set_ylabel('Revenue (million INR)')
+fig.savefig('secondary.png', bbox_inches='tight')
+plt.close(fig)""",
+           'lang': "py",
+  },
+  {
+           'name': "3D and animation",
+           'body': r"""Matplotlib can draw a surface or a scatter in three dimensions, and it can animate a figure, but both are for explanation rather than exploration. A 3D axes is created with projection='3d' on add_subplot; it supports plot_surface, plot_wireframe and scatter with a colour mapped to a fourth value. The reading problem is real: perspective hides points behind others, the viewing angle decides which peak looks tallest, and a static image loses the rotation that made the shape obvious. Use it when the surface is the message, set a viewing angle deliberately, and add a colourbar so the height is not the only encoding.
+
+Animation is a loop over frames: FuncAnimation calls a function per frame with the frame index, that function updates the artists in place, and returns them so blitting can redraw only what changed. Saving needs a writer, and the writer decides the format: PillowWriter for GIF, an ffmpeg writer for MP4, both of which work without a display when the Agg backend is set. A worked case is a line that grows one sample per frame, saved as a GIF in a scheduled job, with interval controlling playback speed and the writer's fps controlling the file. The mistake this prevents: creating a new figure inside the frame function, which produces a growing pile of figures, a memory leak and an animation that never updates.""",
+           'code': r"""import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation, PillowWriter
+
+# a surface: the height is the message, so it gets a colourbar and a fixed angle
+u = np.linspace(-3, 3, 80)
+X, Y = np.meshgrid(u, u)
+Z = np.sin(np.sqrt(X**2 + Y**2))
+
+fig = plt.figure(figsize=(6, 5), dpi=120)
+ax = fig.add_subplot(projection='3d')
+surf = ax.plot_surface(X, Y, Z, cmap='viridis', linewidth=0)
+fig.colorbar(surf, ax=ax, shrink=0.6, label='height')
+ax.view_init(elev=30, azim=-60)          # chosen, not the default
+fig.savefig('surface.png', bbox_inches='tight')
+plt.close(fig)
+
+# animation: one artist, updated per frame, saved without a display
+ts = np.linspace(0, 4 * np.pi, 200)
+ys = np.sin(ts)
+fig, ax = plt.subplots(figsize=(6, 3), dpi=120)
+line, = ax.plot([], [], color='#2563eb', linewidth=2)
+ax.set_xlim(0, ts[-1]); ax.set_ylim(-1.2, 1.2)
+
+def frame(i):
+    line.set_data(ts[:i + 1], ys[:i + 1])
+    return (line,)
+
+anim = FuncAnimation(fig, frame, frames=len(ts), interval=40, blit=True)
+anim.save('wave.gif', writer=PillowWriter(fps=25))
+plt.close(fig)""",
+           'lang': "py",
+  },
  ],
  "worked": [
   {"title": "The figure that was blank in production",
