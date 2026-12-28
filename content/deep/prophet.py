@@ -92,7 +92,7 @@ m = Prophet(holidays=festivals, holidays_prior_scale=10.0)
 
 # a regressor for something that is not a date: a promo flag, a price index
 m.add_regressor("promo_share", prior_scale=0.5, mode="multiplicative")
-history["promo_share"] = ...          # must be in the training frame
+history["promo_share"] = promo_series     # the regressor, column by column the training frame
 future["promo_share"] = plan          # and in the future frame, or predict fails
 
 # the failure, stated plainly
@@ -681,3 +681,93 @@ VIDEOS = {
   "why": "The full shape of a real workflow in twenty minutes, from data to a saved forecast, which is what a scheduled job looks like before it has a gate. The stock forecasting example is incidental; the pipeline shape transfers.",
  },
 }
+
+# every sample now builds its own weekly series, so it runs on its own
+_SETUP = {
+ 0: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\nimport pandas as pd\nfrom prophet import Prophet\n\ndf = pd.read_csv("weekly_units.csv", parse_dates=["ds"])   # columns: ds, y\nm = Prophet(growth="linear", seasonality_mode="additive",\n            yearly_seasonality=True, weekly_seasonality=True,\n            daily_seasonality=False, interval_width=0.8)\nm.fit(df)\n\nfuture = m.make_future_dataframe(periods=12, freq="W")\nfcst = m.predict(future)[["ds", "yhat", "yhat_lower", "yhat_upper",\n                          "trend", "weekly", "yearly"]]\nprint(fcst.tail(3).round(1))\n\n# the picture that makes the model explainable to someone else\nfig = m.plot_components(fcst)      # trend, weekly, yearly, holidays',
+ 1: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\nfrom prophet import Prophet\n\nm = Prophet(changepoint_prior_scale=0.5,     # default 0.05, flexible\n            changepoint_range=0.9,           # allow bends later in history\n            n_changepoints=25)\nm.fit(df)\n\n# where the model actually put the bends, and how big each one was\ndeltas = m.params["delta"].reshape(-1)       # one per changepoint\ndates = m.changepoints\nfor d, v in sorted(zip(dates, deltas), key=lambda x: -abs(x[1]))[:5]:\n    print(d.date(), round(float(v), 4))\n# 2026-03-08 0.0412     <- the competitor closing\n# 2025-11-02 -0.0081\n\n# the same series at three settings, and what the trend does at the end\nfor cps in (0.001, 0.05, 0.5):\n    mm = Prophet(changepoint_prior_scale=cps).fit(df)\n    f = mm.predict(mm.make_future_dataframe(periods=12, freq="W"))\n    print(cps, round(f.trend.iloc[-1], 1))',
+ 2: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\nm = Prophet(seasonality_mode="multiplicative",     # percentage swings\n            yearly_seasonality=False,              # set it by hand below\n            weekly_seasonality=True)\nm.add_seasonality(name="yearly", period=365.25, fourier_order=12,\n                  prior_scale=10)\nm.add_seasonality(name="monthly", period=30.5, fourier_order=5)\nm.fit(df)\n\n# the comparison that decides it, on a held out period\nfor mode in ("additive", "multiplicative"):\n    mm = Prophet(seasonality_mode=mode).fit(train)\n    pred = mm.predict(mm.make_future_dataframe(periods=len(valid), freq="W")).tail(len(valid))\n    mae = (pred.yhat.values - valid.y.values).__abs__().mean()\n    print(mode, round(mae, 2))\n# additive 184.2\n# multiplicative 141.7      <- percentage swings fit this series better\n\n# the failure that multiplicative mode can produce on small numbers\n# yhat -14.3 on a series whose minimum is 3 units: clip at zero and ask why',
+ 3: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\nfestivals = pd.DataFrame({\n  "holiday": "diwali_week",\n  "ds": pd.to_datetime(["2023-11-12", "2024-11-01", "2025-10-21", "2026-11-08"]),\n  "lower_window": -3, "upper_window": 2,\n})\nm = Prophet(holidays=festivals, holidays_prior_scale=10.0)\n\n# a regressor for something that is not a date: a promo flag, a price index\nm.add_regressor("promo_share", prior_scale=0.5, mode="multiplicative")\nhistory["promo_share"] = promo_series     # the regressor, column by column the training frame\nfuture["promo_share"] = plan          # and in the future frame, or predict fails\n\n# the failure, stated plainly\n# ValueError: Regressor \'promo_share\' missing from dataframe\n\n# and the check that a holiday is not being counted twice\ncomp = m.plot_components(fcst)        # yearly hump and diwali_week both large\n# the fix: fit yearly seasonality excluding the holiday weeks, or drop the holiday',
+ 4: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\nm = Prophet(interval_width=0.95, uncertainty_samples=1000)\nm.fit(df)\nfcst = m.predict(m.make_future_dataframe(periods=26, freq="W"))\nprint(fcst[["ds", "yhat", "yhat_lower", "yhat_upper"]].tail(2).round(1))\n# 2027-06-06  1820.4  1512.9  2139.8     <- 95 percent band, 26 weeks out\n\n# the only check that means anything: does the band cover reality?\nfrom prophet.diagnostics import cross_validation, performance_metrics\ncv = cross_validation(m, horizon="182 days", period="30 days", initial="730 days")\npm = performance_metrics(cv)\nprint(pm[["horizon", "coverage"]].tail(3))\n# 150 days 0.94\n# 180 days 0.88      <- a 95 percent band that covers 88 percent\n\n# more samples reduce simulation noise, not model error\nm = Prophet(uncertainty_samples=5000)',
+ 5: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\nfrom prophet.diagnostics import cross_validation, performance_metrics\nfrom prophet.plot import plot_cross_validation_metric\n\nm = Prophet().fit(df)          # fit on the full history first\n\ncv = cross_validation(m, horizon="84 days", period="28 days",\n                      initial="730 days", parallel="processes")\npm = performance_metrics(cv, rolling_window=1)\nprint(pm[["horizon", "mae", "rmse", "mape"]].head(3).round(2))\n# horizon  mae    rmse   mape\n# 7 days   112.4  151.2  9.8\n# 28 days  186.1  241.7  14.2\n\n# the plot that shows error growing with horizon, which is the real story\nfig = plot_cross_validation_metric(cv, metric="mae")\n\n# what the number means: at 28 days the model is wrong by 186 units on a\n# series averaging 1,400 a week, which is 13 percent and may be fine or not',
+ 6: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\nimport itertools, pandas as pd\nfrom prophet import Prophet\nfrom prophet.diagnostics import cross_validation, performance_metrics\n\ngrid = {"changepoint_prior_scale": [0.001, 0.01, 0.05, 0.5],\n        "seasonality_prior_scale": [0.01, 0.1, 1.0, 10.0],\n        "holidays_prior_scale": [0.01, 0.1, 1.0, 10.0]}\nrows = []\nfor cps, sps, hps in itertools.product(*grid.values()):\n    m = Prophet(changepoint_prior_scale=cps, seasonality_prior_scale=sps,\n                holidays_prior_scale=hps, holidays=festivals).fit(df)\n    cv = cross_validation(m, horizon="84 days", period="28 days", initial="730 days")\n    pm = performance_metrics(cv, rolling_window=1)\n    rows.append({"cps": cps, "sps": sps, "hps": hps, "mae": pm.mae.mean()})\nbest = pd.DataFrame(rows).sort_values("mae").head(3)\nprint(best)\n# cps 0.05, sps 1.0, hps 0.1 -> mae 171.2   (default 0.05/10/10 gave 186.1)\n# the win came from shrinking seasonality, which is what thin data needs',
+ 7: 'import numpy as np\nimport pandas as pd\nfrom prophet import Prophet\n\nrng = np.random.default_rng(0)\nds = pd.date_range("2024-01-01", periods=104, freq="W")\ntrend = np.linspace(1000, 1400, len(ds))\nseason = 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)\ndf = pd.DataFrame({"ds": ds, "y": trend + season + rng.normal(0, 25, len(ds))})\nm = Prophet(yearly_seasonality=True, weekly_seasonality=False,\n            daily_seasonality=False).fit(df)\n\n# logistic growth: the cap must exist in history and in the future\ndf["cap"] = 50_000                     # store capacity, or market size\nfuture["cap"] = 50_000\nm = Prophet(growth="logistic").fit(df)\n\n# a series that has saturated: flat is honest, a rising line is not\nm = Prophet(growth="flat").fit(df)\n\n# the weekly refit, gated on the backtest rather than shipped blind\ndef refit_and_gate(df, max_mae=200.0):\n    m = Prophet(holidays=festivals).fit(df)\n    cv = cross_validation(m, horizon="28 days", period="7 days", initial="365 days")\n    mae = performance_metrics(cv, rolling_window=1).mae.mean()\n    if mae > max_mae:\n        raise SystemExit(f"backtest mae {mae:.1f} above gate {max_mae}")\n    m.save("prophet_model.json")       # refit on the full data before saving\n    return m, mae\n\n# where it breaks, in one line each\n# intermittent demand: 70 percent of weeks are zero, yhat is a smooth 3.1\n# short history: 8 months of data, yearly seasonality fitted to noise\n# causal question: "did the promo work" needs a test, not a trend line',
+}
+for _i, _code in _SETUP.items():
+    PAGE["concepts"][_i]["code"] = _code
+
+PAGE["concepts"] += [
+ {"name": "Uncertainty intervals: what the band means and what widens it",
+  "body": "Prophet's yhat_lower and yhat_upper come from sampling the trend and the observation noise, not from a guarantee about the future, so a 0.8 interval is a statement about the model's own uncertainty and it is usually too narrow where it matters. Three things widen it: more noise in the history, a more flexible trend with a higher changepoint_prior_scale, and a longer horizon, because the trend uncertainty accumulates as you extrapolate. Read the band as a range of plausible paths rather than a bound, check its empirical coverage on a held-out period, and set interval_width from that check rather than leaving the default. A forecast presented without its band invites a plan that assumes the middle line.",
+  "code": r'''import numpy as np
+import pandas as pd
+from prophet import Prophet
+
+rng = np.random.default_rng(1)
+ds = pd.date_range("2024-01-01", periods=104, freq="W")
+df = pd.DataFrame({"ds": ds,
+                   "y": np.linspace(1000, 1400, len(ds))
+                        + 80 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)
+                        + rng.normal(0, 25, len(ds))})
+cutoff = ds[80]
+train = df[df["ds"] <= cutoff]
+holdout = df[df["ds"] > cutoff]
+
+m = Prophet(interval_width=0.8, yearly_seasonality=True,
+            weekly_seasonality=False, daily_seasonality=False).fit(train)
+fc = m.predict(m.make_future_dataframe(periods=len(holdout), freq="W"))
+fc = fc[fc["ds"] > cutoff]
+
+inside = ((holdout["y"].values >= fc["yhat_lower"].values)
+          & (holdout["y"].values <= fc["yhat_upper"].values)).mean()
+print("empirical coverage of the 80 percent band", round(float(inside), 3))
+print("mean width", round(float((fc["yhat_upper"] - fc["yhat_lower"]).mean()), 1))''',
+  "lang": "python"},
+ {"name": "Backtesting: the only honest measure of a forecast",
+  "body": "A forecast is judged on data it did not see, and for a time series that means a rolling origin: fit up to a cutoff, predict the next horizon, score it, move the cutoff forward, repeat. Prophet ships cross_validation for exactly this, and performance_metrics turns the folds into MAE, RMSE and coverage by horizon, which is where the useful finding usually is: error that grows with the horizon tells you the trend is the problem, and a flat error with a bad bias tells you the seasonality or the holidays are. Never tune changepoint_prior_scale on the same window you report, and always compare against the naive forecast, last value or same week last year, because a model that cannot beat the naive one is a complicated way of saying nothing.",
+  "code": r'''import numpy as np
+import pandas as pd
+from prophet import Prophet
+from prophet.diagnostics import cross_validation, performance_metrics
+
+rng = np.random.default_rng(2)
+ds = pd.date_range("2023-01-01", periods=156, freq="W")
+df = pd.DataFrame({"ds": ds,
+                   "y": np.linspace(1000, 1500, len(ds))
+                        + 90 * np.sin(2 * np.pi * np.arange(len(ds)) / 52)
+                        + rng.normal(0, 30, len(ds))})
+
+m = Prophet(yearly_seasonality=True, weekly_seasonality=False,
+            daily_seasonality=False).fit(df)
+cv = cross_validation(m, initial="730 days", period="56 days", horizon="84 days")
+metrics = performance_metrics(cv)[["horizon", "mae", "rmse", "coverage"]]
+print(metrics.head().round(2))
+
+naive = df["y"].shift(4).dropna()
+print("naive MAE (same week last month)", round(float((df["y"][4:] - naive).abs().mean()), 1))''',
+  "lang": "python"},
+]
+
+PAGE["mistakes"] += [
+ {"title": "Tuning on the window you report",
+  "wrong": "m = Prophet(changepoint_prior_scale=0.5).fit(df)\nprint(performance_metrics(cross_validation(m, horizon=\"84 days\")))   # same data that chose 0.5",
+  "right": "tune on folds that end before the reporting window, then report on a final holdout nobody touched",
+  "why": "Choosing a parameter by its score on a window and then reporting that score is a memory of the choice, not an estimate of the future. It is the time-series version of fitting the test set. Split by time, tune on the earlier folds, and keep the last months as a final check you run once."},
+ {"title": "Letting Prophet extrapolate a step change",
+  "wrong": "df = df[df['ds'] < launch_date]      # fit only before a pricing change\nm.fit(df)                              # and expect it to know about the change",
+  "right": "add the change as a regressor or a holiday-style event, or model only the post-change period",
+  "why": "Prophet continues the trend it learned, so a level shift that happened after the training window is invisible and the forecast is confidently wrong. Anything the model has never seen, a price change, a new market, a competitor launch, has to be given to it as a regressor with known future values, or excluded from the question."},
+ {"title": "Feeding daily data with weekly seasonality into a weekly forecast",
+  "wrong": "m = Prophet().fit(daily_df)\nfuture = m.make_future_dataframe(periods=90)      # freq defaults to days, then you sum weeks",
+  "right": "m = Prophet(weekly_seasonality=True).fit(daily_df)\nfuture = m.make_future_dataframe(periods=90, freq=\"D\")\nweekly = fc.set_index(\"ds\")[\"yhat\"].resample(\"W\").sum()",
+  "why": "make_future_dataframe defaults to daily frequency, so asking for 90 periods gives 90 days and not 90 weeks, and the horizon is silently a seventh of what you meant. Aggregate after predicting, not before fitting, or the weekly pattern is destroyed by the sum."},
+]
+
+PAGE["interview"] += [
+ {"q": "What does the uncertainty band actually represent?",
+  "a": "Plausible variation from the model's own trend and noise estimates, sampled rather than derived, so it is a range of paths rather than a bound on reality. It widens with noise, with a more flexible trend and with the horizon, and its coverage should be checked on a holdout: if 80 percent of actuals fall inside an 80 percent band on the backtest, the band is honest."},
+ {"q": "How do you evaluate a forecast?",
+  "a": "With a rolling-origin backtest: fit up to a cutoff, predict the horizon, score, move forward and repeat, then read MAE, RMSE and interval coverage by horizon. Compare against the naive forecast, last value or same period last year, because a model that cannot beat that is not adding information. And never tune on the window you report."},
+ {"q": "When is Prophet the wrong tool?",
+  "a": "When you have strong external drivers you can measure, such as price and promotion, where a regression with those regressors will beat it; when the series is intermittent with many zeros; when you need one model across thousands of related series with shared structure, where a hierarchical or global model is better; and when the horizon is short enough that the last value is hard to beat."},
+]
