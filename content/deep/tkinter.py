@@ -18,7 +18,7 @@ PAGE = {
  },
  "concepts": [
   {"name": "What tkinter is, and where it stops being enough",
-   "body": "Tkinter is a thin layer over Tk, which is a small toolkit written in C and Tcl. That is why it is in the standard library and why it starts instantly. The widget set is deliberately small: labels, buttons, entries, text, listboxes, trees, canvases, menus, and the ttk themed versions of most of them. It draws its own widgets rather than using the platform's, which is why it looks slightly foreign everywhere and why a ttk theme gets you close to native without quite arriving. It stops being enough when the interface needs a rich text editor, a data grid with sorting and filtering, charts, or a modern look, because you will end up writing the widget yourself or embedding a browser. For a form, a file picker and a progress bar it is the shortest path, and shipping it is usually a single PyInstaller command rather than a deployment pipeline. That last point is worth weighing honestly: the tool will run on a machine with no Python, no package manager and no internet, which is exactly the environment where a web app cannot help you. The cost is that every user gets a copy of the interpreter, so the executable is tens of megabytes and has to be rebuilt for each platform you support.",
+   "body": "tkinter is a thin wrapper over Tcl/Tk, shipped with Python, which is why it is the fastest way to put a window on a script. It gives you the widget set, a geometry manager, an event loop and a canvas, and it needs no dependency at install time. That is enough for an internal tool, a data importer, a form over a database, a small dashboard, or a script that needs a file picker. It stops being enough when the interface has to look like the rest of the product, when it needs a modern table with sorting and virtual scrolling, when it has to be accessible to a screen reader, or when several people have to work on the interface at once. The honest split: use tkinter for a tool that one team runs on their own machines, and reach for something else when the interface is the product. Packaging is part of the decision: PyInstaller turns a tkinter script into an executable, and the first time you ship one you discover the platform differences in fonts, DPI and icon handling that a web page hides from you.",
    "code": r"""import tkinter as tk
 from tkinter import ttk
 
@@ -97,8 +97,14 @@ table.grid(row=3, column=0, columnspan=2, sticky='nsew')""",
    "lang": "py"},
 
   {"name": "Events, callbacks and the event loop",
-   "body": "mainloop is the program. It waits for events, dispatches them, redraws what changed, and repeats until the window closes. Everything you write runs inside a callback that the loop called, which has two consequences. First, a callback that takes five seconds freezes the interface for five seconds, because the loop cannot dispatch anything else while your code runs. Second, the loop is what makes changes visible: setting a variable or a widget option marks it dirty and the loop redraws on the next pass, so a long calculation inside a callback shows nothing until it returns. Events arrive from two places: widget command options for the simple cases, such as a button's command, and bind for everything else, which gives you the event object with keys, coordinates and the widget it happened on. after schedules a call later without blocking, which is the tool for polling and animation. The distinction that matters in practice is between events and state: a click is an event and belongs in a handler, while a value that changes over time is state and belongs in a variable with a trace. Getting that split right is most of what makes a tkinter interface readable a year later.",
-   "code": r"""def on_save():
+   "body": "A Tk application is a loop that waits for events and calls your functions. The pieces worth knowing are four. `command=` takes a callable with no arguments, which is why passing a function call instead of the function is the classic bug: `command=on_save()` runs at build time and passes its return value. `bind` gives you an event object, and returning the string 'break' stops Tk's own handler, which is what you want when Enter in an entry should save rather than insert a newline. `after` schedules a function to run later without blocking, which is how animations, polling and debounces are written. And the event object carries what you need to decide: `event.widget` is the widget that fired, `event.keysym` is which key, `event.x` and `event.y` are the position. Two habits prevent most of the confusion: keep a reference to every widget you bind to, because a widget with no Python reference can be garbage collected while still on screen, and do not call `update()` inside a callback to force a redraw, because that re-enters the loop and can run the same handler again.",
+   "code": r"""import datetime
+
+status = tk.StringVar(value='Ready')
+entry = ttk.Entry(form, textvariable=name)
+entry.grid(row=0, column=1, sticky='ew')
+
+def on_save():
     record = {'name': name.get(), 'active': active.get()}
     status.set('Saved')
 
@@ -150,18 +156,28 @@ style.configure('Accent.TButton', background='#2563eb', foreground='white')
 style.map('Accent.TButton',
           background=[('active', '#1e40af'), ('disabled', '#94a3b8')])
 
-ttk.Button(form, text='Save', style='Accent.TButton').grid(row=1, column=1)
+button = ttk.Button(form, text='Save', style='Accent.TButton')
+button.grid(row=1, column=1)
 
 # a widget's state is a flag, not a different widget
 button.state(['disabled'])
-button.state(['!disabled'])""",
+button.state(['!disabled'])     # re-enabled when the form becomes valid""",
    "lang": "py"},
   {"name": "Long tasks, threads and a window that does not freeze",
-   "body": "The event loop is single threaded, so any work that takes longer than a frame has to leave the thread. The pattern that works is small and worth memorising: run the work in a thread, put results on a queue, and have the main thread poll the queue with after, updating widgets there. Widgets are not thread safe, so a background thread must never touch them directly, which is why the queue exists. Progress goes the same way: the worker puts numbers on the queue, the poller updates a progress bar and a label. Cancellation is a flag the worker checks between units of work. This is also the answer to the frozen window in the picture: the import was running in a button callback, so the loop was blocked and the window could not repaint, which the operating system reports as not responding.",
+   "body": "Tk runs one event loop, and everything you do in a callback happens inside it. A callback that reads a file for four seconds stops the window redrawing, stops it responding to the close button, and makes the operating system mark it as not responding. Two rules fix that, and they are both simple. Move the slow work to a thread, and never touch a widget from that thread: Tk is not thread safe, and a widget call from a worker thread either corrupts the display or raises at random. The pattern that works is a queue in each direction. The worker takes jobs from a work queue, does the slow part, and puts results on a result queue. The main thread polls the result queue on a timer with `after`, and every widget update happens there, in the loop, where it belongs. Keep the poll interval short enough to feel live, around 50 to 100 milliseconds, and do not drain an unbounded queue in one pass or the poll itself becomes the freeze. For anything with a progress bar, put the fraction on the queue rather than reading a shared variable, so the ordering is the queue's job.",
    "code": r"""import queue, threading
+
+root = tk.Tk()
+bar = ttk.Progressbar(root, maximum=100)
+bar.pack(fill='x')
+status = tk.StringVar()
+ttk.Label(root, textvariable=status).pack()
 
 work = queue.Queue()
 results = queue.Queue()
+
+def process(chunk):
+    sum(i * i for i in range(200_000))      # stand-in for the slow work
 
 def worker():
     while True:
@@ -551,3 +567,179 @@ VIDEOS = {
   "why": "The most watched tkinter course by a wide margin, and a full reference for widgets and events. Honest gap: threading and the queue pattern are thin in it and in the rest of this pool, so that material comes from the docs and from the pattern in this page.",
  },
 }
+
+PAGE["concepts"].extend([
+ {"name": "File dialogs and message boxes",
+  "body": "The dialogs are the part of a desktop tool that makes it feel native, and they are four calls. `filedialog.askopenfilename` returns a path or an empty string, and the empty string is the case that breaks scripts: a user pressing Cancel is not an error, and a program that then opens `''` reports a confusing failure. Pass `filetypes` so the picker filters, `initialdir` so it opens where the user last was, and `parent=root` so the dialog is modal to your window rather than to the desktop. Saving needs `asksaveasfilename` plus `defaultextension`, because a name typed without an extension otherwise saves a file nobody can open. `messagebox.showinfo`, `showwarning` and `showerror` are notifications; `askyesno` and `askokcancel` return a boolean, and the boolean is the whole point, because a destructive action that ignores the answer deletes the file the user was trying to protect. Two smaller things: `messagebox` functions return strings like 'yes' in some Tk versions, so compare against the documented return rather than truthiness, and use `askyesno` before an overwrite rather than after.",
+  "code": r"""import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+root = tk.Tk()
+
+def open_file():
+    path = filedialog.askopenfilename(
+        parent=root,
+        title='Choose a CSV',
+        initialdir='~',
+        filetypes=[('CSV files', '*.csv'), ('All files', '*.*')],
+    )
+    if not path:                       # Cancel returns an empty string, not an error
+        return
+    rows = sum(1 for _ in open(path, encoding='utf-8'))
+    messagebox.showinfo('Imported', f'{rows} rows read from {path}', parent=root)
+
+def save_file():
+    path = filedialog.asksaveasfilename(
+        parent=root, defaultextension='.csv',
+        filetypes=[('CSV files', '*.csv')])
+    if not path:
+        return
+    if messagebox.askyesno('Overwrite?', f'{path} exists. Replace it?', parent=root):
+        open(path, 'w', encoding='utf-8').write('name,status\n')
+
+ttk.Button(root, text='Open', command=open_file).pack(side='left')
+ttk.Button(root, text='Save as', command=save_file).pack(side='left')
+root.mainloop()""",
+  "lang": "py"},
+ {"name": "Scrolling: the frame, the tree and the wheel",
+  "body": "Tk has no scrollable frame, so the standard recipe is a canvas with a frame inside it, a scrollbar driving the canvas, and a binding that keeps the inner frame's scrollregion equal to its size. The three lines people forget are the ones that make it work: `create_window` to put the frame on the canvas, `itemconfigure(scrollregion=...)` after the frame changes size, and `configure(width=...)` on the inner frame so it matches the canvas width instead of collapsing to its content. Tables and lists are easier: a Treeview, a Listbox and a Text widget each take a scrollbar through `yscrollcommand` and `yview`, and the scrollbar must be packed before the widget or it gets squeezed out when the window is resized. The mouse wheel is platform specific: on Windows and macOS it is `<MouseWheel>` with `event.delta`, on X11 it is `<Button-4>` and `<Button-5>`. Bind the wheel to the widget that scrolls rather than to `bind_all`, because a global binding steals the wheel from every other scrollable area in the window, which is the bug users notice first.",
+  "code": r"""import tkinter as tk
+from tkinter import ttk
+
+root = tk.Tk()
+
+# a scrollable frame: canvas + inner frame + scrollbar
+canvas = tk.Canvas(root, highlightthickness=0)
+bar = ttk.Scrollbar(root, orient='vertical', command=canvas.yview)
+inner = ttk.Frame(canvas)
+
+canvas.configure(yscrollcommand=bar.set)
+bar.pack(side='right', fill='y')            # the scrollbar first, or it gets squeezed
+canvas.pack(side='left', fill='both', expand=True)
+
+window = canvas.create_window((0, 0), window=inner, anchor='nw')
+inner.bind('<Configure>', lambda e: canvas.configure(scrollregion=canvas.bbox('all')))
+canvas.bind('<Configure>', lambda e: canvas.itemconfigure(window, width=e.width))
+
+for i in range(40):
+    ttk.Label(inner, text=f'Row {i}').pack(anchor='w')
+
+# the wheel, bound to the thing that scrolls rather than to bind_all
+canvas.bind_all('<MouseWheel>', lambda e: canvas.yview_scroll(int(-e.delta / 120), 'units'))
+canvas.bind_all('<Button-4>', lambda e: canvas.yview_scroll(-1, 'units'))   # X11 up
+canvas.bind_all('<Button-5>', lambda e: canvas.yview_scroll(1, 'units'))    # X11 down
+
+root.mainloop()""",
+  "lang": "py"},
+ {"name": "Clipboard: copy, paste and the X11 trap",
+  "body": "Tk's clipboard is three calls: `clipboard_clear()` then `clipboard_append(text)` to copy, and `clipboard_get()` to read. The trap is on X11, where the clipboard is owned by the application rather than copied into a manager: when your process exits, the clipboard content disappears, so a copy button in a tool that closes on success appears to do nothing. The fix is `root.update()` after the append, which pushes the selection to the manager, and keeping the Tk instance alive while the app runs. Reading is a second trap: `clipboard_get()` raises `TclError` when the clipboard is empty or holds something that is not text, so wrap it. For a paste into an entry, the default Control-v binding already works, and adding your own handler usually breaks it. If you want a copy shortcut, bind Control-c on the widget that owns the selection and return 'break' so the default does not also run. And for anything sensitive, clear the clipboard on exit, because it outlives your process by design.",
+  "code": r"""import tkinter as tk
+
+root = tk.Tk()
+text = tk.Text(root, height=6, width=40)
+text.pack()
+
+def copy_all():
+    root.clipboard_clear()
+    root.clipboard_append(text.get('1.0', 'end-1c'))
+    root.update()                 # X11: hand the selection to the manager now
+    status.set('Copied')
+
+def paste():
+    try:
+        content = root.clipboard_get()
+    except tk.TclError:
+        content = ''              # empty clipboard, or not text
+    text.insert('insert', content)
+
+status = tk.StringVar(value='Ready')
+tk.Label(root, textvariable=status).pack()
+tk.Button(root, text='Copy', command=copy_all).pack(side='left')
+tk.Button(root, text='Paste', command=paste).pack(side='left')
+
+# the default Control-v already works in an Entry or Text; only bind Control-c
+# when you want the whole buffer rather than the selection
+root.bind('<Control-c>', lambda e: (copy_all(), 'break')[1])
+root.mainloop()""",
+  "lang": "py"},
+ {"name": "DPI scaling and fonts that fit",
+  "body": "A tkinter window on a high-DPI screen either looks tiny or looks blurry, and the difference is whether the process told Windows it handles scaling. Without the call, Windows renders your window at 96 DPI and stretches it, which is the blur. With it, Tk draws at the real resolution, and then the default font is too small, which is the second half of the fix: set `tk scaling` from the actual DPI, and size fonts in points rather than pixels. On Windows the call is `ctypes.windll.shcore.SetProcessDpiAwareness(1)` before `Tk()` is created; on macOS Tk handles Retina itself; on Linux it depends on the toolkit and the desktop's settings. Two consequences for layout. Pixel geometry like `geometry('520x320')` is now in scaled units, so a hardcoded size that looked right on one machine is wrong on another, and `winfo_fpixels('1i')` is how you convert inches to pixels if you need a physical size. And a font set with a negative size means pixels rather than points, which is the trick used to keep a font exactly as large as you asked.",
+  "code": r"""import ctypes, sys, tkinter as tk
+from tkinter import font, ttk
+
+if sys.platform == 'win32':
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)   # per-monitor aware
+    except (AttributeError, OSError):
+        ctypes.windll.user32.SetProcessDPIAware()        # older Windows
+
+root = tk.Tk()
+
+# Tk's own scale: pixels per point, 96 DPI is 1.333
+dpi = root.winfo_fpixels('1i')
+root.tk.call('tk', 'scaling', dpi / 72.0)
+print(dpi, 'DPI ->', root.tk.call('tk', 'scaling'), 'pixels per point')
+
+# size in points, so the text follows the system scale
+base = font.nametofont('TkDefaultFont')
+base.configure(size=10)
+heading = font.Font(family=base.actual('family'), size=14, weight='bold')
+
+ttk.Label(root, text='Importer', font=heading).pack(anchor='w', padx=12, pady=(12, 4))
+ttk.Label(root, text='Sizes in points, not pixels', font=base).pack(anchor='w', padx=12)
+root.geometry(f'{int(6 * dpi)}x{int(2.5 * dpi)}')      # inches, not pixels
+root.mainloop()""",
+  "lang": "py"},
+ {"name": "Accessibility: what Tk gives you and what it does not",
+  "body": "Tk's accessibility story is thin and worth stating plainly: on Windows the widget set exposes limited UI Automation information, on Linux it depends on the build, and a screen reader user cannot rely on it the way they can on a native toolkit. That does not mean nothing can be done. Keyboard access is the part you control: every interactive widget should be reachable by Tab, which means `takefocus=True` on anything custom, a sensible creation order because Tk's tab order follows it, and `focus_set()` on the first field when a dialog opens. Labels should sit next to their fields with `sticky='w'`, not be replaced by placeholder text that disappears on typing, because a label is what a low-vision user magnifies and what an assistive tool can read. Never signal state with colour alone: pair it with text or an icon, since red and green are the same grey to a lot of people. Respect the system font size rather than hardcoding a small one, and make targets big enough to click, which is also what makes a tool usable on a touch screen. If accessibility is a requirement rather than a preference, that is the moment to choose a different toolkit.",
+  "code": r"""import tkinter as tk
+from tkinter import font, ttk
+
+root = tk.Tk()
+form = ttk.Frame(root, padding=12)
+form.grid(row=0, column=0, sticky='nsew')
+
+# a visible label per field, in the tab order, with the first one focused
+name = tk.StringVar()
+ttk.Label(form, text='Full name').grid(row=0, column=0, sticky='w')
+name_entry = ttk.Entry(form, textvariable=name, takefocus=True)
+name_entry.grid(row=0, column=1, sticky='ew')
+
+email = tk.StringVar()
+ttk.Label(form, text='Email').grid(row=1, column=0, sticky='w')
+email_entry = ttk.Entry(form, textvariable=email, takefocus=True)
+email_entry.grid(row=1, column=1, sticky='ew')
+
+# state signalled by text as well as colour
+state = tk.StringVar(value='Not saved')
+state_label = ttk.Label(form, textvariable=state)
+state_label.grid(row=2, column=0, columnspan=2, sticky='w')
+
+def mark_error(message):
+    state.set(f'Error: {message}')        # the words carry the meaning, not the colour
+    state_label.configure(foreground='#b91c1c')
+
+form.columnconfigure(1, weight=1)
+name_entry.focus_set()
+root.bind('<Escape>', lambda e: root.destroy())
+root.mainloop()""",
+  "lang": "py"},
+ {"name": "Alternatives, and how to choose between them",
+  "body": "The choice is usually between four things, and it is decided by who uses the tool rather than by taste. tkinter when the tool is internal, small, and has to ship with no dependency: it is in the standard library, it packages into one executable, and nobody has to learn a framework. PyQt or PySide when the interface needs to look professional and behave like a native application: a real table model, docking, drag and drop, accessibility support, and a designer; PySide is the LGPL build, which matters if the tool is distributed commercially. wxPython when you want native widgets and do not need Qt's size. And a local web interface, which for many tools is now the right answer: a small FastAPI or Flask service and a browser page, because the interface is HTML, the tool works on any machine with a browser, and there is nothing to package. Dear PyGui exists for tooling that needs immediate mode rendering and high frame rates. The question that decides is who has to run it: if it is engineers on their own machines, a script plus a browser page is often less work than any desktop toolkit.",
+  "code": r"""# the decision, as the questions that actually decide it
+#
+# internal tool, ships as one file, no dependencies      -> tkinter + PyInstaller
+# native look, big tables, accessibility required        -> PySide6 (LGPL) or PyQt6
+# native widgets, smaller footprint                      -> wxPython
+# used by people on any machine, over a browser          -> FastAPI + HTML page
+# real-time plotting at high frame rates                 -> Dear PyGui
+#
+# and the two that are usually wrong:
+# a desktop app for something a browser page could do
+# a browser page for something that needs filesystem access on a locked-down machine
+
+# the packaging step for the tkinter case
+# pyinstaller --noconsole --onefile --name importer importer.py
+# the output is one file per platform: you build on the OS you ship to""",
+  "lang": "bash"}
+])
