@@ -149,6 +149,111 @@ curl --get "$ATLASSIAN_BASE_URL/rest/api/3/search/jql" \
 """,
       'lang': 'bash',
     },
+    {
+      'name': "Estimation and story points",
+      'body': r"""An estimate is a forecast of effort and uncertainty, not a promise of duration. Story points are a relative unit a team defines for itself: pick one small, well-understood item as the reference, then size others by comparison with it rather than by converting hours into a number. The scale only works if it stays coarse, which is why teams use a short sequence such as 1, 2, 3, 5, 8 with a jump beyond that. A point value has no meaning outside the team that assigned it, so comparing two teams' points, or reporting points per developer, produces a number that looks precise and measures nothing.
+
+The useful practice is to estimate the work, then split anything that will not fit in a sprint. A worked case: a checkout coupon feature estimated at 13 is split into apply-a-coupon (3), validation and error states (5), and reporting (3). The split changes the forecast more than the estimate does, because the 13 would have carried a week of hidden discovery. Record the assumption behind the number in the item, such as "assumes the pricing service already exposes coupon codes", so a later reader can see which part of the estimate was a guess.
+
+Failure mode and diagnosis: points drift upward every sprint while throughput does not move, or a manager asks for a date derived from points divided by people. Check whether the reference item changed, whether unfinished work is being re-estimated mid-sprint, and whether the team is including review and testing in its numbers. Keep the reference item visible and re-size only when the shared understanding changed. If a date is needed, derive a range from several sprints of completed work and state the assumptions; never present a single point total as a commitment.
+
+The mistake this prevents: turning an estimate into a target. When a team is held to a point total, the cheapest response is to inflate the numbers, and the forecast loses the only property that made it useful.""",
+      'code': r"""# Size against a reference item, and split what will not fit
+Reference: "add a coupon field to checkout" = 3 (one endpoint, one screen, known service)
+
+Coupon feature, first pass: 13  -> too large for one sprint, so split:
+  STORE-411  apply a coupon code at checkout          3
+  STORE-412  validation and error states              5
+  STORE-413  coupon usage in the order report         3
+
+# Written into the item, so the next reader sees the guess:
+#   assumes the pricing service already exposes coupon lookup
+
+# A forecast is a range from completed work, never a point total divided by people
+Sprint 41 completed 29 | Sprint 42 completed 33 | Sprint 43 completed 30
+next sprint forecast: 29-33 points, at the same team size and the same definition of done""",
+      'lang': "text",
+    },
+    {
+      'name': "Reports: burndown, velocity",
+      'body': r"""A burndown chart plots remaining work against time inside one sprint or version, with a straight ideal line drawn from the starting total to zero. The line is arithmetic, not a plan; the useful information is where the actual line departs from it. Work added mid-sprint steps the line up, work removed steps it down, and a line that stays flat for three days usually means items are not being moved to done rather than that nobody is working. A velocity chart plots completed work per sprint, which is a history, not a prediction. Read it over at least three sprints, and read it next to scope: a velocity that jumps because committed scope grew is not an improvement.
+
+A worked case: a team commits 34 points, adds an urgent 8 mid-sprint, and completes 30. The burndown shows a vertical step on day three and a flat run to the end. The diagnosis is not "the team is slow": 30 of 42 delivered means the commitment changed under them, and the fix is a scope rule, such as one reserved slot for unplanned work, rather than a demand for more points.
+
+Failure mode and diagnosis: a chart is empty, or its numbers disagree with the board. Check the sprint dates, whether items were moved to a different sprint after completion, the board's filter and status mapping, and the report's own scope setting, since a report can be limited to a subset of the space. Sub-tasks and items without an estimate usually do not count, which is why a board can look busy while the chart looks flat. Compare the report to a JQL count of the same sprint before believing either.
+
+The mistake this prevents: managing by the chart. Velocity used as a target stops being a measurement; teams either inflate estimates or split work to make the line look right, and the chart keeps drawing a number that no longer describes delivery.""",
+      'code': r"""# The two JQL checks that explain most chart surprises, run per sprint
+sprint = 41 AND statusCategory = Done            # what the chart counts as complete
+sprint = 41 AND status CHANGED AFTER -14d         # scope and status churn inside the sprint
+sprint = 41 AND created > -14d                    # work added after the sprint started
+
+# Velocity is a history; read the last three sprints together with scope
+Sprint 41: committed 34, added 8, completed 30
+Sprint 42: committed 31, added 2, completed 33
+Sprint 43: committed 38, added 0, completed 30
+plan next sprint at 30-33, and protect one slot for unplanned work""",
+      'lang': "jql",
+    },
+    {
+      'name': "Webhooks: events out of Jira",
+      'body': r"""A webhook is Jira calling your endpoint when something changes, instead of your integration polling for changes it may miss or fetch twice. You register a URL and a set of events, optionally narrowed by a JQL filter so only matching items produce a call, and Jira posts a JSON body describing the event, the item, the user and, for updates, the changelog of fields that changed. Registration happens in the site administration interface for a site-wide hook, or through the app-facing REST endpoint for an installed app, which is the route that gives a programmatic registration a defined scope and a way to list and delete what it created.
+
+Treat delivery as at-least-once and unordered. A retry after a slow response can arrive twice, a later event can arrive before an earlier one, and a burst of changes produces a burst of calls. So the handler should acknowledge quickly, do the work asynchronously, and be idempotent: key the processed event on the item key plus the changelog identifier or the event timestamp, store that key, and drop a repeat. Because the payload is a snapshot written with the acting user's permissions, a field may be absent rather than empty, and the authoritative state is always one API read away.
+
+Failure mode and diagnosis: events stop arriving, or the same item is processed five times. Check the hook's enabled state and filter, the endpoint's response time and status code, and whether the receiving service silently dropped a payload it could not parse. Log the event identifier and the item key, never the full body with its user data. Verify the request really came from Jira at the network or app layer rather than trusting a header the sender can forge.
+
+The mistake this prevents: using a webhook as a queue. It is a notification that something changed; the change itself is read from the API, which is what keeps the integration correct when a delivery is lost or reordered.""",
+      'code': r"""# A registration, and the body a handler receives
+POST /rest/api/3/webhook
+{
+  "url": "https://ops.example.com/hooks/jira",
+  "webhooks": [
+    { "events": ["jira:issue_updated"], "jqlFilter": "project = STORE AND status = Blocked" }
+  ]
+}
+
+# Delivered body (trimmed to the fields a handler needs)
+{
+  "webhookEvent": "jira:issue_updated",
+  "timestamp": 1767225600000,
+  "issue": { "key": "STORE-411", "fields": { "status": { "name": "Blocked" } } },
+  "changelog": { "id": "10421", "items": [{ "field": "status", "fromString": "In progress", "toString": "Blocked" }] },
+  "user": { "accountId": "5b10ac8d82e05b22cc7d4ef5" }
+}
+
+# Handler contract: 200 fast, then work async; dedupe on key + changelog id
+STORE-411 / 10421  -> first delivery, process
+STORE-411 / 10421  -> repeat, drop
+Then GET /rest/api/3/issue/STORE-411 to read the state the event described""",
+      'lang': "json",
+    },
+    {
+      'name': "Integrations: Confluence, Slack, and GitHub",
+      'body': r"""Jira is rarely the only system in the loop, and each of the three common neighbours answers a different question. Confluence holds the reasoning: link a page from an item, or embed a live JQL result in a page with the Jira macro, so a requirement has one home and the item carries a link rather than a pasted copy. Slack holds the attention: a notification rule or an automation sends a message when an item is created, blocked or transitioned, and a pasted item link unfurls with its status, which is why a message can be read without opening Jira. GitHub holds the evidence: a branch name, commit message or pull request title that contains an item key links the work to the item through the development panel, and smart commits let a commit message add a comment, log time or transition the item.
+
+A worked case: a bug is reported, an item is created by a form, an automation posts the key to the team channel, a branch named STORE-411-blocked-status is pushed, the pull request title carries the key, the development panel shows the link, and the merge posts a comment through a smart commit. Nothing is retyped, and the item has a record of the code that changed.
+
+Failure mode and diagnosis: a link appears in Jira but not in the chat, or a smart commit changes a status the team did not expect. Check the app's installed state and the space's permissions, whether the key in the branch or message matches exactly (case matters in some integrations), and whether the automation that notifies has a working actor. Read the item's history to see who or what performed the transition. A development panel link proves a branch or pull request exists, not that anything deployed, so deployment evidence still comes from the pipeline.
+
+The mistake this prevents: copying status into a document or a chat message by hand. A copied status is wrong the next day, and readers cannot tell which of the two is current.""",
+      'code': r"""# Confluence: one home for the reasoning, one link from the item
+Item STORE-411 description ends with:
+  Design and edge cases: <Confluence page link>
+Page embeds a live JQL macro:  project = STORE AND fixVersion = "2.4" ORDER BY rank
+
+# Slack: a notification rule, not a hand-written message
+Automation: trigger "issue transitioned to Blocked" -> action "send Slack message to #store-eng"
+Message template: {{issue.key}} is blocked: {{issue.summary}} {{issue.url}}
+
+# GitHub: the key in the branch, the title, and the commit message
+branch:   STORE-411-blocked-status
+PR title: STORE-411 show blocked status on the account page
+commit:   STORE-411 #comment added the stale-data test #time 45m
+
+# The development panel proves a branch or PR exists; deployment evidence comes from CI""",
+      'lang': "text",
+    },
   ],
   'worked': [
     {
