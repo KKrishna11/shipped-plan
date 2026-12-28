@@ -420,3 +420,43 @@ DIAGRAMS["fine-tuning-lora-and-qlora"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["multimodal-llms"] = {"concept": {
+    "How an image becomes tokens": {
+        "svg": chain([
+            {"t": "Photo on a phone", "s": "12MP, EXIF, sometimes rotated", "f": "fails here: the photo is sideways and the model reads it as a different layout"},
+            {"t": "Resize and strip", "s": "down to the smallest size that keeps text legible", "f": "fails here: shrunk too far and the receipt digits blur"},
+            {"t": "Patch grid", "s": "cut into fixed patches, each embedded", "f": "fails here: the region that matters falls on a patch boundary"},
+            {"t": "Image tokens", "s": "added to the text tokens in one sequence", "f": "fails here: the token budget is spent on background, not the label"},
+            {"t": "Model reads both", "s": "attends over patches and instructions together", "f": "fails here: the instruction is vague and it describes instead of extracting"},
+            {"t": "Typed output", "s": "validated fields, with unknown allowed", "f": "fails here: no unknown option, so it invents a value for an unreadable label"},
+        ]),
+        "caption": "From a phone photo to a typed claim, and where each step costs you.",
+        "steps": steps(
+            ("Photo on a phone", "arrives as a large image with metadata, sometimes rotated by the camera", "bytes over the network, with EXIF orientation", "the model sees a rotated or cropped image and reads a different layout: normalise orientation from EXIF before anything else"),
+            ("Resize and strip", "reduces pixels to what the task needs and removes location data", "a smaller image, typically 1600px on the long side", "shrinking to 800px makes receipt digits illegible and field accuracy falls: size for the smallest text, not for the whole frame"),
+            ("Patch grid", "cuts the image into fixed patches, each becoming one embedding", "a grid of vectors, in raster order", "a key detail on a patch boundary is split across two patches and read as two partial things: crop to the region of interest when it matters"),
+            ("Image tokens", "join the text tokens in one sequence the model attends over", "a sequence of image tokens plus your instruction tokens", "background and packaging eat the budget while the label is small: crop, or ask for the region first and send only that"),
+            ("Model reads both", "describes, extracts or answers using the image and the instruction together", "text, or a structured object if you asked for one", "a vague instruction gets a paragraph of description when you needed three fields: name the fields and their allowed values"),
+            ("Typed output", "is validated and, if it fails, rejected or routed to a human", "fields your code can act on", "the schema has no unknown option, so an unreadable label becomes an invented product: allow unknown and treat it as a review case"),
+        ),
+    },
+    "Numbers read from images are a guess": {
+        "svg": chain([
+            {"t": "Printed total", "s": "a number on the page", "f": "fails here: 8 and 3 look alike on a thermal print"},
+            {"t": "Model transcription", "s": "returns the number as text", "f": "fails here: it reads the total but transposes two digits"},
+            {"t": "Your parse", "s": "Decimal, after stripping separators", "f": "fails here: a comma read as a decimal point changes the amount by 100x"},
+            {"t": "Recompute from lines", "s": "sum the line items yourself", "f": "fails here: a missing line makes your sum disagree for the wrong reason"},
+            {"t": "Compare exactly", "s": "mismatch means a human, not a guess", "f": "fails here: a tolerance swallows a real one-rupee error"},
+            {"t": "Post to the ledger", "s": "only when identity and arithmetic both check out", "f": "fails here: a duplicate invoice is posted twice with different photos"},
+        ]),
+        "caption": "Why a number read from an image needs a second opinion from your code.",
+        "steps": steps(
+            ("Printed total", "is what the supplier says you owe", "pixels of a printed figure", "thermal print fades and 8 reads as 3: this is why the number is never taken from one source alone"),
+            ("Model transcription", "reads the figure and returns it as text", "a string, with no arithmetic applied", "the model returns a plausible total that is not the printed one, confidently: keep it as a string and treat it as evidence, not truth"),
+            ("Your parse", "converts to a number with an explicit locale rule", "a Decimal amount", "a comma as thousands separator read as a decimal point turns 4,280 into 4.28: parse with one rule and reject anything ambiguous"),
+            ("Recompute from lines", "sums the extracted line items independently of the stated total", "a second number to compare", "a line item was missed in extraction, so your sum is wrong for a reason that has nothing to do with the total: flag which side is missing"),
+            ("Compare exactly", "decides between match, mismatch and unreadable", "a decision, not a value", "a tolerance of one rupee hides a systematic off-by-one in a thousand invoices: compare exactly and route mismatches to a human"),
+            ("Post to the ledger", "happens only when identity and arithmetic both pass", "a posted invoice with a trail", "the same invoice arrives twice as two photos and both post: key on vendor plus invoice number, not on the image"),
+        ),
+    },
+}}
