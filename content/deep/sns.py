@@ -32,7 +32,11 @@ sns.subscribe(TopicArn=topic, Protocol="https", Endpoint="https://partner.exampl
   {'name': 'Message attributes and subscription filter policies',
    'body': 'A message attribute is a typed key-value pair sent alongside the body. A filter policy on a subscription is a JSON document over those attributes, and a message that does not match is not delivered to that subscription at all. That is the mechanism that stops every consumer being woken for every event, and it costs nothing on the publisher side. The catch: the filter only sees attributes, not the message body, so anything you want to route on has to be promoted to an attribute at publish time.',
    'lang': 'python',
-   'code': """sns.publish(TopicArn=topic, Message=json.dumps(event),
+   'code': """import json
+import boto3
+sns = boto3.client("sns")
+
+sns.publish(TopicArn=topic, Message=json.dumps(event),
     MessageAttributes={
         "event_type": {"DataType": "String", "StringValue": "order.failed"},
         "region":     {"DataType": "String", "StringValue": "ap-south-1"},
@@ -46,7 +50,12 @@ sns.set_subscription_attributes(SubscriptionArn=alert_sub_arn,
   {'name': 'Fan-out to SQS queues',
    'body': 'The standard pattern is a topic with one SQS queue per consumer, each with its own retention, dead letter queue and visibility timeout. A queue holds messages while the consumer is down, so the fan-out survives an outage, and the consumer controls its own pace. Raw message delivery avoids the SNS envelope so the queue receives the body as published, which matters when the consumer is not expecting the extra JSON layer. Without that setting, consumers must unwrap the message from an envelope.',
    'lang': 'python',
-   'code': """# A queue per consumer, subscribed to the topic, with raw delivery
+   'code': """import json
+import boto3
+sqs = boto3.client("sqs")
+sns = boto3.client("sns")
+
+# A queue per consumer, subscribed to the topic, with raw delivery
 sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=billing_queue_arn,
               Attributes={"RawMessageDelivery": "true",
                           "FilterPolicy": json.dumps({"event_type": ["order.placed"]})})
@@ -60,7 +69,11 @@ sqs.set_queue_attributes(QueueUrl=billing_queue_url, Attributes={"Policy": json.
   {'name': 'Delivery retries and endpoint failures',
    'body': 'Delivery to HTTPS, Lambda and email is retried on a schedule that AWS controls, with backoff over hours for some protocols. For a queue, delivery is a single write and the queue own retention does the rest. The important asymmetry: a failing HTTP endpoint is retried for a long time and then dropped, so a partner webhook that is down for a day loses events, while a queue-based subscriber loses nothing. That is the argument for putting a queue in front of anything that matters.',
    'lang': 'python',
-   'code': """# Retries are managed by SNS: they are not a setting you tune per message.
+   'code': """import json
+import boto3
+sns = boto3.client("sns")
+
+# Retries are managed by SNS: they are not a setting you tune per message.
 # What you control is where a failed delivery ends up, and whether the
 # subscriber is a queue that can absorb an outage.
 sns.set_subscription_attributes(SubscriptionArn=http_sub_arn,
@@ -72,7 +85,12 @@ sns.set_subscription_attributes(SubscriptionArn=http_sub_arn,
   {'name': 'Dead letter queues for subscriptions',
    'body': 'A subscription can have a redrive policy that sends messages it could not deliver to an SQS dead letter queue. That is the only way to find out what was lost: without it, a failed delivery is a metric that goes up and a message that is gone. The dead letter queue needs its own alarm, because a DLQ that fills quietly is the same as no DLQ. Note that the redrive policy is on the subscription, so each subscriber gets its own failure bin rather than one shared one.',
    'lang': 'python',
-   'code': """dlq_arn = sqs.create_queue(QueueName="orders-subscription-dlq")["QueueAttributes"]["QueueArn"]
+   'code': """import json
+import boto3
+sqs = boto3.client("sqs")
+sns = boto3.client("sns")
+
+dlq_arn = sqs.create_queue(QueueName="orders-subscription-dlq")["QueueAttributes"]["QueueArn"]
 sqs.set_queue_attributes(QueueUrl=dlq_url, Attributes={"Policy": json.dumps({...})})
 
 sns.set_subscription_attributes(SubscriptionArn=http_sub_arn,
@@ -87,7 +105,11 @@ cloudwatch.put_metric_alarm(AlarmName="sns-dlq-not-empty", Namespace="AWS/SQS",
   {'name': 'Protocols: HTTPS, email, SMS and mobile push',
    'body': 'The same topic can deliver to wildly different endpoints. HTTPS needs a confirmed subscription and a fast 2xx; email is useful for alerts and useless for a pipeline; SMS is per message and per country, with costs and rules that surprise people; mobile push goes through platform endpoints that expire when an app is reinstalled. Each protocol has its own failure mode, so a topic that mixes them needs the filter policies to keep the noisy ones quiet and the retry behaviour understood per protocol.',
    'lang': 'python',
-   'code': """# An HTTPS subscription has to be confirmed before it receives anything
+   'code': """import json
+import boto3
+sns = boto3.client("sns")
+
+# An HTTPS subscription has to be confirmed before it receives anything
 sub = sns.subscribe(TopicArn=topic, Protocol="https", Endpoint="https://ops.example.com/hook",
                     ReturnSubscriptionArn=True)
 # Pending confirmation: the endpoint receives a SubscriptionConfirmation it must GET.
@@ -99,7 +121,11 @@ sns.subscribe(TopicArn=topic, Protocol="sms", Endpoint="+9199XXXXXX10",
   {'name': 'FIFO topics and ordering',
    'body': 'Standard topics deliver at least once and in no particular order. A FIFO topic delivers in order within a message group and deduplicates on a message deduplication id, at a lower throughput than a standard topic. Ordering is per message group id, so a group id per entity is how you get per-order order without serialising the whole stream. FIFO topics can only fan out to FIFO queues, which means every subscriber inherits the same ordering and throughput constraints.',
    'lang': 'python',
-   'code': """fifo = sns.create_topic(Name="orders.fifo", Attributes={"FifoTopic": "true",
+   'code': """import json
+import boto3
+sns = boto3.client("sns")
+
+fifo = sns.create_topic(Name="orders.fifo", Attributes={"FifoTopic": "true",
     "ContentBasedDeduplication": "true"})["TopicArn"]
 
 sns.publish(TopicArn=fifo, Message=json.dumps(event),
@@ -108,7 +134,10 @@ sns.publish(TopicArn=fifo, Message=json.dumps(event),
   {'name': 'Limits, cost, and when EventBridge is the better fit',
    'body': 'SNS is priced per request and per delivery, with a free tier, and the limits that matter in practice are the message size and the number of subscriptions per topic. It is the cheapest way to fan out to many endpoints. EventBridge is the better fit when you need content-based routing rules on the body, schema discovery, archive and replay, or routing across many event types with a bus; it costs more per event and removes a lot of filter-policy plumbing in exchange.',
    'lang': 'python',
-   'code': """# SNS: fan-out, attributes, filter policies, very cheap per delivery
+   'code': """import boto3
+import json
+
+# SNS: fan-out, attributes, filter policies, very cheap per delivery
 # EventBridge: rules on the whole event body, archive and replay, a bus of many types
 
 # The decision in one line: if the routing decision needs the message body,
@@ -116,7 +145,44 @@ sns.publish(TopicArn=fifo, Message=json.dumps(event),
 events = boto3.client("events")
 events.put_rule(Name="only-failed-orders", EventBusName="default",
     EventPattern=json.dumps({"detail-type": ["order"], "detail": {"status": ["failed"]}}))"""},
- ],
+ 
+  {'name': "Publishing: one call, a subject, and the attributes that route",
+   'body': "A publish carries a message, an optional subject and a set of message attributes, and it returns a message id the moment SNS has accepted it. That acceptance is not delivery: the id means the topic took the message, and what happens next depends on every subscription attached to it. Attributes are the part that matters for design, because they are what a filter policy reads, so they are part of the contract rather than decoration: a stable key for the event type, and whatever the subscribers need to select on. PublishBatch takes ten messages per call and returns separate success and failure lists, and a partial failure is the case that goes unnoticed, because the call itself succeeded. The mistake: putting the routing information only inside the JSON body, which no filter policy can read unless the subscription is explicitly switched to body scope, so every subscriber receives everything and filters it in code.",
+   'code': "import json\nimport boto3\n\nsns = boto3.client(\"sns\")\ntopic_arn = \"arn:aws:sns:ap-south-1:123456789012:orders\"\n\nsns.publish(\n    TopicArn=topic_arn,\n    Subject=\"order created\",\n    Message=json.dumps({\"orderId\": \"o_7f3a\", \"total\": 1200}),\n    MessageAttributes={\n        \"event\": {\"DataType\": \"String\", \"StringValue\": \"order_created\"},\n        \"tenant\": {\"DataType\": \"String\", \"StringValue\": \"tenant-9f2a\"},\n    },\n)\n\n# ten messages per call, with a per-entry failure list in the response\nresp = sns.publish_batch(TopicArn=topic_arn, PublishBatchRequestEntries=[\n    {\"Id\": \"1\", \"Message\": json.dumps({\"orderId\": \"o_1\"})},\n    {\"Id\": \"2\", \"Message\": json.dumps({\"orderId\": \"o_2\"})},\n])\nprint(len(resp[\"Successful\"]), len(resp[\"Failed\"]))",
+   'lang': "python"},
+  {'name': "Raw message delivery and the envelope",
+   'body': "When SNS delivers to SQS, the default is to wrap your message in an envelope with Type, MessageId, TopicArn, Subject, Message and Timestamp, and the payload you published is a JSON string inside Message. That is why a consumer that does json.loads on the SQS body and looks for orderId finds nothing, and why the first hour of an SNS integration is usually spent discovering the wrapper. Raw message delivery turns the wrapper off for that subscription, so the consumer receives exactly the bytes that were published, and it is the right setting for a new integration unless something depends on the envelope. The envelope does carry useful facts, such as the topic and the message id, which is why some teams keep it and parse Message explicitly. The mistake: switching raw delivery on an existing subscription without checking the consumer, so a handler that reads payload.Message starts reading the message itself and silently processes the wrong shape.",
+   'code': "import json\nimport boto3\n\nsns = boto3.client(\"sns\")\ntopic_arn = \"arn:aws:sns:ap-south-1:123456789012:orders\"\nqueue_arn = \"arn:aws:sqs:ap-south-1:123456789012:orders-worker\"\n\nsub = sns.subscribe(TopicArn=topic_arn, Protocol=\"sqs\", Endpoint=queue_arn,\n                    Attributes={\"RawMessageDelivery\": \"true\"})\n\n# raw delivery: the body is the message you published\n# enveloped delivery: the body is a wrapper, and the payload is inside \"Message\"\nENVELOPE_KEYS = [\"Type\", \"MessageId\", \"TopicArn\", \"Subject\", \"Message\", \"Timestamp\"]\n\n\ndef body_of(sqs_message_body: str, raw: bool) -> dict:\n    payload = json.loads(sqs_message_body)\n    if raw:\n        return payload\n    return json.loads(payload[\"Message\"])\n\n\nprint(sub[\"SubscriptionArn\"], body_of('{\"a\": 1}', True), ENVELOPE_KEYS[0])",
+   'lang': "python"},
+  {'name': "HTTPS endpoints: confirmation, retries and the 2xx rule",
+   'body': "An HTTPS subscription is not active when Subscribe returns. SNS sends a SubscriptionConfirmation to the endpoint, and the endpoint has to fetch the SubscribeURL in that request, once, before the subscription moves out of pending. From then on, delivery succeeds only on a 2xx response inside the timeout, so an endpoint that returns 200 before doing the work is the correct design and one that does the work first is a delivery failure waiting for a slow dependency. Retries follow a delivery policy you can set per subscription: the number of retries, the delay targets and the backoff curve, plus a throttle so a burst does not arrive as a flood. The mistake: an endpoint that returns 500 for a message it cannot handle, which puts the message into the retry ladder and then the dead letter queue, when the right answer was 200 and a log line, because SNS retrying a message the handler has already rejected changes nothing.",
+   'code': "import json\nimport boto3\n\nsns = boto3.client(\"sns\")\ntopic_arn = \"arn:aws:sns:ap-south-1:123456789012:orders\"\n\nsub = sns.subscribe(\n    TopicArn=topic_arn,\n    Protocol=\"https\",\n    Endpoint=\"https://api.example.com/hooks/sns\",\n    ReturnSubscriptionArn=True,\n)\n\n# the endpoint gets a SubscriptionConfirmation first, and the subscription\n# stays PendingConfirmation until that SubscribeURL has been fetched once\ndef handle(request_body: str) -> str:\n    event = json.loads(request_body)\n    if event[\"Type\"] == \"SubscriptionConfirmation\":\n        return event[\"SubscribeURL\"]\n    if event[\"Type\"] == \"Notification\":\n        return event[\"Message\"]\n    return \"ignored\"\n\n\n# a retry policy per subscription: retries, the delay curve and a throttle\nsns.set_subscription_attributes(\n    SubscriptionArn=sub[\"SubscriptionArn\"],\n    AttributeName=\"DeliveryPolicy\",\n    AttributeValue=json.dumps({\n        \"healthyRetryPolicy\": {\n            \"minDelayTarget\": 1,\n            \"maxDelayTarget\": 60,\n            \"numRetries\": 10,\n            \"numMaxDelayRetries\": 5,\n            \"backoffFunction\": \"exponential\",\n        },\n        \"throttlePolicy\": {\"maxReceivesPerSecond\": 50},\n    }),\n)\n\nprint(handle('{\"Type\": \"Notification\", \"Message\": \"hi\"}'))",
+   'lang': "python"},
+  {'name': "The queue policy an SNS fan-out needs",
+   'body': "A subscription to a queue is two things: SNS has to be allowed to send, and the queue has to allow SNS to send to it. The first is a topic subscription, which anyone with the right IAM permission can create. The second is a queue policy granting sns.amazonaws.com sqs:SendMessage, with a condition on aws:SourceArn so that only this topic can use the grant. Without the queue policy the subscription is created, the console shows it as confirmed, and every message is dropped at delivery with a metric nobody is watching. The condition is what stops a confused deputy: without it, any topic in any account that knows the queue ARN can deliver into your queue. The mistake: granting sqs:SendMessage with a principal of star to make a fan-out work, which fixes the symptom and leaves the queue open to every publisher in AWS.",
+   'code': "import json\nimport boto3\n\nsqs = boto3.client(\"sqs\")\nsns = boto3.client(\"sns\")\n\nqueue_url = sqs.create_queue(QueueName=\"orders-worker\")[\"QueueUrl\"]\nqueue_arn = sqs.get_queue_attributes(\n    QueueUrl=queue_url, AttributeNames=[\"QueueArn\"])[\"Attributes\"][\"QueueArn\"]\ntopic_arn = \"arn:aws:sns:ap-south-1:123456789012:orders\"\n\n# without this the subscription exists and nothing is ever delivered\npolicy = {\n    \"Version\": \"2012-10-17\",\n    \"Statement\": [{\n        \"Effect\": \"Allow\",\n        \"Principal\": {\"Service\": \"sns.amazonaws.com\"},\n        \"Action\": \"sqs:SendMessage\",\n        \"Resource\": queue_arn,\n        \"Condition\": {\"ArnEquals\": {\"aws:SourceArn\": topic_arn}},\n    }],\n}\nsqs.set_queue_attributes(QueueUrl=queue_url, Attributes={\"Policy\": json.dumps(policy)})\n\nsub = sns.subscribe(TopicArn=topic_arn, Protocol=\"sqs\", Endpoint=queue_arn)\nprint(sub[\"SubscriptionArn\"])",
+   'lang': "python"},
+  {'name': "Filter policies in detail: operators, scope and the missing attribute",
+   'body': "A filter policy is a JSON object of attribute names to conditions, and a message is delivered only when every key matches. The conditions are exact values, a prefix, a numeric range, anything-but, or an exists test, and they combine inside a key as an OR and across keys as an AND. The scope decides what is read: MessageAttributes by default, or MessageBody for a JSON payload, which is how a team filters on a field without promoting it to an attribute. The behaviour that surprises people is the absent key: a message with no value for a filtered attribute does not match, so it is not delivered, which is correct and is also how a subscriber silently stops receiving traffic after a producer rename. The mistake: a filter that lists an attribute the producer only sometimes sets, so a whole class of events disappears and the only symptom is a queue that is quieter than it should be.",
+   'code': "import json\nimport boto3\n\nsns = boto3.client(\"sns\")\ntopic_arn = \"arn:aws:sns:ap-south-1:123456789012:orders\"\nqueue_arn = \"arn:aws:sqs:ap-south-1:123456789012:orders-eu\"\n\nsub = sns.subscribe(TopicArn=topic_arn, Protocol=\"sqs\", Endpoint=queue_arn)\n\n# the operators: exact, prefix, numeric range, anything-but\nsns.set_subscription_attributes(\n    SubscriptionArn=sub[\"SubscriptionArn\"],\n    AttributeName=\"FilterPolicy\",\n    AttributeValue=json.dumps({\n        \"event\": [\"order_created\", \"order_refunded\"],\n        \"region\": [{\"prefix\": \"eu-\"}],\n        \"total\": [{\"numeric\": [\">=\", 1000]}],\n        \"tenant\": [{\"anything-but\": [\"test\"]}],\n    }),\n)\n\n# the attributes are filtered, not the body, unless the scope says otherwise\nsns.set_subscription_attributes(\n    SubscriptionArn=sub[\"SubscriptionArn\"],\n    AttributeName=\"FilterPolicyScope\",\n    AttributeValue=\"MessageAttributes\",\n)\n\n# a message with no \"event\" attribute matches nothing, so it is not delivered\nprint(sub[\"SubscriptionArn\"])",
+   'lang': "python"},
+  {'name': "SMS and mobile push: the protocols with their own rules",
+   'body': "Two SNS protocols are not just another endpoint. SMS is sent to a phone number directly or through a subscription, and it brings its own constraints: a per-message cost that varies by country, an origination identity, carrier filtering that can drop a message with no error, and opt-out handling that a production system has to respect rather than work around. Mobile push works through a platform application per platform, an endpoint per device created from the device token the app registers, and a publish to that endpoint ARN; tokens expire when an app is reinstalled, so endpoints have to be pruned on the failure feedback rather than kept forever. Both are the reason SNS is not only a fan-out service. The mistake: sending transactional SMS through a topic shared with marketing, so an opt-out for a promotion also stops the delivery notification the customer needs.",
+   'code': "import boto3\n\nsns = boto3.client(\"sns\")\n\n# SMS: a direct publish to one number, no topic needed\nsns.publish(PhoneNumber=\"+919900000000\", Message=\"Your order has shipped\")\n\n# a topic with an SMS subscription, when a team must all receive it\ntopic_arn = sns.create_topic(Name=\"ops-alerts\")[\"TopicArn\"]\nsns.subscribe(TopicArn=topic_arn, Protocol=\"sms\", Endpoint=\"+919900000000\")\n\n# push: one platform endpoint per device, created from the device token\nplatform = sns.create_platform_application(\n    Name=\"orders-android\",\n    Platform=\"GCM\",\n    Attributes={\"PlatformCredential\": \"<server key from Firebase>\"},\n)[\"PlatformApplicationArn\"]\n\nendpoint = sns.create_platform_endpoint(\n    PlatformApplicationArn=platform,\n    Token=\"device-token-from-the-app\",\n)[\"EndpointArn\"]\n\nsns.publish(TargetArn=endpoint, Message=\"New order\")\nprint(topic_arn, endpoint)",
+   'lang': "python"},
+  {'name': "Delivery status logging and the metrics that catch silence",
+   'body': "A topic reports that it published, not that anyone received, so the default view of a broken integration is a healthy one. Delivery status logging fixes that: per protocol, you grant SNS a role that can write to CloudWatch Logs, and every delivery attempt is logged with its status and its response, at a sample rate you choose. The metrics to alarm on are the pair, published against delivered, and the failure counters, including the count redriven to a dead letter queue; a topic whose published count is steady and whose delivered count has fallen is the signature of a subscription that broke without anyone changing the topic. The mistake: alarming on the topic's publish errors alone, which stay at zero while every message is being dropped by a queue policy or an endpoint that returns 404.",
+   'code': "import json\nimport boto3\n\nsns = boto3.client(\"sns\")\ntopic_arn = \"arn:aws:sns:ap-south-1:123456789012:orders\"\n\n# per protocol delivery logs, so a failing HTTPS endpoint is visible\nsns.set_topic_attributes(\n    TopicArn=topic_arn,\n    AttributeName=\"HTTPSuccessFeedbackRoleArn\",\n    AttributeValue=\"arn:aws:iam::123456789012:role/sns-delivery-logs\",\n)\nsns.set_topic_attributes(\n    TopicArn=topic_arn,\n    AttributeName=\"HTTPSuccessFeedbackSampleRate\",\n    AttributeValue=\"100\",\n)\n\n# the metrics to alarm on, because a topic that fails silently looks healthy\nMETRICS = [\n    \"NumberOfMessagesPublished\",\n    \"NumberOfNotificationsDelivered\",\n    \"NumberOfNotificationsFailed\",\n    \"NumberOfNotificationsRedrivenToDlq\",\n]\nprint(len(METRICS), json.dumps(METRICS))",
+   'lang': "python"},
+  {'name': "Topic policies and publishing across accounts",
+   'body': "A topic policy decides who may publish, subscribe and manage the topic, and it is the only way to let a principal in another account publish. The shape is a statement per direction: allow the other account's role to publish to this topic ARN, and let the subscription's owner attach the queue policy on their side. A deny on plain HTTP is worth adding to any topic that carries data, because SNS accepts an unencrypted publish by default and the deny makes TLS a condition rather than a convention. Encryption is separate: an SNS topic can use SSE with an AWS managed key or a KMS key, and a KMS key means every publisher and every subscriber needs a grant on it, which is the part that breaks a cross-account subscription. The mistake: a policy that allows the whole other account rather than one role, which turns a single integration into a standing grant for every principal that account ever creates.",
+   'code': "import json\nimport boto3\n\nsns = boto3.client(\"sns\")\ntopic_arn = \"arn:aws:sns:ap-south-1:123456789012:orders\"\n\npolicy = {\n    \"Version\": \"2012-10-17\",\n    \"Statement\": [\n        {\n            \"Sid\": \"AllowAnotherAccountToPublish\",\n            \"Effect\": \"Allow\",\n            \"Principal\": {\"AWS\": \"arn:aws:iam::444455556666:role/publisher\"},\n            \"Action\": \"sns:Publish\",\n            \"Resource\": topic_arn,\n        },\n        {\n            \"Sid\": \"DenyPlainHttp\",\n            \"Effect\": \"Deny\",\n            \"Principal\": \"*\",\n            \"Action\": \"sns:Publish\",\n            \"Resource\": topic_arn,\n            \"Condition\": {\"Bool\": {\"aws:SecureTransport\": \"false\"}},\n        },\n    ],\n}\nsns.set_topic_attributes(TopicArn=topic_arn, AttributeName=\"Policy\",\n                         AttributeValue=json.dumps(policy))\nprint(policy[\"Statement\"][1][\"Sid\"])",
+   'lang': "python"},
+  {'name': "SNS or EventBridge: who decides the target",
+   'body': "Both route events, and the difference is where the routing rule lives. SNS fans out: a topic has subscriptions, each subscription may filter, and the publisher knows the topic. EventBridge routes: a bus has rules that match on the event's content and send to targets, so the publisher sends to the bus and the consumer's rule decides, which means a new consumer is a new rule and no change to the producer. EventBridge also brings a schema registry, an archive with replay, and partner event sources, at the cost of a more complex model and a different latency profile. The interview answer names the question: fan-out to a known set of consumers is SNS, content based routing with consumers that appear later is EventBridge, and mobile push or SMS is SNS because that is where the device and phone protocols live. The mistake: building content routing out of many SNS topics and filters, which puts the routing table in the publisher and makes every new consumer a producer change.",
+   'code': "# the comparison, on the question an interview asks: who decides the target\nROUTES = {\n    \"fan out one event to many queues\": \"SNS\",\n    \"route by content to a target\": \"EventBridge\",\n    \"a mobile push to one device\": \"SNS\",\n    \"an audit trail with replay\": \"EventBridge archive\",\n    \"an SMS to one number\": \"SNS\",\n    \"an event from a SaaS partner\": \"EventBridge partner source\",\n}\n\n\ndef choose(need: str) -> str:\n    return ROUTES.get(need, \"SNS\")\n\n\nprint(choose(\"route by content to a target\"), choose(\"an SMS to one number\"))",
+   'lang': "python"}
+  ],
  'worked': [
   {'title': 'Fan-out to four consumers, only two of which care',
    'problem': 'An order topic has four subscribers: billing, analytics, an SMS alert for failures and a partner webhook. The SMS alert fires on every event, and the partner only wants large orders.',
@@ -211,7 +277,17 @@ events.put_rule(Name="only-failed-orders", EventBusName="default",
    'a': 'Do not subscribe them directly. Fan out to a queue you own, and forward from a worker with retries, backoff and a dead letter queue, so their outage becomes your backlog. If they must be direct, add a redrive policy so their failures land somewhere you can see and resend.'},
   {'q': 'What does publishing after a database commit require?',
    'a': 'A transactional outbox: write the event row in the same transaction as the business change, and publish from a relay that reads the outbox. Publishing inline after the commit can fail and lose the event, and publishing before the commit can announce a change that then rolls back. The outbox is the only way to get both.'},
- ],
+ 
+  {'q': "What does publish actually guarantee?", 'a': "That the topic accepted the message and gave it an id. Delivery is per subscription and depends on the protocol, the retry policy and the endpoint's response, so a successful publish says nothing about whether anyone received it. That gap is why delivery status logging and the delivered metric exist."},
+  {'q': "Why does my SQS consumer not see the fields I published?", 'a': "Because SNS wraps the message in an envelope by default: the SQS body is a JSON object with Type, MessageId, TopicArn, Message and Timestamp, and your payload is a string inside Message. Either parse payload.Message or turn on RawMessageDelivery for that subscription, which delivers the published bytes directly."},
+  {'q': "How does an HTTPS subscription become active?", 'a': "SNS sends a SubscriptionConfirmation to the endpoint, which must fetch the SubscribeURL in that message once. Until then the subscription stays pending and nothing is delivered. After that, delivery succeeds only on a 2xx response, so the endpoint should acknowledge first and do the work asynchronously."},
+  {'q': "You created an SNS to SQS subscription and no messages arrive. What do you check first?", 'a': "The queue policy. SNS needs sqs:SendMessage on the queue, with a condition on aws:SourceArn naming the topic. Without it the subscription looks confirmed and every delivery is rejected, and the only signal is a delivery failure metric or the subscription's dead letter queue."},
+  {'q': "How does a filter policy treat a message that lacks the attribute?", 'a': "It does not match, so the message is not delivered. Every key in the policy must match, and a missing key cannot match, which is correct behaviour and also how a subscriber goes quiet after a producer renames an attribute. Filter on fields the producer always sets, or use body scope and a field that is always present."},
+  {'q': "What is different about SMS and mobile push as SNS protocols?", 'a': "They carry their own operational rules. SMS costs per message by country, has an origination identity, can be dropped by carrier filtering with no error, and must respect opt-outs. Push needs a platform application and one endpoint per device token, and endpoints have to be pruned when tokens expire. Neither is a plain fan-out target."},
+  {'q': "How do you know an SNS topic is delivering?", 'a': "Turn on delivery status logging per protocol with a role that can write to CloudWatch Logs, then alarm on the ratio of published to delivered and on the failure and dead letter counters. The topic's own error metrics stay at zero while deliveries fail, so they cannot answer this question."},
+  {'q': "How do you let another account publish to your topic?", 'a': "A topic policy statement allowing that account's specific role to sns:Publish on the topic ARN, and on their side the subscription and any queue policy. If the topic uses a KMS key, both sides also need a grant on the key, which is the step that usually breaks a cross-account setup. Allow one role, never the whole account."},
+  {'q': "When is EventBridge the better choice than SNS?", 'a': "When the routing rule should live with the consumer rather than the publisher, so a new consumer is a new rule and no producer change, and when you want content based matching, an archive with replay, or partner event sources. SNS wins for plain fan-out to a known set of subscribers and for SMS and push, which only SNS has."}
+  ],
  'practice': [
   {'task': 'Design the fan-out for order events reaching billing, analytics, an ops alert and a partner.',
    'good': 'One topic, a queue per consumer that must not lose events, filter policies so the ops alert only sees failures and the partner only sees large orders, raw message delivery on the queues, a dead letter queue and alarm per subscription, and the routing fields published as attributes. The producer publishes once and knows nothing about any of it.'},
