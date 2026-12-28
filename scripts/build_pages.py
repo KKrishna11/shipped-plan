@@ -176,19 +176,27 @@ def main():
     with open(os.path.join(ROOT, "data", "deep.js"), "w", encoding="utf-8") as f:
         f.write("window.DEEP = " + deep_blob + ";\n")
 
-    # cache-bust the shell assets whenever they change, so a returning visitor
-    # never runs yesterday's router against today's data
-    import hashlib
+    # cache-bust the shell assets with the commit that produced this deploy plus a
+    # hash of the asset bytes: the commit gives every deploy its own URL, and the
+    # hash covers a scheduled rebuild that changes the data with no new commit
+    import hashlib, subprocess
+    sha = (os.environ.get("GITHUB_SHA") or "").strip()
+    if not sha:
+        try:
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                          text=True, stderr=subprocess.DEVNULL).strip()
+        except Exception:
+            sha = ""
     h = hashlib.sha1()
     for asset in ("app.js", "app.css", "data/deep.js", "data/skills.js"):
         with open(os.path.join(ROOT, asset), "rb") as f:
             h.update(f.read())
-    ver = h.hexdigest()[:8]
+    ver = (sha[:8] + "-" if sha else "") + h.hexdigest()[:8]
     idx = os.path.join(ROOT, "index.html")
     with open(idx, encoding="utf-8") as f:
         html_idx = f.read()
-    html_idx = re.sub(r'(app\.(?:js|css))\?v=[0-9a-z]*', r'\1?v=' + ver, html_idx)
-    html_idx = re.sub(r'(data/(?:deep|skills)\.js)(\?v=[0-9a-z]*)?', r'\1?v=' + ver, html_idx)
+    html_idx = re.sub(r'(app\.(?:js|css))\?v=[0-9a-z-]*', r'\1?v=' + ver, html_idx)
+    html_idx = re.sub(r'(data/(?:deep|skills)\.js)(\?v=[0-9a-z-]*)?', r'\1?v=' + ver, html_idx)
     with open(idx, "w", encoding="utf-8") as f:
         f.write(html_idx)
     SHELL_V = (SHELL.replace('app.css"', 'app.css?v=' + ver + '"').replace('app.js"', 'app.js?v=' + ver + '"')
