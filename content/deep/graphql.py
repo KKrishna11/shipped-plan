@@ -141,16 +141,309 @@ Order: {
     {
       'name': 'Cost limits, depth limits, and persisted queries',
       'body': r"""A public graph is a denial-of-service surface by design: one small document can request a million nodes through nested lists. Defend in layers. First, bound the request: reject a document deeper than a fixed depth, reject one that expands to more than a cost budget, and cap the number of aliases and the size of the raw body. Second, bound the execution: per-field timeouts, a per-request query budget in the database, and connection caps on every list. Third, stop arbitrary documents entirely where you can: persisted queries send a hash of a document registered at build time, so production accepts only known documents, and automatic persisted queries (APQ) let a client send a hash first and the full text only on a miss. Add rate limiting by cost rather than by request count, since one expensive query is worth a hundred cheap ones. Log the operation name, the cost, and the resolved field count per request, or you will not know which client is expensive.""",
-      'code': r"""# reject before execution
+      'code': '''# reject before execution
 depth 12 > max 8            -> 400 QUERY_TOO_DEEP
 estimated cost 4200 > 1000  -> 400 QUERY_TOO_COMPLEX
 aliases 300 > max 50        -> 400 TOO_MANY_ALIASES
 
-# persisted query in production
-POST /graphql {"extensions":{"persistedQuery":{"version":1,"sha256Hash":"9f2c..."}}}
--> 200 with the cached document, or 404 PERSISTED_QUERY_NOT_FOUND""",
+# persisted query in production: the client sends a hash, never the document
+POST /graphql
+{"extensions":{"persistedQuery":{"version":1,
+  "sha256Hash":"9f2c1d4e6b8a0c3f5e7d9b1a2c4e6f80a1b3c5d7e9f0a2b4c6d8e0f1a3b5c7d9"}}}
+
+-> 200 with the stored document, or
+-> 404 PERSISTED_QUERY_NOT_FOUND when the hash was never registered''',
       'lang': 'json',
     },
+        {'name': 'Schema first or code first, and where the contract lives',
+         'body': 'A GraphQL server is two files worth of idea: a schema and a map of resolvers keyed by type and field. The schema can be written in SDL and loaded at startup, or built by decorators and classes and printed out afterwards, and the choice matters for one reason: in schema-first the SDL is reviewable in a pull request and diffable as a contract, while code-first keeps types and resolvers in one place but makes the contract a generated artifact. Either way the server should validate the schema at boot, fail if a field has no resolver and no default, and serve introspection from the same schema object so tooling cannot drift. The mistake is a schema assembled from strings at request time, which makes startup fast and every request slower.',
+         'code': '''// schema/schema.graphql
+// type Query {
+//   order(id: ID!): Order
+//   orders(first: Int = 20, after: String): OrderConnection!
+// }
+// type Order { id: ID!  total: Money!  status: OrderStatus!  customer: Customer! }
+
+const { readFileSync } = require("node:fs");
+const { buildSchema } = require("graphql");
+const { makeExecutableSchema } = require("@graphql-tools/schema");
+
+const typeDefs = readFileSync("./schema/schema.graphql", "utf8");
+
+const resolvers = {
+  Query: {
+    order: (_parent, { id }, ctx) => ctx.repo.orderById(id, ctx.user),
+    orders: (_parent, { first, after }, ctx) => ctx.repo.pageOrders({ first, after }, ctx.user),
+  },
+  Order: {
+    customer: (order, _args, ctx) => ctx.loaders.customer.load(order.customerId),
+  },
+};
+
+// makeExecutableSchema validates at boot: an unknown type, a field with no
+// resolver and no default, or an argument mismatch throws here, not in production
+const schema = makeExecutableSchema({ typeDefs, resolvers });
+
+module.exports = { schema };''', 'lang': 'js'},
+        {'name': 'Interfaces and unions: one field, several shapes',
+         'body': 'An interface declares fields every implementation must have, and a union is a set of types with nothing shared. Both are how a graph returns a heterogeneous list without a giant optional-everything type. The client asks for the shared fields directly and the concrete fields through an inline fragment, and `__typename` is what tells it which fragment applies. The server side has one requirement people forget: an abstract type needs a way to decide the concrete type, either a `__resolveType` or a `__typename` on the returned object, and a wrong answer produces a validation error at runtime rather than a compile error. Use an interface when the shapes share a contract a screen relies on, and a union when the only thing they share is being in the same list.',
+         'code': '''// interface Node { id: ID! }
+// type Order implements Node { id: ID!  total: Money!  status: OrderStatus! }
+// type Refund implements Node { id: ID!  amount: Money!  reason: String! }
+// union Activity = Order | Refund
+// type Query { activity(first: Int = 20): [Activity!]! }
+
+const resolvers = {
+  Node: {
+    __resolveType(obj) {
+      if (obj.status !== undefined) return "Order";
+      if (obj.reason !== undefined) return "Refund";
+      return null;                       // a null here is a runtime error, not a compile one
+    },
+  },
+  Activity: {
+    __resolveType(obj) {
+      return obj.status !== undefined ? "Order" : "Refund";
+    },
+  },
+};
+
+// the client selects shared fields directly and concrete ones in a fragment:
+//
+// query Feed {
+//   activity(first: 10) {
+//     __typename
+//     ... on Order  { id total status }
+//     ... on Refund { id amount reason }
+//   }
+// }''', 'lang': 'js'},
+        {'name': 'Errors: a 200 with half an answer',
+         'body': 'GraphQL answers with `data` and `errors` in the same response, and either can be present without the other. A thrown error in one field nulls that field, propagates to the nearest nullable parent, and appears in `errors` with a `path` naming the field that failed, while the rest of the response is still delivered. That is why an HTTP status of 200 tells you nothing: the transport worked and the query partly did not. So put a machine-readable code in `extensions.code`, keep the internal message out of production, and log the full error against the request id. Anything the client is expected to render, such as a declined card, belongs in the payload type instead, because a client cannot branch on a prose message.',
+         'code': '''const { GraphQLError } = require("graphql");
+
+const resolvers = {
+  Query: {
+    order: async (_parent, { id }, ctx) => {
+      const order = await ctx.repo.orderById(id, ctx.user);
+      if (!order) {
+        throw new GraphQLError("Order not found", {
+          extensions: { code: "NOT_FOUND", requestId: ctx.requestId },
+        });
+      }
+      return order;
+    },
+    orders: async (_parent, args, ctx) => {
+      try {
+        return await ctx.repo.pageOrders(args, ctx.user);
+      } catch (err) {
+        ctx.log.error({ err, requestId: ctx.requestId }, "orders failed");
+        throw new GraphQLError("Upstream unavailable", {
+          extensions: { code: "UNAVAILABLE", requestId: ctx.requestId },
+        });
+      }
+    },
+  },
+};
+
+// response shape for one failing field, everything else intact:
+// {
+//   "data": { "order": null, "orders": { "edges": [] } },
+//   "errors": [{ "message": "Order not found", "path": ["order"],
+//                "extensions": { "code": "NOT_FOUND", "requestId": "8f2c" } }]
+// }''', 'lang': 'js'},
+        {'name': 'Caching a graph, where every request is the same URL',
+         'body': 'GraphQL breaks the usual HTTP caching story because every query is a POST to one path. There are three layers to recover it. On the wire, send a persisted document id with GET so a CDN can cache by URL, and set `Cache-Control` from the operation rather than the route. On the server, cache resolved entities by id and permission scope, not by query text, because two clients asking for the same order with different fields should share the row and not the response. On the client, a normalised cache keyed by `__typename` plus `id` means a mutation can update every place that object appears without a refetch, which is the feature that sells GraphQL in the first place. What you must not cache is anything whose answer depends on the viewer.',
+         'code': '''// persisted document: the client sends a hash, the CDN sees a stable GET URL
+// GET /graphql?id=8c1f2a&variables=%7B%7D
+const persisted = {
+  "8c1f2a": "query OrderList { orders(first: 20) { edges { node { id total } } } }",
+};
+
+app.get("/graphql", async (req, res) => {
+  const source = persisted[req.query.id];
+  if (!source) {
+    res.status(404).json({ errors: [{ message: "unknown document" }] });
+    return;
+  }
+  const result = await graphql({
+    schema,
+    source,
+    contextValue: { user: await userFromToken(req), requestId: req.id },
+  });
+  res.set("cache-control", "public, max-age=60, stale-while-revalidate=300");
+  res.json(result);
+});
+
+// per-entity cache: keyed by id and scope, not by query text
+async function orderById(id, user) {
+  const key = "order:" + id + ":u" + user.accountId;
+  const hit = await redis.get(key);
+  if (hit) return JSON.parse(hit);
+  const row = await db.orderById(id, user.accountId);
+  if (row) await redis.set(key, JSON.stringify(row), "EX", 30);
+  return row;
+}''', 'lang': 'js'},
+        {'name': 'Subscriptions: the third operation type',
+         'body': "A subscription is a long-lived operation: the client sends a document once, the server validates it against the schema like any other, then keeps pushing new results as events arrive, each one shaped by the selection set. The transport is not part of the spec, and in practice it is a WebSocket carrying a small protocol for start, stop and error frames. The server side is an async iterator per subscription, fed by a pub/sub topic, and the resolver's `subscribe` function returns it. The scaling problem is the same as any socket: events published in one process never reach subscribers in another, so the topic belongs in Redis or a message broker and every instance subscribes. Backpressure matters too, since a slow client must not grow an unbounded queue.",
+         'code': '''const { PubSub } = require("graphql-subscriptions");
+const pubsub = new PubSub();          // in production: a Redis-backed pub/sub
+
+const typeDefs = /* GraphQL */ `
+  type Subscription {
+    orderStatusChanged(orderId: ID!): Order!
+  }
+`;
+
+const resolvers = {
+  Subscription: {
+    orderStatusChanged: {
+      subscribe: (_parent, { orderId }, ctx) => {
+        if (!ctx.user.canRead(orderId)) throw new Error("forbidden");
+        return pubsub.asyncIterator("order:" + orderId);
+      },
+      // the event payload is the parent for the selection set
+      resolve: (payload) => payload.order,
+    },
+  },
+};
+
+// wherever the status changes, in the same process or another one:
+async function onStatusChange(order) {
+  await pubsub.publish("order:" + order.id, { order });
+}
+
+// over a WebSocket, each start frame runs the subscribe function once and
+// each yielded value is executed against the client's selection set.''', 'lang': 'js'},
+        {'name': 'Custom directives are compile-time sugar, not a security model',
+         'body': 'A schema directive annotates the SDL, and a transform reads those annotations when the schema is built, wrapping or replacing resolvers. That makes `@auth(requires: ADMIN)` and `@lowercase` pleasant to read, because the rule sits next to the field it protects. The trap is believing the annotation enforces anything by itself: a directive with no transform is a comment, and a transform that wraps the resolver still runs per field, so a list of ten thousand rows checks ten thousand times. Use a directive when the rule is uniform and declarative, keep the authoritative check in the resolver for anything that depends on the row, and test the transformed schema rather than the directive definition. Also remember that directives in the document and directives in the schema are different mechanisms that share syntax.',
+         'code': '''const { mapSchema, getDirective, MapperKind } = require("@graphql-tools/utils");
+const { defaultFieldResolver } = require("graphql");
+
+function authDirective(rolesByField) {
+  return {
+    authDirectiveTypeDefs: "directive @auth(requires: Role!) on FIELD_DEFINITION",
+    authDirectiveTransformer(schema) {
+      return mapSchema(schema, {
+        [MapperKind.OBJECT_FIELD]: (fieldConfig) => {
+          const directive = getDirective(schema, fieldConfig, "auth")?.[0];
+          if (!directive) return fieldConfig;
+          const required = directive.requires;
+          const original = fieldConfig.resolve || defaultFieldResolver;
+          fieldConfig.resolve = async (parent, args, ctx, info) => {
+            if (!ctx.user || !ctx.user.roles.includes(required)) {
+              throw new Error("FORBIDDEN");
+            }
+            return original(parent, args, ctx, info);
+          };
+          return fieldConfig;
+        },
+      });
+    },
+  };
+}
+
+// schema: type Query { revenue: Money! @auth(requires: ADMIN) }
+// the check still runs per field per row, so keep the row-level rule in the resolver''', 'lang': 'js'},
+        {'name': 'Evolving the schema without versioning it',
+         'body': 'GraphQL has no URL version, so every change is a change to a shared contract. The safe moves are additive: a new field, a new optional argument, a new enum value the client can ignore. The unsafe ones are removing a field, tightening nullability, renaming, or changing the meaning of an existing value, and they need a deprecation cycle: mark it `@deprecated(reason: "use totalGross")`, watch field usage telemetry until it drops to zero, then remove it. The telemetry is the part teams skip, and it is the only thing that turns a guess into a date. Detect breaking changes with a schema diff in CI against the last deployed schema, and treat a client that sends an unknown field as an error you already fixed rather than something to tolerate.',
+         'code': '''# 1. additive first: nothing breaks, the client can adopt on its own schedule
+type Order {
+  total: Money! @deprecated(reason: "Use totalGross and totalTax; removed 2027-03-01")
+  totalGross: Money!
+  totalTax: Money!
+}
+
+# 2. measure usage per field, per client, before removing anything
+# select operation, field, count(*) from graphql_field_usage
+#  where field = 'Order.total' and day > now() - interval '30 days'
+#  group by 1, 2 order by 3 desc;
+
+# 3. gate the diff in CI: this fails on a removal or a nullability change
+npx graphql-inspector diff schema.previous.graphql schema.graphql
+
+# 4. remove only when the count is zero for a full release cycle''', 'lang': 'bash'},
+        {'name': 'Federation: one graph, several services, one gateway',
+         'body': 'Federation splits a schema across teams while presenting one graph to clients. Each service owns a subgraph with its own types, and a type that another service needs is marked as an entity with a key, so the gateway can ask any subgraph for that entity by key. A client query that crosses subgraphs becomes a query plan: fetch the orders, take the customer ids, then call the customer subgraph once with those keys. That is DataLoader at the infrastructure level, and it has the same failure shape, so per-entity batching and per-service timeouts are not optional. Federation is worth its cost above about three teams. Below that it is a distributed system you built to avoid a conversation, and a single schema you can run locally is easier to reason about.',
+         'code': '''// orders subgraph: owns Order, references Customer by key
+const { buildSubgraphSchema } = require("@apollo/subgraph");
+const { gql } = require("graphql-tag");
+
+const typeDefs = gql`
+  type Order @key(fields: "id") {
+    id: ID!
+    total: Money!
+    customer: Customer!
+  }
+  extend type Customer @key(fields: "id") {
+    id: ID! @external
+    orders: [Order!]!
+  }
+  type Query { order(id: ID!): Order }
+`;
+
+const resolvers = {
+  Order: {
+    customer: (order) => ({ __typename: "Customer", id: order.customerId }),
+  },
+  Customer: {
+    orders: (customer, _args, ctx) => ctx.repo.ordersForCustomer(customer.id),
+  },
+};
+
+const schema = buildSubgraphSchema([{ typeDefs, resolvers }]);
+
+// the gateway turns { orders { customer { name } } } into a plan:
+//   orders subgraph -> orders with customerId
+//   customers subgraph -> _entities(representations: [{id}]) for the batch''', 'lang': 'js'},
+        {'name': 'Aliases and request batching multiply cost per request',
+         'body': 'An alias renames a field in the response, which is how one document asks for the same field with different arguments: `cheap: orders(first: 5)` and `expensive: orders(first: 500)`. That is useful, and it is also the cheapest way to turn one HTTP request into fifty queries, so a cost limit that counts requests rather than expanded fields is not a limit at all. Request batching, where a client posts an array of operations in one body, has the same property. Count aliases, count expanded fields, and set a ceiling on both; if you need batching for latency, do it through persisted documents where the set is known in advance. Log the alias count per request next to the operation name, or the one expensive client will look like everyone else in the metrics.',
+         'code': '''const { visit } = require("graphql");
+
+const document = /* GraphQL */ `
+  query Dashboard {
+    recent: orders(first: 5, orderBy: CREATED_AT_DESC) { edges { node { id total } } }
+    biggest: orders(first: 500, orderBy: TOTAL_DESC)   { edges { node { id total } } }
+  }
+`;
+
+// cost analysis that counts what the executor will actually do
+function costOf(document, schema, variables) {
+  let fields = 0;
+  let aliases = 0;
+  const seen = new Map();
+
+  visit(document, {
+    Field(node) {
+      const name = node.alias ? node.alias.value : node.name.value;
+      if (seen.has(name)) aliases += 1;
+      seen.set(name, true);
+      fields += 1;
+    },
+  });
+
+  const budget = 10_000;
+  return {
+    fields,
+    aliases,
+    ok: fields <= budget && aliases <= 20,
+    // variables are not counted, so cap page sizes in the schema instead
+    note: "a first: 500 inside an alias is 500 nodes, not one field",
+  };
+}''', 'lang': 'js'},
+        {'name': 'Introspection, the playground, and what production should expose',
+         'body': 'Introspection is a query against the schema itself, and it is what makes autocomplete, generated clients and the explorer possible. It is also a complete map of your API for anyone who can reach it. The usual advice to disable it in production is half right: disabling it stops casual discovery and breaks every tool that validates documents at runtime, so decide by audience. A public graph can keep introspection on and rely on cost limits, since the schema is not the secret. An internal graph behind auth can leave it on. What should be off is the interactive playground on a public origin, and what should exist either way is a schema registry or a checked-in SDL, so the schema has an owner and a diff.',
+         'code': '''// introspection off in production, and the explorer off with it
+const server = new ApolloServer({
+  schema,
+  introspection: process.env.NODE_ENV !== "production",
+  plugins: [process.env.NODE_ENV === "production" ? ApolloServerPluginLandingPageDisabled() : {}],
+});
+
+// the better answer: keep the schema published instead of secret
+// npx rover graph publish orders@current --schema ./schema.graphql
+//
+// and gate any public schema behind cost limits, which is what actually
+// protects the endpoint. introspection only tells an attacker the shape.''', 'lang': 'js'},
   ],
   'worked': [
     {
@@ -245,17 +538,43 @@ POST /graphql {"extensions":{"persistedQuery":{"version":1,"sha256Hash":"9f2c...
         },
         {
           'text': 'Add an idempotency key to the input and a unique constraint scoped to the customer.',
-          'code': 'input PlaceOrderInput { idempotencyKey: String! ... }',
+          'code': '''input PlaceOrderInput {
+  idempotencyKey: String!
+  customerId: ID!
+  lines: [OrderLineInput!]!
+  couponCode: String
+}
+
+input OrderLineInput {
+  sku: String!
+  qty: Int!
+}
+
+type PlaceOrderPayload {
+  order: Order
+  userErrors: [UserError!]!
+}''',
           'lang': 'graphql',
         },
         {
           'text': 'Claim the key and create the order in one transaction, returning the existing order when the key is already used.',
-          'code': 'INSERT ... ON CONFLICT (customer_id, idempotency_key) DO NOTHING RETURNING id',
+          'code': '''INSERT INTO orders (customer_id, idempotency_key, total_cents, status)
+VALUES ($1, $2, $3, 'pending')
+ON CONFLICT (customer_id, idempotency_key) DO NOTHING
+RETURNING id, total_cents, status;
+
+-- no row returned means the key was already used: read the existing order
+SELECT id, total_cents, status FROM orders
+ WHERE customer_id = $1 AND idempotency_key = $2;''',
           'lang': 'sql',
         },
         {
           'text': 'Return the duplicate as a payload userError rather than a thrown error, so the client can render it.',
-          'code': 'userErrors: [{ field: "idempotencyKey", code: "ALREADY_PLACED", message: "..." }]',
+          'code': '''userErrors: [{
+  field: "idempotencyKey",
+  code: "ALREADY_PLACED",
+  message: "This order was already placed, here is the original"
+}]''',
           'lang': 'graphql',
         },
       ],
@@ -335,6 +654,26 @@ POST /graphql {"extensions":{"persistedQuery":{"version":1,"sha256Hash":"9f2c...
       'q': 'When would you choose REST over GraphQL for a new API?',
       'a': 'When the clients are few and their needs are similar, when responses are large binaries or streams, when HTTP caching at the edge matters, or when the team cannot yet invest in cost limits, batching, and per-field authorization. GraphQL pays off with many differing clients and a rich object graph; it costs a query planner you have to operate.',
     },
+        {'q': 'Where does the schema live in your service, and what happens if a field has no resolver?',
+         'a': 'In a schema built once at startup, from SDL or from code, then validated. A field with no explicit resolver uses the default resolver, which reads a property of the same name from the parent, so it works until the data does not have that property and returns null. If the field is non-null, that null propagates to the nearest nullable parent. Boot-time validation catches the missing type or argument errors; a missing property is a runtime null.'},
+        {'q': 'How does the server decide which concrete type an interface field returned?',
+         'a': 'Through `__resolveType` for the abstract type, or a `__typename` property on the object it returned. If neither exists, the executor cannot satisfy the inline fragments and the field errors at runtime. That is why an interface that is resolved from a plain database row needs either an explicit typename or a resolver that maps the row to a type name.'},
+        {'q': 'Your GraphQL endpoint returns 200 with a null field. How does a client tell a missing record from a failed lookup?',
+         'a': 'From the `errors` array. A failed resolver adds an entry with a `path` pointing at the field and, if you set it, `extensions.code` saying `NOT_FOUND` or `UNAVAILABLE`. A genuinely missing record should either return null with no error, or be modelled as a payload field. The client branches on the code, never on the message text.'},
+        {'q': 'How do you cache a GraphQL API when every query is a POST to the same URL?',
+         'a': 'Three layers. Persisted documents plus GET give a stable URL a CDN can cache. Server-side entity caches keyed by id and permission scope avoid re-reading rows regardless of which fields were asked for. A client-side normalised cache keyed by typename and id lets a mutation update every view of that object. Response-level caching by query text is the layer that usually is not worth it.'},
+        {'q': 'What does a subscription actually do on the server, and what breaks when you run four instances?',
+         'a': "The client starts an operation over a WebSocket, the subscribe function returns an async iterator per subscriber, and each yielded event is executed against that client's selection set. With four instances, an event published in one process only reaches its own subscribers, so the topic has to live in a shared broker every instance subscribes to. The socket itself must also survive reconnects, which needs a resume strategy or the client misses events."},
+        {'q': 'A colleague adds @auth(requires: ADMIN) to a field and says it is secured. What do you check?',
+         'a': "That a schema transform actually wraps the resolver for that directive, because the annotation alone enforces nothing. Then whether the check is per row as well as per field: a field-level check does not stop one user reading another user's order if the resolver queries by an id from the arguments. Then the cost, since it runs per field and per row."},
+        {'q': 'How do you remove a field from a GraphQL schema without breaking clients?',
+         'a': 'Add the replacement, mark the old field deprecated with a reason and a date, and measure usage per field per client until it is zero for a release cycle. Then remove it, with a schema diff in CI so a removal cannot land by accident. There is no version to bump, so the deprecation window is the whole migration.'},
+        {'q': 'Two teams each own part of the graph. When is federation the right answer and when is it a distributed monolith?',
+         'a': 'Federation earns its cost when several teams genuinely own their data and a client needs to traverse across those boundaries in one query, because the gateway turns that into batched entity fetches. With one or two services it is extra moving parts: a query planner to debug, cross-service latency, and a local development story that needs the gateway. Start with one schema and split when ownership, not size, forces it.'},
+        {'q': "One client's requests are 20x more expensive than everyone else's, but the request rate looks normal. How do you find it?",
+         'a': 'By measuring cost, not requests: alias count, expanded field count, and rows read per operation, logged with the operation name and client id. A document with fifty aliases or a page size of 500 is one request and hundreds of nodes. Then enforce a budget on those numbers and cap page sizes in the schema.'},
+        {'q': 'Should introspection be disabled in production?',
+         'a': 'Only if the schema itself is the secret, and usually it is not. Disabling it breaks runtime document validation and generated clients. What actually protects a public endpoint is a cost budget, depth limit and rate limiting by cost. The interactive explorer on a public origin is the thing worth turning off.'},
   ],
   'practice': [
     {
