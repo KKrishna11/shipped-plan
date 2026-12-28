@@ -15,70 +15,7 @@ PAGE = {
   'before': 'Before route handlers, the same job was done by API routes under pages/api, or by a separate Express service. Both still exist in older projects. The App Router version uses the standard Request and Response objects, so the code you write is closer to the web platform and easier to move.',
   'aside': 'The trade: colocating the API with the app removes a deployment and a CORS problem, and it also means one deploy changes both the pages and the public contract at once.',
  },
- 'concepts': [
-  {'name': 'Route handlers: the HTTP surface of an app router project',
-   'body': 'A route file exports a function per method. Next.js passes a Request and a context whose params is a Promise in current versions, and whatever Response you return is what the client gets. A GET is cached unless something in it makes it dynamic, which for an endpoint that returns per user data is a bug waiting to happen: mark it dynamic or set no-store. The methods you do not export return 405 automatically, which is the correct default. Keep the handler thin: parse, authorize, delegate, respond.',
-   'lang': 'ts',
-   'code': """// app/api/orders/[id]/route.ts
-import { NextResponse } from "next/server";
-
-export async function GET(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  const { id } = await params;                       // params is a Promise
-  const session = await getSession(request);          // see the auth concept
-  if (!session) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
-
-  const order = await db.order.findFirst({ where: { id, userId: session.userId } });
-  if (!order) return NextResponse.json({ error: "not_found" }, { status: 404 });
-
-  return NextResponse.json(order, {
-    headers: { "cache-control": "private, no-store" },  // per user data, never cached
-  });
-}
-
-export async function DELETE(request: Request, { params }: { params: Promise<{ id: string }> }) {
-  const { id } = await params;
-  await cancelOrder(id);
-  return new Response(null, { status: 204 });
-}
-// no POST export means POST returns 405 automatically, which is right""",
-  },
-  {'name': 'Reading a request: params, query, body and size limits',
-   'body': 'Everything the caller sends is untrusted: the path, the query string, the headers and the body. request.json() throws on malformed JSON, so it belongs inside a try block that returns 400 rather than a 500. There is no body size limit by default, so a 200MB POST is parsed into memory unless you check content-length first or stream it. Query parameters arrive as strings, so page and limit are strings until you convert them and reject the ones that are not numbers. A handler that assumes any of this is correct will be the one that falls over first.',
-   'lang': 'ts',
-   'code': """export async function POST(request: Request) {
-  const len = Number(request.headers.get("content-length") ?? 0);
-  if (len > 100_000) {
-    return Response.json({ error: "payload_too_large" }, { status: 413 });
-  }
-
-  let body: unknown;
-  try {
-    body = await request.json();
-  } catch {
-    return Response.json({ error: "invalid_json" }, { status: 400 });
-  }
-
-  const url = new URL(request.url);
-  const page = Number(url.searchParams.get("page") ?? "1");
-  const limit = Number(url.searchParams.get("limit") ?? "20");
-  if (!Number.isInteger(page) || page < 1 || limit < 1 || limit > 100) {
-    return Response.json({ error: "invalid_pagination" }, { status: 400 });
-  }
-
-  return Response.json({ ok: true, page, limit });
-}
-
-// streaming a large upload instead of buffering it
-export async function PUT(request: Request) {
-  if (!request.body) return new Response(null, { status: 400 });
-  await pipeline(Readable.fromWeb(request.body as any), createWriteStream(tmp));
-  return new Response(null, { status: 204 });
-}""",
-  },
- ],
+ 'concepts': [],
 }
 
 PAGE['concepts'] += [
@@ -229,7 +166,7 @@ export async function POST(request: Request) {
       headers: { "retry-after": "60", "x-ratelimit-remaining": "0" },
     });
   }
-  // ... login
+  // login: set the cookie, then redirect
   return Response.json({ ok: true }, { headers: { "x-ratelimit-remaining": String(remaining) } });
 }""",
   },
@@ -429,7 +366,7 @@ return Response.json(toV1(order));"""},
   'context': 'A dashboard exposed an unauthenticated summary endpoint because it only returned aggregate numbers. At 9am a customer script called it every 200ms, the aggregate query ran for two seconds each time, and the connection pool was gone within minutes.',
   'flow': [
    {'step': 'An expensive query was reachable without a key, so one script could consume every connection.',
-    'code': """const rows = await db.$queryRaw`SELECT ... FROM orders GROUP BY day`;   // 2s"""},
+    'code': """const rows = await db.$queryRaw`SELECT date_trunc('day', placed_at) AS day, count(*) FROM orders GROUP BY day`;   // 2s"""},
    {'step': 'Nothing counted requests, so the pattern was invisible until the pool was exhausted.',
     'code': """// no limiter, no metric, no cache"""},
    {'step': 'The fix was three layers: authenticate, cache for a minute, and limit per key.',
@@ -464,7 +401,7 @@ PROJECTS = [
     'code': """await db.job.create({ data: { kind: "payment", payload: event.data } });
 return Response.json({ received: true });"""},
    {'text': 'Prove it: three deliveries, one effect, and a tampered signature rejected.',
-    'code': """curl -X POST ... -d @event.json   # x3 -> 1 job row, 3 x 200"""}],
+    'code': """curl -X POST https://api.example.com/api/webhooks/stripe -H 'stripe-signature: t=...,v1=...' -d @event.json   # x3 -> 1 job row, 3 x 200"""}],
   'done': ['One effect from three deliveries.', 'A 400 for a tampered signature with no database write.', 'A response under 100ms measured with curl.', 'A job row the worker picks up, so the work survives a restart.'],
   'learn': 'A webhook is at least once by design, so the handler has to be idempotent by design.'},
  {'title': 'An idempotent payments endpoint with a rate limit',
@@ -490,7 +427,7 @@ return Response.json({ received: true });"""},
    {'text': 'Separate the domain model from the response type, and map explicitly.',
     'code': """return Response.json(toV1Order(order));"""},
    {'text': 'Generate the OpenAPI document from the same schemas you validate with.',
-    'code': """registry.registerPath({ method: "get", path: "/api/v1/orders/{id}", responses: { 200: ... } });"""},
+    'code': """registry.registerPath({ method: "get", path: "/api/v1/orders/{id}", responses: { 200: { description: "the order", content: { "application/json": { schema: OrderSchema } } } } });"""},
    {'text': 'Snapshot every response in a test, so a field rename fails CI.',
     'code': """expect(res).toMatchSnapshot();"""},
    {'text': 'Add one breaking change behind v2 and show v1 still works.',
@@ -540,7 +477,7 @@ VIDEOS = {
 DIAGRAMS = {"concept": {
   'Route handlers: the HTTP surface of an app router project': {
     'svg': chain([
-      {'t': 'Request hits the URL', 's': 'matched to app/api/.../route.ts', 'f': 'fails here: a typo in the folder means a 404 nobody notices until a partner calls'},
+      {'t': 'Request hits the URL', 's': 'matched to app/api/orders/route.ts', 'f': 'fails here: a typo in the folder means a 404 nobody notices until a partner calls'},
       {'t': 'Method dispatch', 's': 'GET, POST and friends by export name', 'f': 'fails here: no export for that method returns 405, which is correct and often unexpected'},
       {'t': 'Handler runs', 's': 'parse, authorize, delegate', 'f': 'fails here: the body is parsed before the session is checked, so unauthenticated work happens'},
       {'t': 'Response returned', 's': 'status, headers, body', 'f': 'fails here: per user data returned with a cacheable header'},
@@ -571,3 +508,712 @@ DIAGRAMS = {"concept": {
       ('Enqueue and return 200', 'ends the delivery quickly', 'a 2xx, and a job waiting', 'doing the work inline makes the response slow, the provider retries, and the retry multiplies the work you were already too slow to finish')),
   },
 }}
+C = []
+
+C.append({
+ "name": "Route handlers: the HTTP surface of an app router",
+ "lang": "ts",
+ "body": "A route handler is a function exported per HTTP method from a file whose path is the URL, and it is the place where the framework stops being a framework and you are writing HTTP. The file lives under app, the folder names are the segments, a folder in brackets is a dynamic segment, and a folder in parentheses is a group that does not appear in the URL, which is how you organise code without changing addresses. The handler receives a Request and returns a Response, so anything the platform offers for those two objects works, and the framework's own helpers are conveniences on top. Then the parts that are decisions rather than syntax: the runtime, because edge and node have different APIs; the caching behaviour, because a GET handler is cached by default in some versions and a fetch inside it carries its own cache policy; and the fact that a handler is stateless between requests, so anything that has to survive belongs in a database or a cache rather than a module level variable. Route handlers are for the endpoints a client outside the app calls: webhooks, mobile clients, third parties, and the odd server side integration. The mistake people make is building every endpoint as a route handler when the app's own pages can call a server action or read the data directly in a server component, which adds a network hop and a serialisation boundary for nothing.",
+ "code": """// app/api/orders/[id]/route.ts
+import { NextRequest, NextResponse } from "next/server";
+
+type Params = { params: Promise<{ id: string }> };
+
+export async function GET(request: NextRequest, { params }: Params) {
+  const { id } = await params;
+  const order = await findOrder(id);
+  if (!order) {
+    return NextResponse.json({ error: "not_found" }, { status: 404 });
+  }
+  return NextResponse.json(order, {
+    headers: { "cache-control": "private, max-age=0, must-revalidate" },
+  });
+}
+
+export async function PATCH(request: NextRequest, { params }: Params) {
+  const { id } = await params;
+  const body = await request.json();
+  const updated = await updateOrder(id, body);
+  return NextResponse.json(updated, { status: 200 });
+}
+
+export async function DELETE(_request: NextRequest, { params }: Params) {
+  const { id } = await params;
+  const deleted = await deleteOrder(id);
+  return deleted
+    ? new Response(null, { status: 204 })
+    : NextResponse.json({ error: "not_found" }, { status: 404 });
+}
+
+// a folder in parentheses is a group: app/(internal)/api/health/route.ts serves /api/health
+export async function HEAD() {
+  return new Response(null, { status: 200 });
+}
+
+async function findOrder(id: string) {
+  return id === "o-1" ? { id, totalCents: 4200 } : null;
+}
+async function updateOrder(id: string, body: unknown) {
+  return { id, body };
+}
+async function deleteOrder(id: string) {
+  return id === "o-1";
+}""",
+})
+
+C.append({
+ "name": "Reading a request: params, query, body and size",
+ "lang": "ts",
+ "body": "Everything a route handler receives is untrusted, and the four places it comes from each need their own treatment. The path params are already decoded by the framework, but they are still strings, so an id that should be a uuid has to be validated rather than passed to the database. The query string is a URLSearchParams, so a repeated key is an array, a missing key is null, and everything is a string, which is why a page parameter arrives as the text twenty and has to be parsed with a bound rather than trusted. The body has to be read as a stream, so the size limit is a platform setting rather than something you check after reading a hundred megabytes into memory, and the content type decides whether it is JSON, form data or a file. The headers are where authentication, content negotiation and idempotency live, and header names are case insensitive while the lookup in the Request object is not, which is why you always use the get method rather than indexing the object. Then the client's address, which behind a proxy is in a forwarded header that a client can also set, so it is only trustworthy when your own proxy overwrites it. The mistake people make is parsing the body in a route handler that only needs one query parameter, which reads the whole payload before it can reject the request.",
+ "code": """// app/api/orders/route.ts
+import { NextRequest, NextResponse } from "next/server";
+
+export async function GET(request: NextRequest) {
+  const search = request.nextUrl.searchParams;
+  const rawPage = search.get("page") ?? "1";
+  const page = Number.parseInt(rawPage, 10);
+  if (!Number.isInteger(page) || page < 1 || page > 1000) {
+    return NextResponse.json({ error: "invalid_page" }, { status: 400 });
+  }
+
+  const statuses = search.getAll("status");        // repeated key becomes an array
+  const cursor = search.get("cursor");             // absent is null
+
+  const idempotencyKey = request.headers.get("idempotency-key");
+  const contentType = request.headers.get("content-type") ?? "";
+
+  return NextResponse.json({ page, statuses, cursor, idempotencyKey, contentType });
+}
+
+export async function POST(request: NextRequest) {
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.startsWith("application/json")) {
+    return NextResponse.json({ error: "unsupported_media_type" }, { status: 415 });
+  }
+
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (declared > 64 * 1024) {
+    return NextResponse.json({ error: "payload_too_large" }, { status: 413 });
+  }
+
+  let body: unknown;
+  try {
+    body = await request.json();
+  } catch {
+    return NextResponse.json({ error: "invalid_json" }, { status: 400 });
+  }
+
+  // the forwarded header is only trustworthy if your own proxy overwrites it
+  const forwardedFor = request.headers.get("x-forwarded-for");
+  const clientIp = forwardedFor ? forwardedFor.split(",")[0].trim() : "unknown";
+
+  return NextResponse.json({ ok: true, clientIp, received: body }, { status: 201 });
+}""",
+})
+
+C.append({
+ "name": "Validation and the error contract",
+ "lang": "ts",
+ "body": "Validation in a route handler has to answer three questions with one answer: what shape is acceptable, what happens when it is not, and how does the caller tell a client mistake from a server fault. A schema library gives the first, and the second is a decision you make once: a 400 with a machine readable code and a list of fields, not a stack trace and not a sentence. The third is the contract, and the useful shape is a stable envelope with a code, a message for a human, and optionally the field errors, returned for every failure from every handler, so the client has one parser rather than a special case per endpoint. Then the distinction that matters operationally: a validation failure is a 422 or a 400 and is logged at debug, a not found is a 404, an authentication failure is a 401, an authorisation failure is a 403, and anything else is a 500 that gets logged with an id the client can quote. Zod, Valibot or a hand written parser all work, and the important property is that the parsed result is a new typed value rather than the original object, so nothing unvalidated reaches the next line. The mistake people make is validating in the handler and then passing the raw body to the database as well, which makes the schema advisory rather than binding.",
+ "code": """// app/api/orders/route.ts
+import { NextRequest, NextResponse } from "next/server";
+import { z } from "zod";
+
+const CreateOrder = z.object({
+  customerId: z.string().uuid(),
+  lines: z.array(
+    z.object({
+      sku: z.string().min(1).max(64),
+      quantity: z.number().int().min(1).max(100),
+    }),
+  ).min(1).max(50),
+});
+
+type ApiError = { error: { code: string; message: string; fields?: Record<string, string[]> } };
+
+function fail(code: string, message: string, status: number, fields?: Record<string, string[]>): NextResponse<ApiError> {
+  return NextResponse.json({ error: { code, message, fields } }, { status });
+}
+
+export async function POST(request: NextRequest) {
+  let raw: unknown;
+  try {
+    raw = await request.json();
+  } catch {
+    return fail("invalid_json", "body is not valid JSON", 400);
+  }
+
+  const parsed = CreateOrder.safeParse(raw);
+  if (!parsed.success) {
+    return fail("validation_failed", "one or more fields are invalid", 422,
+      parsed.error.flatten().fieldErrors);
+  }
+
+  const input = parsed.data;                    // typed, and the only value used below
+  try {
+    const order = await createOrder(input);
+    return NextResponse.json(order, { status: 201 });
+  } catch (error) {
+    const requestId = crypto.randomUUID();
+    console.error("order_create_failed", { requestId, error });
+    return fail("internal_error", "could not create the order", 500, { requestId: [requestId] });
+  }
+}
+
+async function createOrder(input: z.infer<typeof CreateOrder>) {
+  return { id: "o-1", ...input };
+}""",
+})
+
+C.append({
+ "name": "Auth in a route handler, and why the proxy is not enough",
+ "lang": "ts",
+ "body": "Authentication in a route handler is a verification step, not a redirect: the handler reads the credential, verifies it against the issuer, and decides whether the request proceeds. A middleware or proxy runs before the handler and can reject a request early, which is good for cheap checks such as is there a session cookie at all, and it is the wrong place for the decision, because middleware does not know what the handler does, it runs on the edge runtime with a limited API surface, and a matcher that misses a path silently leaves an endpoint unauthenticated. So the pattern is: middleware for the coarse gate, the handler for the real check, and the authorisation decision next to the data it protects. Verify a token properly, which means the signature against the issuer's keys, the audience, the issuer and the expiry, rather than decoding the payload and reading the claims, and cache the keys rather than fetching them per request. Then the session cookie, which is HttpOnly, Secure and SameSite, and which the handler reads from the cookie jar rather than from a header the client can set. The mistake people make is trusting a header such as x-user-id that a proxy sets, without ensuring the proxy strips it from the incoming request, which turns a convenience into an authentication bypass.",
+ "code": """// app/api/orders/route.ts
+import { NextRequest, NextResponse } from "next/server";
+import { jwtVerify, createRemoteJWKSet } from "jose";
+
+const JWKS = createRemoteJWKSet(new URL(process.env.JWKS_URL ?? "https://idp.example.com/.well-known/jwks.json"));
+const ISSUER = process.env.JWT_ISSUER ?? "https://idp.example.com";
+const AUDIENCE = process.env.JWT_AUDIENCE ?? "api";
+
+type Principal = { sub: string; scopes: string[] };
+
+async function principalFrom(request: NextRequest): Promise<Principal | null> {
+  const header = request.headers.get("authorization") ?? "";
+  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
+  if (!token) return null;
+
+  try {
+    const { payload } = await jwtVerify(token, JWKS, { issuer: ISSUER, audience: AUDIENCE });
+    const scopes = typeof payload.scope === "string" ? payload.scope.split(" ") : [];
+    return { sub: String(payload.sub), scopes };
+  } catch {
+    return null;
+  }
+}
+
+export async function GET(request: NextRequest) {
+  const principal = await principalFrom(request);
+  if (!principal) {
+    return NextResponse.json({ error: "unauthorized" }, { status: 401 });
+  }
+  if (!principal.scopes.includes("orders:read")) {
+    return NextResponse.json({ error: "forbidden" }, { status: 403 });
+  }
+  return NextResponse.json({ orders: [], for: principal.sub });
+}
+
+// middleware is a coarse gate, and a matcher that misses a path leaves it open
+// middleware.ts
+// export const config = { matcher: ["/api/orders/:path*", "/api/invoices/:path*"] };""",
+})
+
+C.append({
+ "name": "Idempotency: the header that makes retries safe",
+ "lang": "ts",
+ "body": "A client that times out does not know whether the request succeeded, so it retries, and a route handler that creates a row on every POST turns one order into two. The fix is an idempotency key: the client generates a value per logical attempt, sends it in a header, and the server stores the outcome against that key so a replay returns the original response instead of doing the work again. The implementation details are what make it correct. The key has to be scoped to the caller, or one client's key can read another's response. The record has to be written in the same transaction as the effect, or a crash between them loses the mapping. A second request that arrives while the first is still running needs a defined answer, usually a 409 conflict rather than a duplicate execution. The stored response needs a TTL long enough to cover the client's retry window, and the payload should be hashed so a key reused with a different body is rejected rather than answered with the wrong result. Then the retry side: a client should retry only on a network error, a timeout or a 5xx, never on a 4xx, and with exponential backoff and jitter. The mistake people make is accepting the header and never storing anything, which is worse than not having it, because the client now believes retries are safe.",
+ "code": """// app/api/orders/route.ts
+import { NextRequest, NextResponse } from "next/server";
+import { createHash } from "node:crypto";
+
+type Stored = { requestHash: string; status: number; body: unknown };
+
+export async function POST(request: NextRequest) {
+  const key = request.headers.get("idempotency-key");
+  if (!key || key.length < 8 || key.length > 128) {
+    return NextResponse.json({ error: "idempotency_key_required" }, { status: 400 });
+  }
+
+  const raw = await request.text();
+  const requestHash = createHash("sha256").update(raw).digest("hex");
+  const caller = request.headers.get("authorization") ?? "anonymous";
+  const scopedKey = caller.slice(-16) + ":" + key;
+
+  const existing = await store.get(scopedKey);
+  if (existing) {
+    if (existing.requestHash !== requestHash) {
+      return NextResponse.json({ error: "idempotency_key_reused" }, { status: 422 });
+    }
+    return NextResponse.json(existing.body, { status: existing.status });
+  }
+
+  const claimed = await store.claim(scopedKey, requestHash);
+  if (!claimed) {
+    return NextResponse.json({ error: "request_in_progress" }, { status: 409 });
+  }
+
+  try {
+    const order = await createOrder(JSON.parse(raw));
+    const body = { id: order.id };
+    await store.complete(scopedKey, { requestHash, status: 201, body }, 24 * 60 * 60);
+    return NextResponse.json(body, { status: 201 });
+  } catch (error) {
+    await store.release(scopedKey);
+    console.error("order_create_failed", error);
+    return NextResponse.json({ error: "internal_error" }, { status: 500 });
+  }
+}
+
+async function createOrder(input: { customerId?: string }) {
+  return { id: "o-" + Math.random().toString(36).slice(2, 8), input };
+}
+
+const store = {
+  rows: new Map<string, Stored>(),
+  async get(key: string) {
+    return this.rows.get(key) ?? null;
+  },
+  async claim(key: string, requestHash: string) {
+    if (this.rows.has(key)) return false;
+    this.rows.set(key, { requestHash, status: 0, body: null });
+    return true;
+  },
+  async complete(key: string, value: Stored, _ttlSeconds: number) {
+    this.rows.set(key, value);
+  },
+  async release(key: string) {
+    this.rows.delete(key);
+  },
+};""",
+})
+
+C.append({
+ "name": "Webhooks: raw bodies, signatures and replays",
+ "lang": "ts",
+ "body": "A webhook is an unauthenticated endpoint that anyone on the internet can call, so the only thing that makes it trustworthy is a signature over the exact bytes the provider sent. That means the body has to be read as raw text or an array buffer, before any JSON parsing, because parsing and re-serialising changes the bytes and the signature no longer matches. The signature is an HMAC over the timestamp and the payload with a shared secret, compared with a timing safe function, and the timestamp is checked against a tolerance so a captured request cannot be replayed a week later. Then the operational rules: respond quickly with a 2xx and do the work asynchronously, because a slow handler makes the provider retry and you get duplicates; store the provider's event id and ignore a repeat, since providers deliver at least once; and handle out of order delivery, because two events for the same object can arrive in either order, so the handler should compare versions or timestamps rather than assume sequence. Keep the secret per environment and rotate it with an overlap, and log the event id for every request so a missing event can be traced. The mistake people make is verifying the signature against the parsed object or against JSON.stringify of it, which passes in testing and fails in production the moment a provider changes whitespace.",
+ "code": """// app/api/webhooks/stripe/route.ts
+import { NextRequest, NextResponse } from "next/server";
+import { createHmac, timingSafeEqual } from "node:crypto";
+
+const SECRET = process.env.WEBHOOK_SECRET ?? "";
+const TOLERANCE_SECONDS = 300;
+
+function verify(raw: string, header: string | null): boolean {
+  if (!header) return false;
+  const parts = new Map(header.split(",").map((p) => p.split("=") as [string, string]));
+  const timestamp = Number(parts.get("t"));
+  const provided = parts.get("v1");
+  if (!timestamp || !provided) return false;
+  if (Math.abs(Date.now() / 1000 - timestamp) > TOLERANCE_SECONDS) return false;
+
+  const expected = createHmac("sha256", SECRET).update(timestamp + "." + raw).digest("hex");
+  const a = Buffer.from(expected, "utf8");
+  const b = Buffer.from(provided, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export async function POST(request: NextRequest) {
+  const raw = await request.text();                 // raw bytes, before any parsing
+  if (!verify(raw, request.headers.get("stripe-signature"))) {
+    return NextResponse.json({ error: "invalid_signature" }, { status: 400 });
+  }
+
+  const event = JSON.parse(raw) as { id: string; type: string; created: number; data: object };
+
+  const seen = await events.seen(event.id);
+  if (seen) {
+    return NextResponse.json({ received: true, duplicate: true });
+  }
+  await events.record(event.id, event.type);
+
+  // out of order delivery: compare the version, do not assume sequence
+  await events.enqueue({ id: event.id, type: event.type, createdAt: event.created, payload: event.data });
+
+  return NextResponse.json({ received: true }, { status: 200 });
+}
+
+const events = {
+  ids: new Set<string>(),
+  async seen(id: string) {
+    return this.ids.has(id);
+  },
+  async record(id: string, _type: string) {
+    this.ids.add(id);
+  },
+  async enqueue(_job: { id: string; type: string; createdAt: number; payload: object }) {
+    return true;
+  },
+};""",
+})
+
+C.append({
+ "name": "Rate limiting and quotas",
+ "lang": "ts",
+ "body": "Rate limiting is a policy about fairness and cost, and the design question is what the limit is per, which is almost never the IP address alone. Per user or per API key is the useful dimension, because a shared office IP is one address for a hundred people and a mobile network is one address for thousands. Then the algorithm: a fixed window is simple and lets a caller burst twice the limit across a boundary; a sliding window or a token bucket is fairer and costs a little more state. In a serverless deployment the counter has to live in a shared store, because each instance has its own memory, so the limit is enforced with an atomic increment in a cache with a TTL rather than in a module level variable. The response matters as much as the limit: a 429 with a retry-after header and a limit header tells a well behaved client how to back off, and the absence of them turns a throttle into a retry storm. Then the distinction between a rate limit and a quota, since a plan with a monthly allowance is a different counter with a different window and a different error. The mistake people make is adding a limit in middleware that returns 429 for every path, including the health check and the login, so an incident causes a lockout rather than a slowdown.",
+ "code": """// app/api/orders/route.ts
+import { NextRequest, NextResponse } from "next/server";
+
+type Bucket = { tokens: number; updatedAt: number };
+const buckets = new Map<string, Bucket>();          // in production: Redis, atomic
+
+const CAPACITY = 60;
+const REFILL_PER_SECOND = 1;
+
+function take(key: string): { allowed: boolean; remaining: number; retryAfter: number } {
+  const now = Date.now();
+  const bucket = buckets.get(key) ?? { tokens: CAPACITY, updatedAt: now };
+  const elapsed = (now - bucket.updatedAt) / 1000;
+  bucket.tokens = Math.min(CAPACITY, bucket.tokens + elapsed * REFILL_PER_SECOND);
+  bucket.updatedAt = now;
+
+  if (bucket.tokens < 1) {
+    buckets.set(key, bucket);
+    return { allowed: false, remaining: 0, retryAfter: Math.ceil((1 - bucket.tokens) / REFILL_PER_SECOND) };
+  }
+
+  bucket.tokens -= 1;
+  buckets.set(key, bucket);
+  return { allowed: true, remaining: Math.floor(bucket.tokens), retryAfter: 0 };
+}
+
+export async function GET(request: NextRequest) {
+  const apiKey = request.headers.get("x-api-key") ?? "anonymous";
+  const limit = take(apiKey);
+
+  if (!limit.allowed) {
+    return NextResponse.json(
+      { error: "rate_limited" },
+      { status: 429, headers: { "retry-after": String(limit.retryAfter), "x-ratelimit-limit": String(CAPACITY) } },
+    );
+  }
+
+  return NextResponse.json(
+    { orders: [] },
+    { headers: { "x-ratelimit-remaining": String(limit.remaining), "x-ratelimit-limit": String(CAPACITY) } },
+  );
+}
+
+// the health check and the login must not share the bucket with the API
+// middleware.ts: skip the limiter for /api/health and /api/auth/*""",
+})
+
+C.append({
+ "name": "Runtime, timeouts and streaming",
+ "lang": "ts",
+ "body": "A route handler runs on one of two runtimes and the choice changes what you can do rather than how fast it is. The node runtime gives you the full API surface, a database driver, a filesystem and long lived connections. The edge runtime is a smaller, faster starting environment with web standard APIs only, no filesystem, and a driver that has to be HTTP based. The runtime is declared per route, so a codebase can mix them, and the mistake is importing a node only module into an edge route, which fails at build time in some cases and at request time in others. Then the limits: a platform imposes a maximum duration on a request, and a handler that exceeds it is killed rather than returned, so anything longer than the limit has to be a job with a queue rather than a request. Streaming is the escape for the case where the work is long but the response can start early, using a ReadableStream to send progress or a partial result, which keeps the connection alive while the total time stays under the platform's ceiling. Finally the connection budget, because a serverless function that opens a database connection per invocation will exhaust the database's connection limit, which is why pooling or a proxy is part of the design rather than an optimisation. The mistake people make is doing a five minute report inside a request handler, which works in development and times out in production.",
+ "code": """// app/api/reports/route.ts
+export const runtime = "nodejs";        // full API surface: database driver, filesystem
+export const dynamic = "force-dynamic"; // never cached, this depends on the caller
+export const maxDuration = 60;          // the platform ceiling, in seconds
+
+import { NextRequest } from "next/server";
+
+export async function GET(request: NextRequest) {
+  const encoder = new TextEncoder();
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(encoder.encode("status: started\\n"));
+      for (let page = 1; page <= 3; page += 1) {
+        const rows = await loadPage(page);            // bounded work per chunk
+        controller.enqueue(encoder.encode("rows: " + rows.length + "\\n"));
+      }
+      controller.enqueue(encoder.encode("status: done\\n"));
+      controller.close();
+    },
+    cancel() {
+      // the client went away: stop doing work, do not keep the job running
+    },
+  });
+
+  return new Response(stream, {
+    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+  });
+}
+
+async function loadPage(page: number) {
+  return Array.from({ length: 100 }, (_, i) => ({ id: page * 1000 + i }));
+}
+
+// anything longer than the ceiling is a job, not a request
+// await queue.enqueue({ type: "report.generate", params });
+// return NextResponse.json({ jobId }, { status: 202 });""",
+})
+
+C.append({
+ "name": "Status codes and the response contract",
+ "lang": "ts",
+ "body": "A status code is the first thing a client and a proxy read, so getting it right is part of the API rather than a detail. The ones that matter in a route handler: 200 for a successful read, 201 with a location header for a create, 204 for a success with no body, 400 for a malformed request, 401 when the caller is not authenticated and 403 when they are but not allowed, 404 for a resource that does not exist, 409 for a conflict such as a duplicate or an in progress operation, 422 for a well formed request that fails validation, 429 for a limit, and 5xx only when the fault is yours. The distinctions that are commonly wrong: 401 versus 403, which is about identity versus permission; 400 versus 422, which is about syntax versus semantics; and 404 versus 403 on a resource that exists but belongs to another tenant, where 404 is usually the right answer because a 403 confirms the resource exists. Then the body: a success returns the resource or a small envelope, a failure returns a stable error shape with a code, and both are documented, because a client that has to guess is a client that breaks on the next release. The mistake people make is returning 200 with an error in the body, which hides the failure from every proxy, monitor and retry policy in the path.",
+ "code": """// app/api/orders/[id]/route.ts
+import { NextRequest, NextResponse } from "next/server";
+
+export async function GET(request: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const { id } = await ctx.params;
+
+  if (!/^[0-9a-f-]{36}$/.test(id)) {
+    return NextResponse.json({ error: { code: "invalid_id" } }, { status: 400 });
+  }
+
+  const caller = await authenticate(request);
+  if (!caller) {
+    return NextResponse.json({ error: { code: "unauthenticated" } }, { status: 401 });
+  }
+
+  const order = await loadOrder(id);
+  if (!order) {
+    return NextResponse.json({ error: { code: "not_found" } }, { status: 404 });
+  }
+
+  // another tenant's order is a 404, not a 403: a 403 confirms it exists
+  if (order.tenantId !== caller.tenantId) {
+    return NextResponse.json({ error: { code: "not_found" } }, { status: 404 });
+  }
+
+  if (!caller.scopes.includes("orders:read")) {
+    return NextResponse.json({ error: { code: "forbidden" } }, { status: 403 });
+  }
+
+  return NextResponse.json({ data: order }, { status: 200 });
+}
+
+export async function POST(request: NextRequest) {
+  const body = await request.json();
+  if (typeof body.customerId !== "string") {
+    return NextResponse.json({ error: { code: "validation_failed", fields: ["customerId"] } }, { status: 422 });
+  }
+  const created = await createOrder(body.customerId);
+  return NextResponse.json(
+    { data: created },
+    { status: 201, headers: { location: "/api/orders/" + created.id } },
+  );
+}
+
+async function authenticate(_request: NextRequest) {
+  return { tenantId: "t-1", scopes: ["orders:read"] };
+}
+async function loadOrder(id: string) {
+  return { id, tenantId: "t-1", totalCents: 4200 };
+}
+async function createOrder(customerId: string) {
+  return { id: crypto.randomUUID(), customerId };
+}""",
+})
+
+C.append({
+ "name": "Middleware is not authorisation",
+ "lang": "ts",
+ "body": "Middleware in the app router is a function that runs before a request reaches a route, and it is the right place for a redirect, a locale header, a coarse gate and a rewrite. It is the wrong place for the decision that protects data, for four reasons. It does not know what the handler does, so it can only apply a rule that is true for every matched path. It runs on a restricted runtime with no database driver, so the check it can do is limited to what a token or a cookie contains. Its matcher is a configuration string, and a path that is not matched is a route with no gate at all, which is the failure that shows up as one endpoint open in production. And it runs for pages as well as APIs, so a rule written for one leaks into the other. The workable pattern is to use middleware for the cheap, universal checks and to put the real authorisation in the handler or in the data layer next to the query, so the check and the data it protects are in the same place and a new endpoint cannot forget it. The mistake people make is a matcher that lists the paths to protect, which means every new endpoint is unprotected until someone remembers to add it, instead of a matcher that protects everything and an explicit allowlist of public paths.",
+ "code": """// middleware.ts
+import { NextRequest, NextResponse } from "next/server";
+
+const PUBLIC_PATHS = ["/api/health", "/api/auth/login", "/api/webhooks/"];
+
+export function middleware(request: NextRequest) {
+  const { pathname } = request.nextUrl;
+
+  // protect everything, then allow the explicit public list: a new endpoint is safe by default
+  const isPublic = PUBLIC_PATHS.some((path) => pathname.startsWith(path));
+  if (isPublic) {
+    return NextResponse.next();
+  }
+
+  const session = request.cookies.get("session")?.value;
+  if (!session) {
+    if (pathname.startsWith("/api/")) {
+      return NextResponse.json({ error: { code: "unauthenticated" } }, { status: 401 });
+    }
+    const login = new URL("/login", request.url);
+    login.searchParams.set("next", pathname);
+    return NextResponse.redirect(login);
+  }
+
+  // a coarse gate only: the handler still verifies the token and checks the permission
+  const headers = new Headers(request.headers);
+  headers.set("x-has-session", "1");
+  return NextResponse.next({ request: { headers } });
+}
+
+export const config = {
+  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+};""",
+})
+
+C.append({
+ "name": "CSRF and CORS in a route handler",
+ "lang": "ts",
+ "body": "Two browser protections, often confused, and a route handler has to handle both. CORS decides whether a page on another origin may read your response, and it is enforced by the browser, so the request still arrives even when the response is blocked; a handler that relies on CORS for protection has protected nothing. CSRF is the one that matters for a cookie authenticated endpoint: another site can make the browser send your cookie, so a state changing request needs a token the attacker cannot read, or a cookie the browser will not attach cross site. The practical setup is SameSite=Lax or Strict on the session cookie, an origin check on state changing methods, and a CSRF token for forms, compared with a timing safe function. For CORS, an explicit allowlist of origins, credentials only when the origin is exact, and a preflight response that names the methods and headers the client may use, because a wildcard origin with credentials is refused by the browser and a reflected origin is a vulnerability. Then the methods that do not change state should be exempt from CSRF, and the endpoints that are called by a server rather than a browser should not use cookies at all. The mistake people make is adding a permissive CORS header to fix a staging front end, which turns every site into an allowed caller for an API that authenticates with cookies.",
+ "code": """// app/api/orders/route.ts
+import { NextRequest, NextResponse } from "next/server";
+import { timingSafeEqual } from "node:crypto";
+
+const ALLOWED_ORIGINS = ["https://app.example.com", "https://admin.example.com"];
+
+function corsHeaders(origin: string | null): Record<string, string> {
+  const allowed = origin && ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
+  return {
+    "access-control-allow-origin": allowed,
+    "access-control-allow-credentials": "true",
+    "access-control-allow-methods": "GET,POST,PATCH,DELETE,OPTIONS",
+    "access-control-allow-headers": "content-type,authorization,x-csrf-token",
+    "vary": "origin",
+  };
+}
+
+export async function OPTIONS(request: NextRequest) {
+  return new Response(null, { status: 204, headers: corsHeaders(request.headers.get("origin")) });
+}
+
+export async function POST(request: NextRequest) {
+  const origin = request.headers.get("origin");
+  if (origin && !ALLOWED_ORIGINS.includes(origin)) {
+    return NextResponse.json({ error: { code: "origin_not_allowed" } }, { status: 403 });
+  }
+
+  const cookieToken = request.cookies.get("csrf")?.value ?? "";
+  const headerToken = request.headers.get("x-csrf-token") ?? "";
+  const a = Buffer.from(cookieToken);
+  const b = Buffer.from(headerToken);
+  if (a.length === 0 || a.length !== b.length || !timingSafeEqual(a, b)) {
+    return NextResponse.json({ error: { code: "csrf_failed" } }, { status: 403 });
+  }
+
+  return NextResponse.json({ ok: true }, { status: 201, headers: corsHeaders(origin) });
+}""",
+})
+
+C.append({
+ "name": "Background work: what a route handler cannot do",
+ "lang": "ts",
+ "body": "A route handler is a request with a deadline, and the platform is allowed to stop it the moment the response is sent, so any work that outlives the response is a guess rather than a guarantee. A fire and forget promise after the return runs in development and is dropped in production, a setInterval keeps a timer that the platform kills, and a long loop that continues after the response is killed at the timeout. The reliable pattern is a queue: the handler does the minimum, writes a job record, and returns 202 with a location, and a separate worker with its own lifetime does the work. Where a queue is too much, a platform feature designed for post response work is the next best thing, and it still has a shorter lifetime than a queue. Then the parts that make the job system correct: the job has an idempotency key so a retry does not duplicate the effect, a visibility timeout so a crashed worker does not hold the job forever, a dead letter destination after N attempts, and an observability hook so a stuck queue is visible. Anything the client must know about the outcome becomes a webhook or a poll on the job status, not a response that never comes. The mistake people make is sending the confirmation email after returning the response, which works in testing and silently stops working once the function is frozen, and nobody notices until a customer asks where their receipt is.",
+ "code": """// app/api/orders/route.ts
+import { NextRequest, NextResponse } from "next/server";
+
+export async function POST(request: NextRequest) {
+  const input = (await request.json()) as { customerId: string; skus: string[] };
+
+  // the request does the minimum: validate, persist, enqueue, return
+  const order = await createOrder(input);
+  const job = await jobs.enqueue({
+    type: "order.fulfil",
+    orderId: order.id,
+    idempotencyKey: "fulfil:" + order.id,
+    maxAttempts: 5,
+    runAt: Date.now(),
+  });
+
+  return NextResponse.json(
+    { data: { orderId: order.id, jobId: job.id } },
+    { status: 202, headers: { location: "/api/jobs/" + job.id } },
+  );
+}
+
+// app/api/jobs/[id]/route.ts: the client polls this rather than waiting
+export async function GET(_request: NextRequest, ctx: { params: Promise<{ id: string }> }) {
+  const { id } = await ctx.params;
+  const job = await jobs.get(id);
+  if (!job) return NextResponse.json({ error: { code: "not_found" } }, { status: 404 });
+  return NextResponse.json({ data: { id: job.id, status: job.status, attempts: job.attempts } });
+}
+
+// what the worker does that the handler cannot: retry, back off, and dead letter
+export async function runJob(job: { orderId: string; attempts: number; maxAttempts: number }) {
+  try {
+    await fulfil(job.orderId);
+    return "done";
+  } catch (error) {
+    if (job.attempts >= job.maxAttempts) {
+      await deadLetters.add({ orderId: job.orderId, error: String(error) });
+      return "dead_lettered";
+    }
+    return "retry";
+  }
+}
+
+async function createOrder(input: { customerId: string; skus: string[] }) {
+  return { id: "o-" + Math.random().toString(36).slice(2, 8), ...input };
+}
+async function fulfil(_orderId: string) {
+  return true;
+}
+
+const jobs = {
+  rows: new Map<string, { id: string; status: string; attempts: number }>(),
+  async enqueue(job: { orderId: string }) {
+    const id = "job-" + Math.random().toString(36).slice(2, 8);
+    this.rows.set(id, { id, status: "queued", attempts: 0 });
+    return { id, orderId: job.orderId };
+  },
+  async get(id: string) {
+    return this.rows.get(id) ?? null;
+  },
+};
+
+const deadLetters = { async add(_entry: { orderId: string; error: string }) { return true; } };""",
+})
+
+C.append({
+ "name": "Database access and connection pooling",
+ "lang": "ts",
+ "body": "A route handler in a serverless deployment is one process among many short lived ones, and every one of them that opens a database connection adds to the same limit. The failure is not obvious: the database refuses new connections, the handler throws, and the error looks like an application bug rather than a capacity problem. Three things fix it. The client has to be created once per process and reused, which means a module level singleton stored on globalThis so a hot reload does not leak a new pool each time. The pool size per instance has to be small, often one, because the concurrency comes from the number of instances rather than from the pool. And the database has to sit behind a pooler that multiplexes many clients onto few connections, with a direct connection string reserved for migrations, since a transaction mode pooler and prepared statements do not always mix. Then the query side: a handler that issues five sequential queries for one response is a latency problem before it is a load problem, so batch where the database allows it and avoid the N+1 that comes from a loop with an await inside. The mistake people make is a new client inside the handler, which is the most common cause of connection exhaustion in a Next.js app that works perfectly in development.",
+ "code": """// lib/db.ts
+import { PrismaClient } from "@prisma/client";
+
+const globalForDb = globalThis as unknown as { prisma?: PrismaClient };
+
+export const db =
+  globalForDb.prisma ??
+  new PrismaClient({
+    log: [{ emit: "event", level: "error" }],
+  });
+
+if (process.env.NODE_ENV !== "production") {
+  globalForDb.prisma = db;         // survive hot reload without leaking a pool per edit
+}
+
+// .env.local: one connection per instance behind a pooler, and a direct URL for migrations
+// DATABASE_URL="postgresql://app:pw@pooler:6432/shop?pgbouncer=true&connection_limit=1"
+// DIRECT_URL="postgresql://app:pw@db:5432/shop"
+
+// app/api/orders/route.ts
+import { NextResponse } from "next/server";
+import { db } from "@/lib/db";
+
+export async function GET() {
+  // one query with a relation, not a loop with an await inside it
+  const orders = await db.order.findMany({
+    take: 20,
+    orderBy: { placedAt: "desc" },
+    select: { id: true, totalCents: true, customer: { select: { email: true } } },
+  });
+
+  return NextResponse.json({ data: orders });
+}
+
+// the drain, so a graceful shutdown does not leave connections open
+export async function shutdown() {
+  await db.$disconnect();
+}""",
+})
+
+PAGE["concepts"] = C
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Returning 200 with an error in the body",
+  "wrong": "Every handler returns 200 and the body carries an ok flag, so a proxy, a monitor and the client's retry policy all treat a failure as a success.",
+  "right": "The status code carries the outcome, the body carries the detail, and the error shape is the same for every failure in the API.",
+  "why": "The status line is what everything between the client and the handler reads. A failure hidden in the body is invisible to all of it, and the retry that should have happened never does.",
+ },
+ {
+  "title": "Trusting middleware to authorise an endpoint",
+  "wrong": "The middleware matcher lists the paths that need a session, a new endpoint is added and not listed, and it is reachable without authentication.",
+  "right": "Protect everything by default with an explicit allowlist of public paths, and put the real permission check in the handler next to the data it protects.",
+  "why": "A matcher is a configuration string that fails open. The handler knows what the request does, and the data layer knows what it may read, so the decision belongs there.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "Why is CORS not a security control for your API?",
+  "a": "Because the browser enforces it on the response, not the request. A cross site request still arrives and still runs, including its side effects; CORS only stops the calling script from reading the response. CSRF tokens, SameSite cookies and an origin check on state changing requests are the controls that actually protect a cookie authenticated endpoint."},
+ {"q": "How do you make a POST endpoint safe to retry?",
+  "a": "An idempotency key from the client, stored with the response and scoped to the caller, written in the same transaction as the effect. A replay with the same key returns the stored response, a reuse with a different body is rejected, and a request that arrives while the first is running gets a 409 rather than a duplicate execution."},
+ {"q": "What can a route handler not do reliably after it returns?",
+  "a": "Anything that outlives the response. The platform can freeze or kill the instance once the response is sent, so a fire and forget promise, a timer or a loop is a guess. Long work belongs in a queue with a worker, an idempotency key, a visibility timeout and a dead letter destination, and the client polls a job or receives a webhook."},
+ {"q": "Why does a serverless app exhaust database connections?",
+  "a": "Because each instance creates its own pool and the number of instances scales with traffic, so the total connection count is concurrency multiplied by pool size. The fixes are a client created once per process, a pool size of one, a pooler in front of the database, and a direct URL kept for migrations."},
+ {"q": "Which status code for a resource that exists but belongs to another tenant?",
+  "a": "404, because 403 confirms the resource exists and turns the endpoint into an enumeration oracle. 403 is for a caller who is allowed to know the resource exists but not to act on it, and 401 is only for a caller whose identity was not established at all."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "practical", "debugging", "fundamentals"])
