@@ -576,3 +576,150 @@ decision = "keep" if lift > 0.01 else "shorten or kill"''',
 INTERVIEW_KINDS = [
  "fundamentals", "debugging", "fundamentals", "debugging", "system design",
  "practical", "debugging", "system design", "practical", "practical"]
+
+# the five standard interview concepts the page does not cover
+PAGE['concepts'] += [
+ {'name': 'A/B testing and experiments',
+  'body': "An experiment on an engagement platform splits the audience, sends one variant to each arm, and measures a metric that is defined before the test starts. The mechanics are easy and the measurement is where it goes wrong. Decide the primary metric first, a click, a purchase, a retention event, and decide the sample size from the baseline rate and the smallest lift worth caring about, because a test stopped when the dashboard looks good is a test that reports noise. Assign at the profile level rather than the message level, so one person stays in one arm, and keep the control arm genuinely untouched, since a holdout that still receives the old campaign is a comparison of two campaigns rather than a test of one. Two platform-specific traps: a segment that changes size during the test changes the arms, and a journey that also triggers for the control group contaminates it. Read the result on the metric and on the guardrail, an unsubscribes or a revenue-per-recipient figure, because a campaign that lifts clicks and burns the list is a loss.",
+  'code': r'''# the experiment definition, and the checks that stop a bad read
+from dataclasses import dataclass
+import hashlib, math
+
+@dataclass
+class Experiment:
+    name: str
+    primary_metric: str
+    baseline: float          # current rate, e.g. 0.042
+    mde: float               # smallest lift worth shipping, e.g. 0.10 for 10 percent relative
+    alpha: float = 0.05
+    power: float = 0.8
+
+    def sample_per_arm(self) -> int:
+        p1 = self.baseline
+        p2 = self.baseline * (1 + self.mde)
+        z_a = 1.96 if self.alpha == 0.05 else 1.64
+        z_b = 0.84 if self.power == 0.8 else 1.28
+        pooled = (p1 + p2) / 2
+        n = ((z_a * math.sqrt(2 * pooled * (1 - pooled))
+              + z_b * math.sqrt(p1 * (1 - p1) + p2 * (1 - p2))) ** 2) / ((p2 - p1) ** 2)
+        return math.ceil(n)
+
+    def arm(self, profile_id: str) -> str:
+        """Stable per profile, so a person stays in one arm across messages."""
+        h = int(hashlib.sha256(f"{self.name}:{profile_id}".encode()).hexdigest(), 16)
+        return "test" if h % 2 == 0 else "control"
+
+exp = Experiment("winback_2027_01", "purchase_7d", baseline=0.042, mde=0.10)
+print("profiles per arm:", exp.sample_per_arm(), "arm:", exp.arm("profile-88"))''',
+  'lang': 'python'},
+ {'name': 'Personalisation and liquid tags',
+  'body': "Personalisation in a campaign is a template with variables, and the variables come from the profile, from an event, or from a catalogue the platform can reach. CleverTap uses liquid-style tags: a name, a fallback, and a conditional block around it. Three rules keep a personalised campaign from becoming an incident. Every variable has a fallback, because a profile without a first name is normal and Dear null is not. Every conditional is tested with the field missing, since a campaign built on a segment where the field exists will eventually be sent to one where it does not. And the personalisation is limited to what the person would recognise as theirs, a name, a plan, a last order, rather than a computed guess about their intent, which reads as surveillance. The other half is rendering: test the template against a real profile in the platform's preview and against an empty one, because the preview uses a profile that has everything and the audience does not.",
+  'code': r'''# the template as data, rendered and tested against the profiles that break it
+from string import Template
+
+TEMPLATE = """Hi ${first_name},
+${plan_line}
+${cart_line}
+${fallback_footer}"""
+
+def render(profile: dict) -> str:
+    first = (profile.get("name") or "").strip().split(" ")[0] or "there"
+    plan_line = (f"Your {profile['plan']} plan renews on {profile['renews_on']}."
+                 if profile.get("plan") and profile.get("renews_on")
+                 else "Your plan is active.")
+    items = profile.get("cart_items") or []
+    cart_line = (f"You left {len(items)} item{'s' if len(items) != 1 else ''} in your cart."
+                 if items else "")
+    return Template(TEMPLATE).substitute(
+        first_name=first, plan_line=plan_line, cart_line=cart_line,
+        fallback_footer="Unsubscribe any time.").replace("\n\n", "\n").strip()
+
+print(render({"name": "Krishna Kushwaha", "plan": "pro", "renews_on": "2027-01-12",
+              "cart_items": ["sku_1", "sku_2"]}))
+print("---")
+print(render({}))          # the profile with nothing: no null, no empty line, no crash''',
+  'lang': 'python'},
+ {'name': 'Analytics: funnels, cohorts and retention',
+  'body': "Three views answer three different questions and they are not interchangeable. A funnel asks where people drop out of a sequence, and it needs an ordered set of events with a window, because an unordered count of steps is a chart that always looks healthy. A cohort asks how a group that started in the same week behaves afterwards, which is the only way to compare a change in the product against a change in the mix of users. Retention asks whether they come back, and the shape of the curve matters more than the number at day thirty: a curve that flattens means a durable product, a curve that keeps falling means the activation was wrong. Two traps. A funnel with no time window counts a user who completed the steps over three months as a conversion in a weekly report. And a retention number computed on all users hides the fact that new users and old users behave completely differently, which is why the cohort split is the first thing to look at.",
+  'code': r'''-- an ordered funnel with a window, which is the only kind that means anything
+WITH steps AS (
+  SELECT profile_id,
+         MIN(ts) FILTER (WHERE event = 'app_open')            AS s1,
+         MIN(ts) FILTER (WHERE event = 'product_view')        AS s2,
+         MIN(ts) FILTER (WHERE event = 'add_to_cart')         AS s3,
+         MIN(ts) FILTER (WHERE event = 'purchase')            AS s4
+  FROM events
+  WHERE ts >= now() - interval '30 days'
+  GROUP BY profile_id
+)
+SELECT COUNT(*) FILTER (WHERE s1 IS NOT NULL)                                    AS opened,
+       COUNT(*) FILTER (WHERE s2 > s1 AND s2 < s1 + interval '7 days')           AS viewed,
+       COUNT(*) FILTER (WHERE s3 > s2 AND s3 < s1 + interval '7 days')           AS carted,
+       COUNT(*) FILTER (WHERE s4 > s3 AND s4 < s1 + interval '7 days')           AS purchased,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE s4 > s3 AND s4 < s1 + interval '7 days')
+             / NULLIF(COUNT(*) FILTER (WHERE s1 IS NOT NULL), 0), 2)             AS conversion_pct
+FROM steps;''',
+  'lang': 'sql'},
+ {'name': 'Deep links and attribution',
+  'body': "A campaign link that opens a website when the app is installed is a campaign that loses the click, so the link has to be a deep link that routes into the app and survives the store when it is not installed. The link carries the destination and the attribution: campaign, channel, creative, and an identifier the platform can join to the profile. Attribution is the harder half. A deferred deep link has to match the install that follows a click to the campaign that caused it, which needs a fingerprint or a deterministic identifier, and the match is best effort rather than certain. Two practical rules. Use one link format across channels and put the campaign parameters in the query string the platform can read, so a change of channel does not need a new link. And measure attribution as a distribution rather than a single number, because last-click attribution will always credit the channel that happened to be last, which is usually the one with the biggest budget rather than the one that worked.",
+  'code': r'''# one link builder: destination, campaign parameters, and a fallback to the store
+from urllib.parse import urlencode
+
+BASE = "https://links.example.com/open"
+
+def campaign_link(destination: str, campaign: str, channel: str, creative: str,
+                  profile_id: str | None = None) -> str:
+    params = {
+        "deep_link": f"app://{destination}",
+        "utm_source": channel,
+        "utm_medium": "campaign",
+        "utm_campaign": campaign,
+        "utm_content": creative,
+        "fallback": f"https://example.com/{destination}",
+        "install_fallback": "https://play.google.com/store/apps/details?id=com.acme",
+    }
+    if profile_id:
+        params["uid"] = profile_id          # lets the platform join the click to the profile
+    return f"{BASE}?{urlencode(params)}"
+
+print(campaign_link("orders/ord_01J8X4", "winback_2027_01", "push", "cart_reminder", "profile-88"))
+
+# and the attribution table that keeps the campaign honest
+ATTRIBUTION = {
+    "model": "last_click",
+    "window_days": 7,
+    "known_gap": "the channel with the largest budget wins the credit, so compare cohorts not totals",
+}''',
+  'lang': 'python'},
+ {'name': 'Debugging events and test profiles',
+  'body': "Most campaign bugs are data bugs: the event never arrived, arrived with the wrong name, or arrived without the property the segment filters on. The debugging sequence is fixed. Check the event in the platform's live view for one profile, which shows what actually arrived rather than what the SDK was asked to send. Check the property types, because a number sent as a string is a property no numeric filter will ever match. Check the identity, because an event sent before the user logged in is attached to an anonymous profile and never merges. And check the segment itself, by previewing it and reading the count, since a segment built on a property that no event carries is an empty audience that looks like a delivery problem. Test profiles are the other half: a small set of profiles marked as test, excluded from analytics and from real sends, used to trigger a campaign end to end before it goes to the audience. Without them, the first test of a campaign is the campaign.",
+  'code': r'''# a test profile, excluded from analytics, and the checks that catch a data bug first
+TEST_PROFILES = {"profile-test-1", "profile-test-2"}
+
+def upload_event(client, profile_id: str, event: str, props: dict) -> dict:
+    """Send an event the way the SDK does, with the identity and types the platform expects."""
+    for key, value in props.items():
+        if isinstance(value, bool) or value is None:
+            raise ValueError(f"{key}: booleans and nulls are not usable properties")
+        if isinstance(value, (int, float)):
+            continue                                   # a real number, not "42"
+        if not isinstance(value, str):
+            raise TypeError(f"{key}: send str, int or float, got {type(value).__name__}")
+    return client.upload(profile_id, {"evtName": event, "evtData": props,
+                                      "ts": int(time.time())})
+
+def debug_check(profile: dict, segment_props: set[str]) -> list[str]:
+    problems = []
+    if not profile.get("identity"):
+        problems.append("anonymous profile: the event will not merge after login")
+    missing = segment_props - set(profile.get("props", {}))
+    if missing:
+        problems.append(f"segment properties never sent: {sorted(missing)}")
+    if profile.get("id") in TEST_PROFILES:
+        problems.append("test profile: excluded from analytics by design")
+    return problems
+
+print(debug_check({"id": "profile-88", "identity": "c_88",
+                   "props": {"plan": "pro"}}, {"plan", "last_purchase_days"}))''',
+  'lang': 'python'},
+]
