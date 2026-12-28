@@ -17,244 +17,535 @@ PAGE = {
  },
  'concepts': [
   {'name': 'Value and reference types: struct, class and what is copied',
-   'body': 'A class instance lives on the heap and a variable holds a reference to it, so two variables can point at the same object. A struct is a value: assigning it copies the whole thing, and an array of structs is contiguous memory with no per-element object header. That is why struct is right for small, immutable, short lived data (a point, an id, a money amount) and wrong for anything large or mutable, where the copying becomes the cost. Boxing is the trap in between: putting a struct into an object or a non generic collection allocates a copy on the heap, silently.',
-   'lang': 'csharp',
-   'code': """public readonly record struct Money(decimal Amount, string Currency);   // value, immutable
-public sealed class Order                                                // reference type
+   'body': "A class variable holds a reference, so assigning it copies the reference and both names see the same object. A struct variable holds the value itself, so assigning it copies every field and the two are independent from that moment. That single difference explains most of the surprises. Passing a class to a method lets the method change what the caller sees; passing a struct gives the method a copy, so a method that mutates its parameter changes nothing. A struct inside a list is stored inline, which is fast and cache-friendly for small types, and expensive for large ones because every copy moves the whole thing. The guidance that holds up is a struct for something small, immutable and value-like, a point, a money amount, an id, and a class for everything with identity or behaviour. And watch for boxing: putting a struct into an object, an interface reference or a non-generic collection allocates a heap copy, which is the hidden cost in code that looks allocation-free.",
+   'code': r'''using System;
+
+public readonly struct Money : IEquatable<Money>
 {
-    public required string Id { get; init; }
-    public Money Total { get; init; }
+    public decimal Amount { get; }
+    public string Currency { get; }
+
+    public Money(decimal amount, string currency) => (Amount, Currency) = (amount, currency);
+
+    public Money Add(Money other) =>
+        other.Currency == Currency
+            ? new Money(Amount + other.Amount, Currency)
+            : throw new InvalidOperationException("currency mismatch");
+
+    public bool Equals(Money other) => Amount == other.Amount && Currency == other.Currency;
+    public override bool Equals(object? o) => o is Money m && Equals(m);
+    public override int GetHashCode() => HashCode.Combine(Amount, Currency);
 }
 
-var a = new Money(100m, "INR");
-var b = a;                       // a copy: changing b cannot touch a
-var o1 = new Order { Id = "4471", Total = a };
-var o2 = o1;                     // the same object, two references
-o2 = o1 with { Id = "4472" };    // records give you a copy with one change
+public class Account                    // identity and behaviour: a class
+{
+    public string Id { get; }
+    public Money Balance { get; private set; }
+    public Account(string id, Money opening) => (Id, Balance) = (id, opening);
+    public void Deposit(Money m) => Balance = Balance.Add(m);
+}
 
-// boxing: an int on the heap, once per call, and you never wrote the word
-object boxed = 42;
-int unboxed = (int)boxed;
+class Program
+{
+    static void Main()
+    {
+        var a = new Money(10m, "INR");
+        var b = a;                       // a copy: changing b would not touch a
+        var acc = new Account("acc_1", a);
+        var same = acc;                  // the same object
+        same.Deposit(new Money(5m, "INR"));
+        Console.WriteLine(acc.Balance.Amount);   // 15: one object, two names
 
-// the collection that boxes every element
-var list = new System.Collections.ArrayList();
-list.Add(42);                    // boxed
-var generic = new List<int>();   // no boxing
-generic.Add(42);""",
-  },
+        object boxed = a;                // boxing: a heap copy of the struct
+        Console.WriteLine(boxed);        // Money { Amount = 10, Currency = INR }
+    }
+}''',
+   'lang': 'csharp'},
   {'name': 'Nullable reference types: the compiler as a safety net',
-   'body': 'With nullable reference types enabled, string means "not null" and string? means "maybe null", and the compiler warns when you dereference something that might be null or pass a maybe-null into a not-null parameter. It is static analysis, not a runtime check, so it costs nothing at run time and it catches the null reference exception before it happens. The two habits that make it useful: turn the warnings into errors so they cannot be ignored, and stop using the null forgiving operator to silence them, because every ! is a place you told the compiler you know better.',
-   'lang': 'csharp',
-   'code': """#nullable enable
+   'body': "With nullable reference types enabled, string means a string that is not null and string? means one that may be, and the compiler tracks which is which through every assignment, argument and return. That turns the most common runtime exception in C# into a warning at build time, which is only useful if the warnings are treated as errors in CI. Three habits make it work in a real codebase. Enable it per project and fix the warnings file by file rather than switching it on and suppressing everything. Use the null-forgiving operator sparingly, because a single ! is a promise the compiler stops checking and the promise is usually wrong somewhere. And validate at the boundary: a nullable field on a DTO becomes a non-nullable one after a check, and the check is where the error message lives. The feature is compile-time only, so reflection, JSON deserialisation and a badly written library can still hand you a null in a non-nullable variable, which is why boundary validation is not optional.",
+   'code': r'''#nullable enable
+using System;
+using System.Text.Json;
 
-public string Format(Order? order)               // maybe null: caller must check
+public sealed record OrderDto(string? Id, decimal? TotalMinor);
+
+public sealed record Order(string Id, decimal TotalMinor);
+
+public static class OrderMapper
 {
-    if (order is null) return "(none)";
-    return $"{order.Id}: {order.Total.Amount}";
+    public static Order Map(OrderDto dto)
+    {
+        // the boundary is where a null becomes a clear error instead of a NullReferenceException later
+        if (string.IsNullOrWhiteSpace(dto.Id))
+            throw new ArgumentException("order id is required", nameof(dto));
+        if (dto.TotalMinor is null)
+            throw new ArgumentException("total is required", nameof(dto));
+
+        return new Order(dto.Id, dto.TotalMinor.Value);
+    }
 }
 
-public string Bad(Order? order) => order!.Id;    // ! silences the warning, not the crash
-
-// the pattern that makes nullability pay: return a result, not a null
-public bool TryGetOrder(string id, [NotNullWhen(true)] out Order? order)
+class Program
 {
-    order = _repo.Find(id);
-    return order is not null;
+    static void Main()
+    {
+        var json = """{"Id": "ord_1", "TotalMinor": 129900}""";
+        var dto = JsonSerializer.Deserialize<OrderDto>(json);
+        if (dto is null) throw new InvalidOperationException("empty payload");
+
+        var order = OrderMapper.Map(dto);
+        Console.WriteLine($"{order.Id} {order.TotalMinor}");
+
+        OrderDto bad = new(null, 100m);
+        try { OrderMapper.Map(bad); }
+        catch (ArgumentException e) { Console.WriteLine(e.Message); }
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'LINQ and deferred execution',
+   'body': "A LINQ query over an IEnumerable does not run when it is written, it runs when it is enumerated, and that is the source of both its power and its bugs. The query is a description that gets re-executed every time something iterates it, so a query built once and enumerated twice hits the database twice, and a query that captures a variable sees the variable's value at enumeration time rather than at definition. The fix is to materialise deliberately: ToList or ToArray at the point where you mean this is the data. Over an IQueryable the same syntax becomes SQL, and the boundary between the two is where the surprises live, since a method the provider cannot translate either throws or silently pulls the whole table into memory and filters it in the client. Read the generated SQL at least once per query, keep the filter before the projection so the database does the work, and prefer Any() over Count() > 0 for existence.",
+   'code': r'''using System;
+using System.Collections.Generic;
+using System.Linq;
+
+record Order(string Id, string CustomerId, decimal Total, bool Cancelled);
+
+class Program
+{
+    static IEnumerable<Order> Load()
+    {
+        Console.WriteLine("  (loading)");
+        yield return new Order("o1", "c1", 1200m, false);
+        yield return new Order("o2", "c1", 400m, true);
+        yield return new Order("o3", "c2", 900m, false);
+    }
+
+    static void Main()
+    {
+        var min = 500m;
+        var query = Load().Where(o => !o.Cancelled && o.Total >= min);   // nothing runs yet
+
+        Console.WriteLine("defined the query");
+        Console.WriteLine("count: " + query.Count());     // runs, prints (loading) once
+        Console.WriteLine("first: " + query.First().Id);   // runs again: deferred, not cached
+
+        var materialised = query.ToList();                 // runs once, now it is data
+        min = 1000m;                                       // too late: materialised is fixed
+        Console.WriteLine("materialised: " + materialised.Count);
+
+        var byCustomer = materialised
+            .GroupBy(o => o.CustomerId)
+            .Select(g => new { Customer = g.Key, Total = g.Sum(o => o.Total) })
+            .OrderByDescending(x => x.Total);
+
+        foreach (var row in byCustomer)
+            Console.WriteLine($"{row.Customer}: {row.Total}");
+
+        Console.WriteLine("any cancelled? " + materialised.Any(o => o.Cancelled));
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'async and await: what the thread pool is doing',
+   'body': "An async method is a state machine. When it awaits something that has not completed, it returns to its caller and frees the thread; when the operation completes, a continuation resumes the rest of the method, on a thread pool thread or on the captured context. That is the whole model, and it explains the rules. Async does not make work faster, it makes waiting cheaper, so an async method over CPU-bound work just adds a state machine. Do not block on async code with .Result or .Wait(), because in a context with a single thread, a UI thread or an older ASP.NET request context, the continuation needs the thread that is blocked and the call deadlocks. Use async all the way up, return Task rather than void except in an event handler, and pass a CancellationToken through anything that can take one. ConfigureAwait(false) matters in library code, where capturing the caller's context is pointless and occasionally fatal.",
+   'code': r'''using System;
+using System.Net.Http;
+using System.Threading;
+using System.Threading.Tasks;
+
+class Client
+{
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(10) };
+
+    // async all the way, with a token that can cancel the request
+    public static async Task<string> FetchAsync(string url, CancellationToken ct = default)
+    {
+        using var response = await Http.GetAsync(url, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+    }
+
+    public static async Task Main()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        try
+        {
+            var body = await FetchAsync("https://example.com", cts.Token);
+            Console.WriteLine($"got {body.Length} chars");
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine("timed out, the thread was never blocked");
+        }
+        catch (HttpRequestException e)
+        {
+            Console.WriteLine($"request failed: {e.Message}");
+        }
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'Exceptions, disposal and using',
+   'body': "An exception is for the exceptional: a broken invariant, a failed dependency, a caller that passed something impossible. Using one for control flow, a lookup that misses or a validation that fails, costs a stack unwind and makes the code harder to read, so a Try method or a result type is the better shape for an expected failure. When you do throw, throw the most specific type and include the data a responder needs, and never swallow an exception with an empty catch. Disposal is the other half. Anything holding an unmanaged resource implements IDisposable, and using, or a using declaration, guarantees Dispose runs even when an exception is thrown. The subtle part is the ordering: resources are disposed in reverse order of acquisition, so the dependency must be created after what it depends on. Finalizers are a safety net for a class that owns an unmanaged handle directly, and a class with a finalizer needs GC.SuppressFinalize in Dispose, or the object survives an extra collection for nothing.",
+   'code': r'''using System;
+using System.IO;
+
+public sealed class ReportWriter : IDisposable, IAsyncDisposable
+{
+    private readonly StreamWriter _writer;
+    private bool _disposed;
+
+    public ReportWriter(string path) => _writer = new StreamWriter(path);
+
+    public void Write(string line)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _writer.WriteLine(line);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _writer.Dispose();          // flush and close, even on the exception path
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        await _writer.DisposeAsync().ConfigureAwait(false);
+    }
 }
 
-if (TryGetOrder("4471", out var found))
-    Console.WriteLine(found.Id);                 // the compiler knows it is not null
+class Program
+{
+    static void Main()
+    {
+        // declared, not nested: disposed at the end of the scope, in reverse order
+        using var writer = new ReportWriter("report.txt");
+        writer.Write("first");
+        try
+        {
+            writer.Write("second");
+            throw new InvalidOperationException("something upstream failed");
+        }
+        catch (InvalidOperationException e)
+        {
+            Console.Error.WriteLine($"handled: {e.Message}");
+        }
+        // writer is flushed here even though the try threw
+        Console.WriteLine(File.ReadAllText("report.txt"));
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'Generics, interfaces and dependency injection',
+   'body': "Generics move a type check from run time to compile time and remove the boxing that a collection of object would pay. A constraint such as where T : class, new() or where T : IComparable<T> tells the compiler what it may do with T, and the JIT produces specialised code for the value types, which is why List<int> does not box. Interfaces are the seam that dependency injection plugs into, and the container's job is to build the graph and own the lifetime. Three lifetimes and one rule: singleton for stateless shared services, scoped for anything per request that holds state, transient for cheap stateless objects, and never a scoped service captured by a singleton, because that turns a per-request object into a shared one and the bug appears as data from another request. Register against the interface, keep constructors honest about what a class needs, and prefer a small number of dependencies as a design signal rather than hiding them behind a service locator.",
+   'code': r'''using System;
+using System.Collections.Generic;
+using Microsoft.Extensions.DependencyInjection;
 
-// and in the project file, so warnings are not optional
-// <Nullable>enable</Nullable>
-// <TreatWarningsAsErrors>true</TreatWarningsAsErrors>""",
-  },
+public interface IClock { DateTimeOffset UtcNow { get; } }
+public interface IOrderRepository { IReadOnlyList<string> Recent(int take); }
+
+public sealed class SystemClock : IClock
+{
+    public DateTimeOffset UtcNow => DateTimeOffset.UtcNow;
+}
+
+public sealed class OrderRepository : IOrderRepository
+{
+    public IReadOnlyList<string> Recent(int take) => new[] { "o1", "o2", "o3" }[..take];
+}
+
+public sealed class OrderReport
+{
+    private readonly IClock _clock;
+    private readonly IOrderRepository _repo;
+
+    public OrderReport(IClock clock, IOrderRepository repo) => (_clock, _repo) = (clock, repo);
+
+    public string Render() => $"as of {_clock.UtcNow:O}: {string.Join(", ", _repo.Recent(2))}";
+}
+
+// a generic helper with a constraint, so the compiler knows what T can do
+public static class Cache<T> where T : class
+{
+    private static readonly Dictionary<string, T> Items = new();
+    public static void Put(string key, T value) => Items[key] = value;
+    public static T? Get(string key) => Items.TryGetValue(key, out var v) ? v : null;
+}
+
+class Program
+{
+    static void Main()
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton<IClock, SystemClock>();          // stateless: one instance
+        services.AddScoped<IOrderRepository, OrderRepository>(); // per request in a web app
+        services.AddTransient<OrderReport>();
+
+        using var provider = services.BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        Console.WriteLine(scope.ServiceProvider.GetRequiredService<OrderReport>().Render());
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'The garbage collector, and what it will not collect',
+   'body': "The .NET collector is generational: new objects go to gen 0, survivors are promoted to gen 1 and then gen 2, and a gen 0 collection is cheap because most objects die young. Large objects, arrays over about eighty-five kilobytes, go to the large object heap and are collected with gen 2, which is why a request that allocates a big buffer per call is expensive in a way the same number of small allocations is not. What the collector will not do is release an object something still references, which is why a static event handler, a cached delegate, a static dictionary used as a cache with no eviction, or a captured variable in a long-lived closure keeps its whole object graph alive. That is a memory leak in a managed language, and it looks exactly like one. The tools are the same as anywhere: measure allocations, look at the object graph with a memory profiler, and check statics first.",
+   'code': r'''using System;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
+
+class Program
+{
+    // a static cache with no bound is the classic managed leak: every entry lives forever
+    private static readonly ConcurrentDictionary<string, byte[]> Leaky = new();
+
+    // a bounded cache with eviction is the fix
+    private static readonly ConcurrentDictionary<string, byte[]> Bounded = new();
+    private const int MaxEntries = 1_000;
+
+    static void Cache(string key, byte[] value)
+    {
+        if (Bounded.Count >= MaxEntries)
+        {
+            foreach (var k in Bounded.Keys) { Bounded.TryRemove(k, out _); break; }
+        }
+        Bounded[key] = value;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static long MeasureAllocations()
+    {
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var buffer = new byte[1024];
+        for (var i = 0; i < 100; i++) buffer[i] = (byte)i;
+        return GC.GetAllocatedBytesForCurrentThread() - before;
+    }
+
+    static void Main()
+    {
+        Console.WriteLine($"allocated: {MeasureAllocations()} bytes for a 1 KB buffer");
+        Console.WriteLine($"gen0 collections: {GC.CollectionCount(0)}");
+        Cache("k1", new byte[2048]);
+        Console.WriteLine($"cached: {Bounded.Count}, heap: {GC.GetTotalMemory(false) / 1024} KB");
+        Leaky.Clear();      // static state outlives everything: clear it deliberately
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'Pattern matching and switch expressions',
+   'body': "Pattern matching lets a conditional express shape rather than a chain of casts. A type pattern with a designation, a property pattern, a relational pattern, a list pattern and a constant pattern all compose, and a switch expression turns them into a value rather than a statement, which is shorter and exhaustively checked when the compiler can prove it. The feature earns its place where the alternative is a chain of if statements each casting the same object, which is the shape of a command handler, a pricing rule or a parser. Two details matter. Order is significant in a switch expression, since the first matching arm wins, so put the specific patterns before the general ones. And a discard arm that throws is how you express this should be impossible, which turns a silent fall-through into a clear failure at the point where an assumption broke.",
+   'code': r'''using System;
+
+public abstract record Payment;
+public sealed record Card(string Last4, decimal Amount) : Payment;
+public sealed record Upi(string Handle, decimal Amount) : Payment;
+public sealed record Wallet(string Provider, decimal Amount) : Payment;
+public sealed record Cash(decimal Amount) : Payment;
+
+public static class Fees
+{
+    // a switch expression over shapes: order matters, specific before general
+    public static decimal FeeFor(Payment p) => p switch
+    {
+        Card { Amount: < 500m }                 => 0m,
+        Card                                    => Math.Round(p.Amount * 0.019m, 2),
+        Upi                                     => 0m,
+        Wallet { Provider: "acme-pay" }         => 0m,
+        Wallet                                  => Math.Round(p.Amount * 0.025m, 2),
+        Cash                                    => 10m,
+        _ => throw new ArgumentOutOfRangeException(nameof(p), p, "unknown payment type"),
+    };
+
+    public static string Describe(object value) => value switch
+    {
+        int n when n < 0                       => "negative int",
+        int n                                  => $"int {n}",
+        string { Length: 0 }                   => "empty string",
+        string s                               => $"string of {s.Length}",
+        decimal d                              => $"money {d:0.00}",
+        null                                   => "nothing",
+        _                                      => $"other {value.GetType().Name}",
+    };
+}
+
+class Program
+{
+    static void Main()
+    {
+        Payment[] payments = { new Card("4242", 400m), new Card("4242", 2000m), new Upi("a@b", 900m),
+                               new Wallet("acme-pay", 300m), new Cash(150m) };
+        foreach (var p in payments)
+            Console.WriteLine($"{p.GetType().Name,-6} {p.Amount,7} fee {Fees.FeeFor(p)}");
+
+        Console.WriteLine(Fees.Describe(42));
+        Console.WriteLine(Fees.Describe(""));
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'Reflection and attributes',
+   'body': "Reflection inspects and invokes types at run time: typeof and GetType give you a Type, and from it you can read properties, find attributes, create instances and call methods by name. Attributes are the declarative half, metadata attached to a type, member or parameter that something reads later, which is how serialisers, test runners, dependency injection and validators work without knowing your classes in advance. The cost is real. A reflective call is hundreds of times slower than a direct one, it defeats trimming and ahead-of-time compilation, and it turns a compile-time error into a run-time one. The pattern that holds up is to use reflection at startup, build and cache delegates or expressions once, and call those on the hot path. For anything performance-sensitive or trimmed, a source generator that emits the code at compile time gives the same convenience with none of the run-time cost.",
+   'code': r'''using System;
+using System.Linq;
+using System.Reflection;
+
+[AttributeUsage(AttributeTargets.Property)]
+public sealed class ColumnAttribute : Attribute
+{
+    public string Name { get; }
+    public ColumnAttribute(string name) => Name = name;
+}
+
+public sealed class OrderRow
+{
+    [Column("order_id")] public string Id { get; init; } = "";
+    [Column("total_minor")] public long TotalMinor { get; init; }
+    public string Internal { get; init; } = "not a column";
+}
+
+public static class MiniMapper
+{
+    public static string ToInsertSql<T>() where T : new()
+    {
+        var cols = typeof(T).GetProperties()
+            .Select(p => (Prop: p, Attr: p.GetCustomAttribute<ColumnAttribute>()))
+            .Where(x => x.Attr is not null)
+            .ToArray();
+
+        var names = string.Join(", ", cols.Select(c => c.Attr!.Name));
+        var values = string.Join(", ", cols.Select(c => "@" + c.Prop.Name));
+        return $"INSERT INTO {typeof(T).Name.ToLowerInvariant()} ({names}) VALUES ({values})";
+    }
+}
+
+class Program
+{
+    static void Main()
+    {
+        Console.WriteLine(MiniMapper.ToInsertSql<OrderRow>());
+
+        // reflection at startup, cached: never on a hot path
+        var type = typeof(OrderRow);
+        var setter = type.GetProperty(nameof(OrderRow.Id))!;
+        var instance = Activator.CreateInstance<OrderRow>();
+        setter.SetValue(instance, "ord_1");
+        Console.WriteLine($"set by reflection: {instance.Id}, attributes on the type: {type.GetProperties().Length}");
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'Async streams and IAsyncEnumerable',
+   'body': "IAsyncEnumerable<T> is a sequence that arrives asynchronously: await foreach consumes it, and an async iterator produces it with yield return inside an async method. It is the right shape for a paged API, a database reader or a file parsed line by line, because it streams instead of buffering, so memory stays flat no matter how many items the source has. Three details make it usable in production. Pass a CancellationToken and mark the parameter with EnumeratorCancellation so a caller's token reaches the iterator. Dispose is asynchronous too, which is why await foreach calls DisposeAsync, and that is what closes the reader or the response. And do not mix it with a Task that returns a list, because awaiting a list defeats the point: the caller gets everything at once and the streaming benefit disappears. Over an HTTP boundary it needs a streaming response or a gRPC stream, since a JSON array serialises to one document.",
+   'code': r'''using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+public static class Streams
+{
+    // an async iterator: one line at a time, constant memory
+    public static async IAsyncEnumerable<string> ReadLinesAsync(
+        string path, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        using var reader = new StreamReader(path);
+        while (!reader.EndOfStream)
+        {
+            ct.ThrowIfCancellationRequested();
+            var line = await reader.ReadLineAsync(ct);
+            if (line is not null) yield return line;
+        }
+    }
+
+    // paging over an API, yielding as pages arrive instead of buffering all of them
+    public static async IAsyncEnumerable<int> PagesAsync(int pages, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        for (var page = 1; page <= pages; page++)
+        {
+            await Task.Delay(50, ct);              // stands in for the HTTP call
+            yield return page;
+        }
+    }
+}
+
+class Program
+{
+    static async Task Main()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var total = 0;
+
+        await foreach (var page in Streams.PagesAsync(3, cts.Token))
+        {
+            total += page;
+            Console.WriteLine($"page {page}");
+        }
+        Console.WriteLine($"sum {total}");
+    }
+}''',
+   'lang': 'csharp'},
+  {'name': 'Performance profiling',
+   'body': "Profiling is a measurement discipline, and the first rule is to measure the build you ship: a Debug build has no optimisations and its timings mean nothing. Start with the cheapest instruments, counters for CPU, allocation rate, exception rate and garbage collections, because most slow services are allocation-bound rather than CPU-bound and the fix is a cache or a buffer rather than an algorithm. Then a trace, which shows which method is hot and, crucially, which caller made it hot. Only then a benchmark, with a tool designed for it, because a Stopwatch around a method in a console app measures the JIT and the first-call cost as much as the work. And be careful with micro-optimisation: a ten percent improvement in a method that is two percent of the request is worth nothing, while a synchronous HTTP call inside a loop is worth everything. Write the number down before and after, in the same environment.",
+   'code': r'''// dotnet tooling first, code second
+// dotnet-counters monitor -p <pid> System.Runtime
+// dotnet-trace collect -p <pid> --duration 00:00:20
+// dotnet-counters: cpu-usage, alloc-rate, exception-count, gen-2-gc-count
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+
+class Program
+{
+    static readonly List<int> Numbers = new();
+
+    // the fix that a profile usually points at: stop allocating per call
+    static long SumAllocating(int n)
+    {
+        long total = 0;
+        for (var i = 0; i < n; i++)
+        {
+            var row = new int[] { i, i * 2, i * 3 };     // a heap allocation per iteration
+            total += row[0] + row[1] + row[2];
+        }
+        return total;
+    }
+
+    static long SumStackAlloc(int n)
+    {
+        long total = 0;
+        Span<int> row = stackalloc int[3];               // no heap allocation at all
+        for (var i = 0; i < n; i++)
+        {
+            row[0] = i; row[1] = i * 2; row[2] = i * 3;
+            total += row[0] + row[1] + row[2];
+        }
+        return total;
+    }
+
+    static void Main()
+    {
+        const int n = 1_000_000;
+        SumAllocating(1_000); SumStackAlloc(1_000);      // warm up the JIT before timing
+
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var sw = Stopwatch.StartNew();
+        var a = SumAllocating(n);
+        sw.Stop();
+        Console.WriteLine($"allocating: {a} in {sw.ElapsedMilliseconds} ms, " +
+                          $"{GC.GetAllocatedBytesForCurrentThread() - before:N0} bytes");
+
+        before = GC.GetAllocatedBytesForCurrentThread();
+        sw.Restart();
+        var b = SumStackAlloc(n);
+        sw.Stop();
+        Console.WriteLine($"stackalloc: {b} in {sw.ElapsedMilliseconds} ms, " +
+                          $"{GC.GetAllocatedBytesForCurrentThread() - before:N0} bytes");
+    }
+}''',
+   'lang': 'csharp'},
  ],
 }
 
-PAGE['concepts'] += [
-  {'name': 'LINQ and deferred execution',
-   'body': 'A LINQ query does not run when you write it: it builds an IEnumerable that runs when something enumerates it. That laziness is the feature and the bug. Enumerate it twice and the query runs twice, which for a database means two round trips; enumerate it inside a loop and the cost multiplies; return it from a method and the caller gets a query that runs after your using block closed the connection. IQueryable is the same idea pushed into a provider, so the expression tree becomes SQL, which only works while the provider can translate it: one unsupported method call and EF either throws or silently pulls the whole table into memory.',
-   'lang': 'csharp',
-   'code': """var query = orders.Where(o => o.Status == Status.Open);   // nothing has run yet
-
-foreach (var o in query) { }        // first execution
-foreach (var o in query) { }        // second execution, same work again
-
-var list = query.ToList();          // materialise once, then reuse
-
-// the shape that costs you: a query inside a loop
-foreach (var id in ids)
-{
-    var order = db.Orders.FirstOrDefault(o => o.Id == id);   // one round trip per id
-}
-var all = db.Orders.Where(o => ids.Contains(o.Id)).ToList(); // one round trip
-
-// IQueryable translates, IEnumerable does not: AsEnumerable() moves the work to memory
-var inMemory = db.Orders.AsEnumerable().Where(o => Expensive(o));   // whole table, then filter
-var inSql = db.Orders.Where(o => o.Status == Status.Open).ToList();  // filter in the database
-
-// a closure capture bug: every handler sees the last value
-for (var i = 0; i < 3; i++)
-    actions.Add(() => Console.WriteLine(i));    // 3, 3, 3
-for (var i = 0; i < 3; i++)
-{
-    var captured = i;
-    actions.Add(() => Console.WriteLine(captured));   // 0, 1, 2
-}""",
-  },
-  {'name': 'async and await: what the thread pool is doing',
-   'body': 'An async method runs synchronously until the first await that has not completed, then returns a Task and gives the thread back. That is the whole trick: no thread waits for the database. The failure modes are all about breaking that. Blocking on a Task with .Result or .Wait ties up a pool thread while another thread does the work, and under load the pool grows slowly, so requests queue behind a pool that is starved. async void cannot be awaited and its exceptions crash the process. And ConfigureAwait(false) in library code avoids capturing a context you do not need.',
-   'lang': 'csharp',
-   'code': """public async Task<Order> GetAsync(string id, CancellationToken ct)
-{
-    var order = await _db.Orders.FindAsync(new[] { id }, ct);   // thread released here
-    if (order is null) throw new NotFoundException(id);
-    return order;
-}
-
-// the deadlock: blocking on async, and the thread pool starves under load
-var order = GetAsync("4471").Result;                 // do not
-
-// the shape that scales: async all the way up
-app.MapGet("/orders/{id}", async (string id, IOrderService svc, CancellationToken ct) =>
-    await svc.GetAsync(id, ct));
-
-// fire several at once, then wait for all of them
-var tasks = ids.Select(id => GetAsync(id, ct));
-var orders = await Task.WhenAll(tasks);
-
-// async void: no way to await it, and an exception here takes the process down
-async void FireAndForget() { await Task.Delay(100); throw new Exception("lost"); }
-
-// in library code, do not capture a context
-await _db.SaveAsync(ct).ConfigureAwait(false);""",
-  },
-  {'name': 'Exceptions, disposal and using',
-   'body': 'Exceptions in C# are for exceptional conditions, and they are expensive because they capture a stack trace. throw; preserves the stack and throw ex; resets it, which is why rethrowing badly makes production unreadable. Disposal is separate: anything holding a file handle, a connection or a timer implements IDisposable, and using guarantees the dispose runs even when an exception is thrown. IAsyncDisposable and await using are the same contract for async cleanup. Exception filters (when) let you catch only what you can handle without unwinding first.',
-   'lang': 'csharp',
-   'code': """public sealed class OrderReader : IDisposable
-{
-    private readonly FileStream _stream;
-    public OrderReader(string path) => _stream = File.OpenRead(path);
-    public void Dispose() => _stream.Dispose();
-}
-
-using (var reader = new OrderReader("orders.csv")) { /* disposed even on throw */ }
-using var reader2 = new OrderReader("orders.csv");     // same, scoped to the block
-
-// async cleanup
-await using var conn = new SqlConnection(cs);
-
-try
-{
-    await ProcessAsync(order);
-}
-catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.TooManyRequests)
-{
-    await Task.Delay(TimeSpan.FromSeconds(2));
-    throw;                                   // keeps the original stack
-}
-catch (Exception ex)
-{
-    _log.LogError(ex, "processing failed for {OrderId}", order.Id);
-    throw;                                   // never throw ex;
-}""",
-  },
-  {'name': 'Generics, interfaces and dependency injection',
-   'body': 'Generics give you compile time type safety without casting, and constraints (where T : class, new(), IComparable<T>) are what let the compiler call members on T. Interfaces are the seam that makes code testable, and in .NET the DI container is how the seam gets wired: services are registered with a lifetime, and the lifetime is where the bugs live. A singleton that takes a scoped dependency is a captive dependency: it holds one DbContext for the life of the process, which is both a memory leak and a concurrency bug.',
-   'lang': 'csharp',
-   'code': """public interface IOrderRepository
-{
-    Task<Order?> FindAsync(string id, CancellationToken ct);
-}
-
-public sealed class OrderRepository(AppDbContext db) : IOrderRepository
-{
-    public Task<Order?> FindAsync(string id, CancellationToken ct) =>
-        db.Orders.FirstOrDefaultAsync(o => o.Id == id, ct);
-}
-
-// registration: the lifetime is a decision, not a default
-builder.Services.AddScoped<IOrderRepository, OrderRepository>();
-builder.Services.AddSingleton<IClock, SystemClock>();
-builder.Services.AddHttpClient<IPricingClient, PricingClient>();   // pooled handler
-
-// the captive dependency: a singleton holding a scoped service
-public sealed class BadCache(AppDbContext db)   // registered as Singleton
-{
-    // one DbContext for the process: not thread safe, and never disposed
-}
-
-// generics with a constraint, so the compiler can use T
-public static T Max<T>(IEnumerable<T> items) where T : IComparable<T>
-    => items.Aggregate((a, b) => a.CompareTo(b) >= 0 ? a : b);""",
-  },
-  {'name': 'The garbage collector, and what it will not collect',
-   'body': 'The GC is generational: new objects go in gen 0, survivors are promoted to gen 1 and gen 2, and a gen 2 collection is the expensive one. It is tracing, not reference counting, so a cycle is collected as long as nothing outside the cycle points at it, which is the good news. The bad news is anything that keeps a reference alive: a static event handler, a cache with no eviction, a timer that is never disposed, a lambda subscribed to an event and never unsubscribed. Those are the leaks in managed code, and they look exactly like a leak in unmanaged code.',
-   'lang': 'csharp',
-   'code': """// a leak the GC cannot fix: the event holds the subscriber alive
-public sealed class PriceFeed
-{
-    public event EventHandler<decimal>? Updated;
-    public void Publish(decimal p) => Updated?.Invoke(this, p);
-}
-
-var feed = new PriceFeed();                 // long lived
-var page = new PricePage(feed);             // short lived, subscribes
-feed.Updated += page.OnPrice;               // feed now references page forever
-feed.Updated -= page.OnPrice;               // the line everyone forgets
-
-// the same shape with a lambda: you cannot unsubscribe what you cannot name
-feed.Updated += (_, p) => page.Render(p);   // page is pinned for the process lifetime
-
-// a cache with no bound is a leak with a friendly name
-private static readonly Dictionary<string, byte[]> _cache = new();   // grows forever
-
-// measure it instead of guessing
-GC.Collect();
-Console.WriteLine(GC.GetTotalMemory(forceFullCollection: true));
-Console.WriteLine($"{GC.CollectionCount(0)} {GC.CollectionCount(1)} {GC.CollectionCount(2)}");""",
-  },
-]
-
-PAGE['concepts'] += [
-  {'name': 'Pattern matching and switch expressions',
-   'body': 'Pattern matching turns a type test and a cast into one expression: `if (shape is Circle c)` binds c when the test passes. Switch expressions add ordering and exhaustiveness, property patterns match on members without naming them, and relational patterns (>= 1000) remove a layer of ifs. The practical value is that the compiler warns when a switch over an enum misses a case, so adding a case becomes a compile error at every call site instead of a silent default. List patterns (C# 11) match the shape of an array, which is how you write parsers without index arithmetic.',
-   'lang': 'csharp',
-   'code': """public abstract record Shape;
-public sealed record Circle(double Radius) : Shape;
-public sealed record Rect(double W, double H) : Shape;
-
-public static double Area(Shape shape) => shape switch
-{
-    Circle { Radius: <= 0 } => throw new ArgumentException("bad radius"),
-    Circle c                => Math.PI * c.Radius * c.Radius,
-    Rect { W: var w, H: var h } => w * h,
-    _                       => throw new ArgumentOutOfRangeException(nameof(shape))
-};
-
-// relational and logical patterns, instead of nested ifs
-public static string Band(decimal total) => total switch
-{
-    < 0 => "invalid",
-    < 1_000 => "small",
-    < 100_000 => "medium",
-    _ => "large"
-};
-
-// list patterns: first, middle, last, without index arithmetic
-public static bool IsCsvHeader(string[] row) => row is ["id", "amount", ..];
-
-// exhaustiveness: an enum switch with no default warns when a case is added
-public static decimal Fee(PaymentMethod m) => m switch
-{
-    PaymentMethod.Upi => 0m,
-    PaymentMethod.Card => 1.9m,
-    PaymentMethod.Neft => 2.5m
-};""",
-  },
-]
 
 PAGE['worked'] = [
   {'title': 'The API that froze at 200 requests per second',
