@@ -590,6 +590,15 @@ body.ionly .deep > #interview{padding-top:6px}
 .chip{font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;padding:7px 9px;border:1px solid var(--rule-strong);background:transparent;color:#3A322A;cursor:pointer}
 .chip.on{background:var(--ink);color:var(--paper);border-color:var(--ink)}
 .finder-count{margin-left:auto;font-family:var(--mono);font-size:10.5px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft)}
+/* interview filter chips: an even grid on phones, one row from 600px up */
+.ib-chips{display:grid;grid-template-columns:1fr 1fr;gap:8px;align-items:stretch}
+.ib-chips .chip{text-align:center;padding:9px 6px;font-size:10px;letter-spacing:.06em}
+.ib-chips .finder-count{grid-column:1/-1;margin:2px 0 0;text-align:left}
+@media (min-width:600px){
+  .ib-chips{display:flex;flex-wrap:wrap;align-items:center}
+  .ib-chips .chip{padding:7px 9px;font-size:10.5px;letter-spacing:.08em}
+  .ib-chips .finder-count{grid-column:auto;margin-left:auto}
+}
 .entry-interview{margin-left:6px;font-family:var(--mono);font-size:8.5px;letter-spacing:.1em;text-transform:uppercase;color:#8A5A22;border:1px solid #D8C3A2;background:#F6EEDF;padding:1px 4px;border-radius:2px}
 .interview-line{font-size:13.5px;color:#5C5147;margin:-8px 0 4px}
 .interview-line .itag{font-size:10px}
