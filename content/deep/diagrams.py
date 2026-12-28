@@ -735,3 +735,40 @@ DIAGRAMS["vertex-ai"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["cloud-run"] = {"concept": {
+  "Cold starts and minimum instances": {
+    "svg": chain([
+      {"t": "Request arrives at zero instances", "s": "the first call of the morning", "f": "fails here: a 30s client timeout, so the user sees an error while the instance is still starting"},
+      {"t": "Instance starts", "s": "image pull, runtime, imports", "f": "fails here: a 900MB image with build tools, so the cold start is several seconds"},
+      {"t": "Request is served", "s": "warm from here on", "f": "fails here: a heavy import inside the handler, so every request pays the cost again"},
+      {"t": "Traffic stops", "s": "instances scale down to zero", "f": "fails here: min-instances left at 0 for a service that must answer in 200ms at 9am"},
+      {"t": "Next morning", "s": "the same cold start, paid again", "f": "fails here: a warm floor bought without measuring, so the bill rises and latency was never the issue"},
+    ]),
+    "caption": "A cold start, and the five places it costs you.",
+    "steps": steps(
+      ("Request arrives at zero instances", "is the moment a cold start is paid", "an extra second or two on the first request", "a client timeout shorter than the cold start turns a slow response into an error: set client timeouts above the measured cold start"),
+      ("Instance starts", "pulls the image and boots the runtime", "a warm instance", "a large image with build tools dominates the start time: use a slim final stage and fewer layers"),
+      ("Request is served", "becomes a normal request", "a normal p95", "a heavy import at module load is paid by every cold instance: move it into the handler or a smaller image"),
+      ("Traffic stops", "scales to zero", "no cost while idle", "min-instances 0 on a latency-critical service is a decision to be slow at the start of the day: measure before accepting it"),
+      ("Next morning", "pays again", "a predictable warm floor", "buying min-instances without measuring pays for idle capacity and may not fix the real cause, which was often the image size"),
+    ),
+  },
+  "Revisions: immutable deploys and traffic splits": {
+    "svg": chain([
+      {"t": "Build an image with a real tag", "s": "bytes that never change", "f": "fails here: latest, so the same revision name can mean different code next week"},
+      {"t": "Deploy a revision with no traffic", "s": "a tag gives it its own URL", "f": "fails here: deploying straight to 100 percent, so a bad build meets every user at once"},
+      {"t": "Smoke test the tagged URL", "s": "health check and one real request", "f": "fails here: skipping it because the build passed, which proves nothing about runtime config"},
+      {"t": "Split traffic", "s": "10 percent canary", "f": "fails here: splitting without watching error rate and p95, so the canary runs blind"},
+      {"t": "Promote or roll back", "s": "one traffic command", "f": "fails here: rolling back by rebuilding, which is slow under pressure and may not reproduce the previous bytes"},
+    ]),
+    "caption": "A Cloud Run deploy, and where it goes wrong.",
+    "steps": steps(
+      ("Build an image with a real tag", "fixes the bytes a revision points at", "an immutable image digest", "a latest tag means a rollback can land on different code: tag with the version and let the digest pin it"),
+      ("Deploy a revision with no traffic", "proves it starts and serves", "a tagged revision URL", "deploying to full traffic makes the first user the test: deploy with --no-traffic and a tag"),
+      ("Smoke test the tagged URL", "checks runtime configuration", "a passing health check and one real request", "a green build says nothing about secrets, IAM or environment: hit the tagged URL"),
+      ("Split traffic", "measures the new revision on real traffic", "error rate and p95 per revision", "a split without monitoring is a slower rollout: watch the numbers, not the deploy log"),
+      ("Promote or roll back", "ends the deploy", "100 percent on one revision", "rebuilding to roll back is slow and unrepeatable: the previous revision is still there, so move traffic"),
+    ),
+  },
+}}
