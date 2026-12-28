@@ -18,26 +18,44 @@ PAGE = {
      {
       'name': 'Ports and adapters: inside and outside',
       'body': 'A port is a boundary the application declares, and an adapter is a thing outside that implements it. The application states what it needs from the world, a repository, a clock, a payment gateway, a message publisher, and what the world may ask of it, the use cases. The framework, the database and the queue then plug in from outside, and nothing in the middle imports them. That single rule is what the shape buys: the domain code can be read, tested and reasoned about without knowing whether it runs behind HTTP, a CLI or a consumer loop. The worked contrast that makes it concrete: a checkout use case that calls `orders.save(order)` depends on a port with two methods, while the same code calling `psycopg.connect(...).cursor().execute(...)` depends on a driver, a schema and a transaction model all at once. Both work; only the first can be tested without a database, and only the first survives a change of storage.',
-      'code': '''from typing import Protocol
+      'code': '''from dataclasses import dataclass
+from datetime import datetime
 
-# a driven port: what the application needs from the outside
+# the domain: no framework, no database, no HTTP. this is the inside.
+@dataclass(frozen=True)
+class Line:
+    sku: str
+    quantity: int
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    placed_at: datetime
+    lines: list[Line]
+
+@dataclass(frozen=True)
+class PlaceOrderCommand:
+    order_id: str
+    lines: list[Line]
+
+from typing import Protocol
+
 class Orders(Protocol):
-    def save(self, order: "Order") -> None:
+    def save(self, order: Order) -> None:
         raise NotImplementedError
     def by_id(self, order_id: str) -> "Order | None":
         raise NotImplementedError
 
 class Clock(Protocol):
-    def now(self) -> "datetime":
+    def now(self) -> datetime:
         raise NotImplementedError
 
-# the application, depending only on ports
 class PlaceOrder:
     def __init__(self, orders: Orders, clock: Clock) -> None:
         self.orders = orders
         self.clock = clock
 
-    def execute(self, cmd: "PlaceOrderCommand") -> str:
+    def execute(self, cmd: PlaceOrderCommand) -> str:
         order = Order(id=cmd.order_id, placed_at=self.clock.now(), lines=cmd.lines)
         self.orders.save(order)
         return order.id
@@ -47,15 +65,37 @@ class PostgresOrders:
     def __init__(self, pool) -> None:
         self.pool = pool
 
-    def save(self, order: "Order") -> None:
+    def save(self, order: Order) -> None:
         with self.pool.connection() as conn:
             conn.execute("insert into orders (id, placed_at) values (%s, %s)",
                          (order.id, order.placed_at))
 
     def by_id(self, order_id: str) -> "Order | None":
         with self.pool.connection() as conn:
-            row = conn.execute("select id, placed_at from orders where id = %s", (order_id,)).fetchone()
-        return Order(id=row[0], placed_at=row[1], lines=[]) if row else None''',
+            row = conn.execute("select id, placed_at from orders where id = %s",
+                               (order_id,)).fetchone()
+        return Order(id=row[0], placed_at=row[1], lines=[]) if row else None
+
+# a second adapter for the same port: the application cannot tell them apart
+class InMemoryOrders:
+    def __init__(self) -> None:
+        self.rows: dict[str, Order] = {}
+
+    def save(self, order: Order) -> None:
+        self.rows[order.id] = order
+
+    def by_id(self, order_id: str) -> "Order | None":
+        return self.rows.get(order_id)
+
+class FixedClock:
+    def now(self) -> datetime:
+        return datetime(2026, 3, 1, 12, 0, 0)
+
+if __name__ == "__main__":
+    use_case = PlaceOrder(orders=InMemoryOrders(), clock=FixedClock())
+    order_id = use_case.execute(PlaceOrderCommand(order_id="o-1", lines=[Line("SKU-1", 2)]))
+    print(order_id)          # o-1
+''',
       'lang': 'python',
      },
      {
@@ -99,14 +139,43 @@ if __name__ == "__main__":
      {
       'name': 'Ports: the interface the application declares',
       'body': 'A port belongs to the application, not to the thing that implements it, and the distinction is practical: the interface is written in the domain\'s language, with the domain\'s types, and only then does an adapter translate it into SQL, HTTP or protobuf. So a repository port takes an `Order` and returns an `Order`, not a row, not a cursor and not a page object. Two rules keep ports honest. Keep them narrow: a port with fourteen methods is usually three ports, and the one that is only used by a test is a sign the design is following the database rather than the use case. And return domain types: a port that returns `dict` moves the mapping problem into every caller, which is exactly the coupling the port was meant to remove. The port is also where the transaction boundary is expressed, whether that is an explicit unit of work or a context manager, because "save these two things together" is a promise the application needs and the adapter has to keep.',
-      'code': '''from typing import Protocol, Iterator
+      'code': '''from dataclasses import dataclass
+from datetime import datetime
+
+# the domain: no framework, no database, no HTTP. this is the inside.
+@dataclass(frozen=True)
+class Line:
+    sku: str
+    quantity: int
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    placed_at: datetime
+    lines: list[Line]
+
+@dataclass(frozen=True)
+class PlaceOrderCommand:
+    order_id: str
+    lines: list[Line]
+
+from typing import Iterator, Protocol
+
+@dataclass(frozen=True)
+class Reservation:
+    id: str
+    sku: str
+    quantity: int
+
+class OrderNotFound(Exception):
+    pass
 
 class OrderRepo(Protocol):
-    def add(self, order: "Order") -> None:
+    def add(self, order: Order) -> None:
         raise NotImplementedError
-    def get(self, order_id: str) -> "Order":
+    def get(self, order_id: str) -> Order:
         raise NotImplementedError          # raises OrderNotFound
-    def find_open_for_customer(self, customer_id: str) -> Iterator["Order"]:
+    def find_open_for_customer(self, customer_id: str) -> Iterator[Order]:
         raise NotImplementedError
 
 class UnitOfWork(Protocol):
@@ -119,17 +188,35 @@ class UnitOfWork(Protocol):
         raise NotImplementedError
 
 class Inventory(Protocol):
-    def reserve(self, sku: str, qty: int) -> "Reservation":
+    def reserve(self, sku: str, qty: int) -> Reservation:
         raise NotImplementedError
-    def release(self, reservation: "Reservation") -> None:
+    def release(self, reservation: Reservation) -> None:
         raise NotImplementedError
+
+# an adapter that satisfies OrderRepo, so the port is demonstrably implementable
+class InMemoryOrders:
+    def __init__(self) -> None:
+        self.rows: dict[str, Order] = {}
+
+    def add(self, order: Order) -> None:
+        self.rows[order.id] = order
+
+    def get(self, order_id: str) -> Order:
+        try:
+            return self.rows[order_id]
+        except KeyError:
+            raise OrderNotFound(order_id) from None
+
+    def find_open_for_customer(self, customer_id: str) -> Iterator[Order]:
+        return iter([o for o in self.rows.values() if o.id.startswith(customer_id)])
 
 # the anti-pattern the rule prevents: a port that leaks the database
 class BadRepo(Protocol):
     def execute(self, sql: str, params: tuple) -> list:
         raise NotImplementedError   # callers now know SQL
     def cursor(self) -> object:
-        raise NotImplementedError                            # callers now know psycopg''',
+        raise NotImplementedError   # callers now know psycopg
+''',
       'lang': 'python',
      },
      {
@@ -165,45 +252,145 @@ class StripePayments:
      {
       'name': "Cockburn's own account, and what he insists on",
       'body': "Alistair Cockburn's description is deliberately small, and two of his points are the ones people drop. First, the purpose is to let an application be driven equally by users, programs, tests and batch scripts, and to be developed and tested in isolation from its runtime devices and databases. That is why testing is not a benefit of the pattern but the reason for it: if the shape does not make a use case testable without a database, the shape has not been achieved. Second, the pattern is about the inside being unaware of the outside, not about a particular folder layout, a dependency injection framework or the number of layers. He also names the cost, which the summaries skip: more indirection, more interfaces, and a mapping layer that has to be written and maintained. His own framing is that it is for applications with a meaningful domain and several ways in or out, which is a narrower set than the places the pattern gets applied.",
-      'code': '''# the test that shows whether the shape was actually achieved: no database, no HTTP
+      'code': '''from dataclasses import dataclass
 from datetime import datetime
 
-class FixedClock:
+# the domain: no framework, no database, no HTTP. this is the inside.
+@dataclass(frozen=True)
+class Line:
+    sku: str
+    quantity: int
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    placed_at: datetime
+    lines: list[Line]
+
+@dataclass(frozen=True)
+class PlaceOrderCommand:
+    order_id: str
+    lines: list[Line]
+
+from typing import Protocol
+
+class Orders(Protocol):
+    def save(self, order: Order) -> None:
+        raise NotImplementedError
+    def by_id(self, order_id: str) -> "Order | None":
+        raise NotImplementedError
+
+class Clock(Protocol):
     def now(self) -> datetime:
-        return datetime(2026, 3, 1, 12, 0, 0)
+        raise NotImplementedError
+
+class PlaceOrder:
+    def __init__(self, orders: Orders, clock: Clock) -> None:
+        self.orders = orders
+        self.clock = clock
+
+    def execute(self, cmd: PlaceOrderCommand) -> str:
+        order = Order(id=cmd.order_id, placed_at=self.clock.now(), lines=cmd.lines)
+        self.orders.save(order)
+        return order.id
 
 class InMemoryOrders:
     def __init__(self) -> None:
-        self.rows: dict[str, "Order"] = {}
+        self.rows: dict[str, Order] = {}
 
-    def save(self, order: "Order") -> None:
+    def save(self, order: Order) -> None:
         self.rows[order.id] = order
 
     def by_id(self, order_id: str) -> "Order | None":
         return self.rows.get(order_id)
 
+class FixedClock:
+    def now(self) -> datetime:
+        return datetime(2026, 3, 1, 12, 0, 0)
+
+# the test that shows whether the shape was actually achieved: no database, no HTTP
 def test_place_order_without_infrastructure() -> None:
     orders, clock = InMemoryOrders(), FixedClock()
     use_case = PlaceOrder(orders=orders, clock=clock)
 
-    order_id = use_case.execute(PlaceOrderCommand(order_id="o-1", lines=[("SKU-1", 2)]))
+    order_id = use_case.execute(
+        PlaceOrderCommand(order_id="o-1", lines=[Line("SKU-1", 2)])
+    )
 
     saved = orders.by_id(order_id)
     assert saved is not None
     assert saved.placed_at == datetime(2026, 3, 1, 12, 0, 0)   # the clock is a port too
+    assert saved.lines == [Line("SKU-1", 2)]
 
-# if this test needs a container, a schema or a running server, the ports are in the
-# wrong place - and that is the check Cockburn's description is actually asking for.''',
+# if this test needs a container, a schema or a running server, the ports are in
+# the wrong place - and that is the check Cockburn's description is asking for.
+if __name__ == "__main__":
+    test_place_order_without_infrastructure()
+    print("passed without infrastructure")
+''',
       'lang': 'python',
      },
      {
       'name': 'Testing: the reason for the shape',
       'body': 'The pattern pays for itself in tests, and the tests have a shape of their own. Use cases are tested with in-memory adapters and a fixed clock, which makes them fast, deterministic and readable: no container, no schema, no network. Adapters are tested against the real thing, with a real Postgres in a container and a contract test that every implementation of the port must pass, so the fake and the real one cannot drift. Driving adapters get a thin test of their own, which asserts the translation: a 409 for out of stock, a 201 for success, the error body the client expects. What this buys is a test suite where a failure points at one layer. What it costs is discipline: a fake that behaves differently from the real adapter is worse than no fake, which is why the contract test is the piece that keeps the whole arrangement honest.',
-      'code': '''import pytest
+      'code': '''from dataclasses import dataclass
+from datetime import datetime
+
+# the domain: no framework, no database, no HTTP. this is the inside.
+@dataclass(frozen=True)
+class Line:
+    sku: str
+    quantity: int
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    placed_at: datetime
+    lines: list[Line]
+
+@dataclass(frozen=True)
+class PlaceOrderCommand:
+    order_id: str
+    lines: list[Line]
+
+from typing import Protocol, Iterator
+
+class OrderRepo(Protocol):
+    def save(self, order: Order) -> None:
+        raise NotImplementedError
+    def by_id(self, order_id: str) -> "Order | None":
+        raise NotImplementedError
+
+# one implementation that needs nothing, one that needs a pool. both are real
+# adapters; the contract below is what stops them drifting.
+class InMemoryOrders:
+    def __init__(self) -> None:
+        self.rows: dict[str, Order] = {}
+
+    def save(self, order: Order) -> None:
+        self.rows[order.id] = order
+
+    def by_id(self, order_id: str) -> "Order | None":
+        return self.rows.get(order_id)
+
+class PostgresOrders:
+    def __init__(self, pool) -> None:
+        self.pool = pool
+
+    def save(self, order: Order) -> None:
+        with self.pool.connection() as conn:
+            conn.execute("insert into orders (id, placed_at) values (%s, %s)",
+                         (order.id, order.placed_at))
+
+    def by_id(self, order_id: str) -> "Order | None":
+        with self.pool.connection() as conn:
+            row = conn.execute("select id, placed_at from orders where id = %s",
+                               (order_id,)).fetchone()
+        return Order(id=row[0], placed_at=row[1], lines=[]) if row else None
 
 # one contract, run against every implementation of the port
 class OrderRepoContract:
-    def make_repo(self) -> "OrderRepo":
+    def make_repo(self) -> OrderRepo:
         raise NotImplementedError
 
     def test_round_trip(self) -> None:
@@ -216,15 +403,21 @@ class OrderRepoContract:
         assert self.make_repo().by_id("nope") is None
 
 class TestInMemory(OrderRepoContract):
-    def make_repo(self):
+    def make_repo(self) -> OrderRepo:
         return InMemoryOrders()
 
 class TestPostgres(OrderRepoContract):
-    def make_repo(self):
-        return PostgresOrders(pool=test_pool)      # a real database, in a container
+    def make_repo(self) -> OrderRepo:
+        # a fixture that starts a container and hands over a real pool
+        return PostgresOrders(pool=test_pool)
 
-# the fake and the real adapter cannot drift, because the same contract runs on both.
-# a fake that behaves differently is worse than no fake at all.''',
+# the fake and the real adapter cannot drift, because the same contract runs on
+# both. a fake that behaves differently is worse than no fake at all.
+if __name__ == "__main__":
+    TestInMemory().test_round_trip()
+    TestInMemory().test_missing_returns_none()
+    print("in-memory adapter satisfies the contract")
+''',
       'lang': 'python',
      },
      {
@@ -389,8 +582,49 @@ class CancelOrder:
      {
       'name': 'Configuration at the edges',
       'body': 'Configuration is an outside concern, so it belongs in the adapters and in the composition root, never in the domain. The practical shape: each adapter takes its own settings as constructor arguments, the composition root reads the environment once and builds the object graph, and the use case receives an interface with no knowledge of where the value came from. That keeps three things true. The domain can be tested with a literal instead of a settings object. A missing setting fails at startup rather than on the first request that needs it. And the same adapter can be pointed at a test container, a staging service and production by constructing it differently, which is the whole point of the pattern. The anti-pattern is a global settings module imported everywhere: it makes the dependency invisible, which is exactly what the ports were meant to fix, and it turns every test into a test of the environment.',
-      'code': '''import os
-from dataclasses import dataclass
+      'code': '''from dataclasses import dataclass
+from datetime import datetime
+
+# the domain: no framework, no database, no HTTP. this is the inside.
+@dataclass(frozen=True)
+class Line:
+    sku: str
+    quantity: int
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    placed_at: datetime
+    lines: list[Line]
+
+@dataclass(frozen=True)
+class PlaceOrderCommand:
+    order_id: str
+    lines: list[Line]
+
+from typing import Protocol
+
+class Orders(Protocol):
+    def save(self, order: Order) -> None:
+        raise NotImplementedError
+    def by_id(self, order_id: str) -> "Order | None":
+        raise NotImplementedError
+
+class Clock(Protocol):
+    def now(self) -> datetime:
+        raise NotImplementedError
+
+class PlaceOrder:
+    def __init__(self, orders: Orders, clock: Clock) -> None:
+        self.orders = orders
+        self.clock = clock
+
+    def execute(self, cmd: PlaceOrderCommand) -> str:
+        order = Order(id=cmd.order_id, placed_at=self.clock.now(), lines=cmd.lines)
+        self.orders.save(order)
+        return order.id
+
+import os
 
 @dataclass(frozen=True)
 class DbSettings:
@@ -405,20 +639,52 @@ class PaymentSettings:
 def load_settings() -> tuple[DbSettings, PaymentSettings]:
     # read once, at the edge, and fail loudly if something is missing
     return (
-        DbSettings(dsn=os.environ["DATABASE_URL"], pool_size=int(os.environ.get("DB_POOL", "5"))),
-        PaymentSettings(api_key=os.environ["PAYMENTS_KEY"], currency=os.environ.get("CURRENCY", "INR")),
+        DbSettings(dsn=os.environ["DATABASE_URL"],
+                   pool_size=int(os.environ.get("DB_POOL", "5"))),
+        PaymentSettings(api_key=os.environ["PAYMENTS_KEY"],
+                        currency=os.environ.get("CURRENCY", "INR")),
     )
 
-def build_app() -> "App":
-    db, payments = load_settings()
-    pool = create_pool(db.dsn, size=db.pool_size)
-    return App(
-        place_order=PlaceOrder(orders=PostgresOrders(pool), clock=SystemClock()),
-        payments=StripePayments(client=stripe.Client(payments.api_key), currency=payments.currency),
-    )
+class SystemClock:
+    def now(self) -> datetime:
+        return datetime.now()
 
-# and the test builds the same use case with a literal, no environment at all:
-#   PlaceOrder(orders=InMemoryOrders(), clock=FixedClock())''',
+class PostgresOrders:
+    def __init__(self, pool) -> None:
+        self.pool = pool
+
+    def save(self, order: Order) -> None:
+        with self.pool.connection() as conn:
+            conn.execute("insert into orders (id, placed_at) values (%s, %s)",
+                         (order.id, order.placed_at))
+
+    def by_id(self, order_id: str) -> "Order | None":
+        with self.pool.connection() as conn:
+            row = conn.execute("select id, placed_at from orders where id = %s",
+                               (order_id,)).fetchone()
+        return Order(id=row[0], placed_at=row[1], lines=[]) if row else None
+
+def build_use_case(db: DbSettings, pool) -> PlaceOrder:
+    # wiring happens here, at the edge, and only here
+    return PlaceOrder(orders=PostgresOrders(pool), clock=SystemClock())
+
+if __name__ == "__main__":
+    # the test builds the same use case with a literal, no environment at all:
+    class InMemoryOrders:
+        def __init__(self) -> None:
+            self.rows: dict[str, Order] = {}
+        def save(self, order: Order) -> None:
+            self.rows[order.id] = order
+        def by_id(self, order_id: str) -> "Order | None":
+            return self.rows.get(order_id)
+
+    class FixedClock:
+        def now(self) -> datetime:
+            return datetime(2026, 3, 1, 12, 0, 0)
+
+    use_case = PlaceOrder(orders=InMemoryOrders(), clock=FixedClock())
+    print(use_case.execute(PlaceOrderCommand("o-1", [Line("SKU-1", 1)])))
+''',
       'lang': 'python',
      },
      {
