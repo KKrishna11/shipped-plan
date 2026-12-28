@@ -595,3 +595,67 @@ VIDEOS = {
   "why": "A friendly, well paced introduction to charting data from an API, useful for the data flow and for seeing a chart change over time. It does not cover decimation or large data sets, so the performance material here has no good video in this pool.",
  },
 }
+
+# the two standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "Stacking and grouping",
+  "body": "A stacked chart shows a total and its parts in one shape, and the decision that matters is whether the parts are comparable. Stack the things that add up to a meaningful whole, revenue by channel, tickets by severity, and never stack things that do not, two conversion rates or a price and a count, because the top of the stack is then a number that means nothing. In Chart.js stacking is a scale option, not a dataset one: set stacked to true on the x and y scales and every dataset stacks on that axis, while setting it on the dataset alone changes nothing, which is the mistake people make first. A mixed chart is where grouping shows up: two y axes, one stacked set on the left and a line on the right, with yAxisID on each dataset so the line is not stacked into the bars. Keep it to two axes, label both, and put the units in the axis title, because a reader cannot tell a percentage from a count by colour.",
+  "code": r'''const ctx = document.getElementById('revenue').getContext('2d');
+
+new Chart(ctx, {
+  type: 'bar',
+  data: {
+    labels: ['Jul', 'Aug', 'Sep', 'Oct'],
+    datasets: [
+      { label: 'Web',   data: [120, 140, 155, 170], backgroundColor: '#1f6feb' },
+      { label: 'App',   data: [80, 95, 130, 150],   backgroundColor: '#2ea043' },
+      { label: 'Store', data: [40, 45, 42, 60],     backgroundColor: '#d29922' },
+      { label: 'Conversion %', data: [2.1, 2.3, 2.2, 2.6], type: 'line',
+        yAxisID: 'pct', borderColor: '#f85149', tension: 0.3 },
+    ],
+  },
+  options: {
+    scales: {
+      x: { stacked: true },                  // stacking is a scale option, not a dataset one
+      y: { stacked: true, title: { display: true, text: 'Revenue (thousands)' } },
+      pct: { position: 'right', stacked: false, min: 0, max: 5,   // the line keeps its own axis
+             title: { display: true, text: 'Conversion %' },
+             grid: { drawOnChartArea: false } },
+    },
+    plugins: { tooltip: { mode: 'index', intersect: false } },
+  },
+});''',
+  "lang": "javascript"},
+ {"name": "Exporting images",
+  "body": "A Chart.js chart is already a canvas, so exporting is toDataURL or toBlob on that canvas, and the detail that decides whether it works is timing: the chart draws asynchronously, so an export taken immediately after construction is a blank image. Wait for the animation to finish, either by disabling it or by hooking the animation's onComplete, then export. Two further problems appear the moment the image leaves the page. A responsive chart exports at its current pixel size, so a chart on a phone exports small, and the fix is a temporary resize or a second hidden chart rendered at the size you want. And a canvas with text in a custom font exports with the fallback font if the font has not finished loading, which is why document.fonts.ready is worth awaiting. For a report, export a PNG at two or three times the display size and put the numbers in a caption, because a chart image whose axis labels do not survive the resize is not evidence.",
+  "code": r'''async function exportChart(chart, { width = 1200, height = 600, scale = 2 } = {}) {
+  await document.fonts.ready;                 // a custom font that has not loaded exports as fallback
+
+  const canvas = chart.canvas;
+  const before = { w: canvas.width, h: canvas.height };
+
+  canvas.width = width * scale;               // render at the size the image needs
+  canvas.height = height * scale;
+  chart.resize(width, height);
+  chart.update('none');                       // 'none' skips the animation, so nothing is mid-draw
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png', 1.0));
+
+  canvas.width = before.w;                    // restore the chart on the page
+  canvas.height = before.h;
+  chart.resize();
+  chart.update('none');
+
+  return blob;
+}
+
+document.getElementById('download').addEventListener('click', async () => {
+  const chart = Chart.getChart('revenue');
+  const blob = await exportChart(chart, { width: 1200, height: 600, scale: 2 });
+  const url = URL.createObjectURL(blob);
+  const a = Object.assign(document.createElement('a'), { href: url, download: 'revenue.png' });
+  a.click();
+  URL.revokeObjectURL(url);
+});''',
+  "lang": "javascript"},
+]
