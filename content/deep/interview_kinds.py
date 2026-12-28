@@ -26,3 +26,6 @@ KINDS["fine-tuning-lora-and-qlora"] = ["fundamentals", "fundamentals", "fundamen
 
 KINDS["multimodal-llms"] = ["fundamentals", "system design", "system design", "debugging", "debugging",
                               "fundamentals", "system design", "debugging", "system design", "system design"]
+
+KINDS["model-selection-and-inference-optimization"] = ["system design", "system design", "fundamentals", "system design", "debugging",
+                                                           "debugging", "system design", "system design", "fundamentals", "debugging"]
