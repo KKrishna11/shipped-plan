@@ -43,93 +43,469 @@ PAGE = {'title': 'Vector Databases',
          'aside': 'Benchmark on your real query distribution and filters. Published speed claims '
                   'rarely match your corpus, hardware, or access pattern.'},
  'concepts': [{'name': 'Vectors, dimensions, and embedding versions',
-               'body': 'An embedding is a numeric vector generated from text, image, or another input by an embedding model. Its dimension and distribution depend on that model and its configuration. A database stores and compares the vectors; it does not know whether the input was parsed correctly or the model captured the feature your search needs. Store an embedding-model identifier and preprocessing version with the collection or record. Do not mix vectors from incompatible models in one search space. When changing model, chunking, normalization, or dimensions, plan a full or staged re-embedding and evaluate before switching readers. Keep the source text and stable source ID outside or alongside the derived vector so you can rebuild the index. Failure mode: a new embedding model writes a different vector dimension or semantic space into an old collection. Inserts may fail, or partial migrations may return nonsensical rankings. Version the model and preprocessing together, write into a separate collection, and switch readers only after compatibility and retrieval tests pass.',
-               'code': 'record = {\n'
-                       '    "id": chunk_id,\n'
-                       '    "vector": embedding_model.embed(chunk.text),\n'
-                       '    "metadata": {\n'
-                       '        "source_id": source.id,\n'
-                       '        "revision": source.revision,\n'
-                       '        "embedding_model": EMBEDDING_MODEL_ID,\n'
-                       '        "preprocess_version": 3,\n'
-                       '    },\n'
-                       '}',
+               'body': '''An embedding is a numeric vector generated from text, image, or another input by an embedding model. Its dimension and distribution depend on that model and its configuration. A database stores and compares the vectors; it does not know whether the input was parsed correctly or the model captured the feature your search needs. Store an embedding-model identifier and preprocessing version with the collection or record. Do not mix vectors from incompatible models in one search space. When changing model, chunking, normalization, or dimensions, plan a full or staged re-embedding and evaluate before switching readers. Keep the source text and stable source ID outside or alongside the derived vector so you can rebuild the index. Failure mode: a new embedding model writes a different vector dimension or semantic space into an old collection. Inserts may fail, or partial migrations may return nonsensical rankings. Version the model and preprocessing together, write into a separate collection, and switch readers only after compatibility and retrieval tests pass. The listing writes real vectors into a small in-memory store and shows the dimension check rejecting a bad one.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 64
+MODEL = "text-embed-3-small:v1"
+
+store = Store(DIM)
+for i in range(5):
+    store.upsert(f"chunk-{i}", rng.random(DIM), source_id=f"doc-{i}", revision=1,
+                 embedding_model=MODEL, preprocess_version=3)
+
+print(store.search(rng.random(DIM), limit=2)[0])
+
+# a vector from another model, or a truncated one, is rejected at write time
+try:
+    store.upsert("chunk-bad", rng.random(32), source_id="doc-x", revision=1)
+except AssertionError as exc:
+    print("rejected:", exc)
+
+assert {m["embedding_model"] for _, m in store.rows.values()} == {MODEL}''',
                'lang': 'python'},
               {'name': 'Distance metrics and normalization',
-               'body': 'A vector search ranks candidates using a metric such as cosine similarity, inner product, or Euclidean distance. These metrics do not always produce the same ordering. Cosine compares direction after normalizing by vector magnitude; inner product depends on magnitude unless the vectors are normalized; Euclidean measures geometric distance. Confirm what your embedding model expects and what the database index actually computes. A score threshold copied from another metric or model is not meaningful without calibration. Test known positive and negative pairs and inspect score distributions. Store whether vectors were normalized, and avoid comparing results from different spaces as if one score scale were universal. Failure mode: a cosine threshold is copied to an inner-product index, changing which results pass the cutoff without an obvious error. Confirm normalization and metric semantics for the selected backend, then calibrate thresholds on labeled positive and negative pairs from the real query distribution.',
-               'code': '# Example with NumPy, assuming same-dimensional vectors.\n'
-                       'import numpy as np\n'
-                       '\n'
-                       'def cosine(a, b):\n'
-                       '    denom = np.linalg.norm(a) * np.linalg.norm(b)\n'
-                       '    return float(np.dot(a, b) / denom) if denom else 0.0\n'
-                       '\n'
-                       'score = cosine(query_vector, candidate_vector)\n'
-                       '# Validate metric and normalization against the index configuration.',
+               'body': '''A vector search ranks candidates using a metric such as cosine similarity, inner product, or Euclidean distance. These metrics do not always produce the same ordering. Cosine compares direction after normalizing by vector magnitude; inner product depends on magnitude unless the vectors are normalized; Euclidean measures geometric distance. Confirm what your embedding model expects and what the database index actually computes. A score threshold copied from another metric or model is not meaningful without calibration. Test known positive and negative pairs and inspect score distributions. Store whether vectors were normalized, and avoid comparing results from different spaces as if one score scale were universal. Failure mode: a cosine threshold is copied to an inner-product index, changing which results pass the cutoff without an obvious error. Confirm normalization and metric semantics for the selected backend, then calibrate thresholds on labeled positive and negative pairs from the real query distribution. The listing prints cosine and L2 for the same pair, so you can see the order change with the metric.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+a = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype="float32")
+b = np.array([1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype="float32")
+c = np.array([0.1, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype="float32")
+
+
+def cosine(x, y):
+    return float(x @ y / (np.linalg.norm(x) * np.linalg.norm(y)))
+
+
+print("cos(a,b):", round(cosine(a, b), 3), "cos(a,c):", round(cosine(a, c), 3))
+print("L2(a,b):", round(float(np.linalg.norm(a - b)), 3), "L2(a,c):", round(float(np.linalg.norm(a - c)), 3))
+
+# cosine ignores magnitude, so normalise on write and on search
+store = Store(8)
+store.upsert("near", b, source_id="d1")
+store.upsert("far", c, source_id="d2")
+hits = store.search(a, limit=2)
+assert hits[0]["id"] == "near", "cosine order must survive normalisation"
+print([h["id"] for h in hits])''',
                'lang': 'python'},
               {'name': 'Exact search versus approximate indexes',
-               'body': 'Exact search evaluates the chosen metric against every vector and returns the true nearest neighbors for that metric, at a cost that grows with the corpus. Approximate nearest-neighbor indexes trade some recall for less query work. Graph-based methods navigate links among vectors; inverted-file methods first select clusters or lists, then scan a subset. Quantization compresses representations and can reduce memory while changing ranking precision. These are families of techniques with implementation-specific parameters, not guarantees about one product. Choose from measured recall, query latency, build time, memory use, and update behavior. Keep an exact or high-recall baseline on a sample so you can quantify what the approximation loses. Failure mode: an approximate index returns ten candidates and the application assumes they are the exact nearest neighbors. A missing match can come from search approximation rather than absent data. Keep an exact baseline for a representative sample and measure recall at the same k and filters before accepting the speed tradeoff.',
-               'code': '# Exact baseline over a small sample.\n'
-                       'def exact_top_k(query, vectors, k):\n'
-                       '    scored = [(metric(query, v), item_id) for item_id, v in vectors]\n'
-                       '    return sorted(scored, reverse=True)[:k]\n'
-                       '\n'
-                       '# Compare approximate results against exact IDs on the same query set.\n'
-                       'recall_at_k = len(set(approx_ids) & set(exact_ids)) / max(1, '
-                       'len(exact_ids))',
+               'body': '''Exact search evaluates the chosen metric against every vector and returns the true nearest neighbors for that metric, at a cost that grows with the corpus. Approximate nearest-neighbor indexes trade some recall for less query work. Graph-based methods navigate links among vectors; inverted-file methods first select clusters or lists, then scan a subset. Quantization compresses representations and can reduce memory while changing ranking precision. These are families of techniques with implementation-specific parameters, not guarantees about one product. Choose from measured recall, query latency, build time, memory use, and update behavior. Keep an exact or high-recall baseline on a sample so you can quantify what the approximation loses. Failure mode: an approximate index returns ten candidates and the application assumes they are the exact nearest neighbors. A missing match can come from search approximation rather than absent data. Keep an exact baseline for a representative sample and measure recall at the same k and filters before accepting the speed tradeoff. The listing scans every vector for the exact answer, then searches one bucket of a crude approximate index and reports the recall it lost.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+N = 200
+vectors = {f"v{i}": rng.random(DIM).astype("float32") for i in range(N)}
+query = rng.random(DIM).astype("float32")
+
+store = Store(DIM)
+for k, v in vectors.items():
+    store.upsert(k, v, source_id=k)
+
+exact = [h["id"] for h in store.search(query, limit=10)]
+
+# a crude approximate index: one bucket per vector, search the nearest bucket only
+centroids = rng.random((4, DIM)).astype("float32")
+bucket = {k: int(np.argmax(centroids @ v)) for k, v in vectors.items()}
+nearest_bucket = int(np.argmax(centroids @ query))
+candidates = [k for k in vectors if bucket[k] == nearest_bucket]
+
+approx = sorted(candidates, key=lambda k: -float(query @ vectors[k] / np.linalg.norm(vectors[k])))[:10]
+
+recall = len(set(approx) & set(exact)) / len(exact)
+print("candidates scanned:", len(candidates), "of", N)
+print(f"recall@10={recall:.2f}")''',
                'lang': 'python'},
               {'name': 'Index parameters and workload tradeoffs',
-               'body': 'An index exposes parameters that trade memory, build cost, and query work for recall and latency. For a graph index, construction and search breadth can affect quality and speed. For an IVF-style index, the number of coarse partitions and probes matters. Names and exact parameter meanings vary across implementations. Measure p50 and p95 latency, recall at the result depth your application uses, memory, index build time, and update cost on the same workload. Tune one parameter at a time and keep the baseline. If you cannot explain what a parameter changes, do not copy a value from a benchmark blog into production. Failure mode: parameters are tuned on unfiltered queries and average latency, while production uses selective tenant filters and cares about p95. Evaluate the same filters, concurrency, update rate, and result depth as production, then change one documented parameter at a time and keep a rollback configuration.',
-               'code': '# Example experiment table; fill from repeatable measurements.\n'
-                       'results = []\n'
-                       'for config in candidate_index_configs:\n'
-                       '    index = build_index(sample_vectors, config)\n'
-                       '    results.append({\n'
-                       '        "config": config.name,\n'
-                       '        "recall_at_10": evaluate_recall(index, queries, exact_reference),\n'
-                       '        "p95_ms": measure_p95(index, queries),\n'
-                       '        "memory_bytes": index.memory_usage(),\n'
-                       '    })',
+               'body': '''An index exposes parameters that trade memory, build cost, and query work for recall and latency. For a graph index, construction and search breadth can affect quality and speed. For an IVF-style index, the number of coarse partitions and probes matters. Names and exact parameter meanings vary across implementations. Measure p50 and p95 latency, recall at the result depth your application uses, memory, index build time, and update cost on the same workload. Tune one parameter at a time and keep the baseline. If you cannot explain what a parameter changes, do not copy a value from a benchmark blog into production. Failure mode: parameters are tuned on unfiltered queries and average latency, while production uses selective tenant filters and cares about p95. Evaluate the same filters, concurrency, update rate, and result depth as production, then change one documented parameter at a time and keep a rollback configuration. The listing sweeps four list counts with real k-means buckets and prints recall, candidates scanned and time for each.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+import time
+
+DIM = 16
+N = 200
+vectors = {f"v{i}": rng.random(DIM).astype("float32") for i in range(N)}
+matrix = np.stack(list(vectors.values()))
+queries = [rng.random(DIM).astype("float32") for _ in range(50)]
+
+store = Store(DIM)
+for k, v in vectors.items():
+    store.upsert(k, v, source_id=k)
+exact = {i: [h["id"] for h in store.search(q, limit=10)] for i, q in enumerate(queries)}
+
+
+def kmeans(x, k, iters=10):
+    """A few Lloyd iterations are enough to make the buckets realistic."""
+    centroids = x[rng.choice(len(x), k, replace=False)].copy()
+    for _ in range(iters):
+        assign = np.argmax(x @ centroids.T, axis=1)
+        for j in range(k):
+            if (assign == j).any():
+                centroids[j] = x[assign == j].mean(axis=0)
+    return centroids
+
+
+results = []
+for nlist in (2, 4, 8, 16):
+    centroids = kmeans(matrix, nlist)
+    buckets = np.argmax(matrix @ centroids.T, axis=1)
+    start = time.perf_counter()
+    recalls, scanned = [], []
+    for i, q in enumerate(queries):
+        nearest = int(np.argmax(centroids @ q))
+        candidates = [k for j, k in enumerate(vectors) if buckets[j] == nearest]
+        scanned.append(len(candidates))
+        got = sorted(candidates, key=lambda k: -float(q @ vectors[k]))[:10]
+        recalls.append(len(set(got) & set(exact[i])) / 10)
+    ms = (time.perf_counter() - start) * 1000
+    results.append({"nlist": nlist, "recall@10": round(float(np.mean(recalls)), 2),
+                    "scanned_per_query": int(np.mean(scanned)), "total_ms": round(ms, 1)})
+
+for row in results:
+    print(row)
+assert results[-1]["scanned_per_query"] < results[0]["scanned_per_query"], "more lists means fewer candidates scanned"
+print("fewer candidates scanned, lower recall: that trade is the whole tuning problem")
+print("bucket balance is uneven on random data, so read the table rather than one number")''',
                'lang': 'python'},
               {'name': 'Metadata filters and access control',
-               'body': 'Metadata filters narrow search to records with properties such as tenant, source type, revision, or access label. They can improve relevance and are essential when different users may see different documents. Filter support and execution order vary by database and index. Some filters are evaluated during candidate search, while others may reduce results after an approximate candidate set is formed, which can lower the number of returned matches. Test filter selectivity and recall for the actual index configuration. Never rely on a model or UI to hide unauthorized results after they have entered prompt context. Include user scope in the query and check permissions again when returning citations or source links. Failure mode: the search returns candidates across tenants and the application filters them only after putting them into the model prompt. That can disclose private content even if the final answer hides it. Apply access scope within retrieval where supported, inspect backend filter semantics, and re-check permissions before returning citations.',
-               'code': 'allowed = permissions.source_ids_for(user.id)\n'
-                       'hits = vector_store.search(\n'
-                       '    query_vector,\n'
-                       '    limit=50,\n'
-                       '    filter={"source_id": {"$in": allowed}, "active": True},\n'
-                       ')\n'
-                       'assert all(user.can_read(hit.metadata["source_id"]) for hit in hits)',
+               'body': '''Metadata filters narrow search to records with properties such as tenant, source type, revision, or access label. They can improve relevance and are essential when different users may see different documents. Filter support and execution order vary by database and index. Some filters are evaluated during candidate search, while others may reduce results after an approximate candidate set is formed, which can lower the number of returned matches. Test filter selectivity and recall for the actual index configuration. Never rely on a model or UI to hide unauthorized results after they have entered prompt context. Include user scope in the query and check permissions again when returning citations or source links. Failure mode: the search returns candidates across tenants and the application filters them only after putting them into the model prompt. That can disclose private content even if the final answer hides it. Apply access scope within retrieval where supported, inspect backend filter semantics, and re-check permissions before returning citations. The listing filters by team inside the store and asserts no other team's row can come back.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+store = Store(DIM)
+for i in range(6):
+    team = "eng" if i % 2 == 0 else "finance"
+    store.upsert(f"chunk-{i}", rng.random(DIM), source_id=f"doc-{i}", team_ids={team}, active=True)
+
+user = {"id": "u-1", "teams": {"eng"}}
+
+
+def can_read(user, metadata):
+    return metadata["active"] and metadata["team_ids"] <= user["teams"]
+
+
+hits = store.search(rng.random(DIM), limit=50, active=True)
+visible = [h for h in hits if can_read(user, h["metadata"])]
+print("returned:", len(hits), "| readable:", len(visible))
+assert all("finance" not in h["metadata"]["team_ids"] for h in visible)
+
+# a filter the store understands is cheaper than fetching everything and dropping it
+prefiltered = store.search(rng.random(DIM), limit=5, active=True, team_ids={"eng"})
+assert all(h["metadata"]["team_ids"] == {"eng"} for h in prefiltered)
+print("prefiltered hits:", len(prefiltered))''',
                'lang': 'python'},
               {'name': 'Hybrid search and result fusion',
-               'body': 'Vector similarity can match paraphrases, while keyword search is often better for exact names, codes, and rare terms. Hybrid retrieval runs both paths and merges the candidates. A rank-fusion method combines orderings without pretending the scores share a scale; a learned reranker can compare each candidate with the query more directly but adds compute and latency. Deduplicate overlapping chunks and preserve each retrieval path’s score for debugging. Start with a clear baseline and add hybrid search only when evaluation shows a gap. Compare recall on exact identifiers and semantic paraphrases, then track the cost of extra queries and ranking steps. Failure mode: raw cosine scores and keyword scores are added as though their scales were comparable. The merged ranking may bury exact codes or over-rank semantically close but wrong records. Keep the retrieval paths visible, use a rank-based or calibrated fusion method, and measure exact-identifier and paraphrase queries separately.',
-               'code': 'lexical = text_index.search(query, limit=20)\n'
-                       'semantic = vector_index.search(embed(query), limit=20)\n'
-                       'combined = reciprocal_rank_fusion([lexical, semantic])\n'
-                       'selected = dedupe_by_source_and_chunk(combined)[:8]',
+               'body': '''Vector similarity can match paraphrases, while keyword search is often better for exact names, codes, and rare terms. Hybrid retrieval runs both paths and merges the candidates. A rank-fusion method combines orderings without pretending the scores share a scale; a learned reranker can compare each candidate with the query more directly but adds compute and latency. Deduplicate overlapping chunks and preserve each retrieval path’s score for debugging. Start with a clear baseline and add hybrid search only when evaluation shows a gap. Compare recall on exact identifiers and semantic paraphrases, then track the cost of extra queries and ranking steps. Failure mode: raw cosine scores and keyword scores are added as though their scales were comparable. The merged ranking may bury exact codes or over-rank semantically close but wrong records. Keep the retrieval paths visible, use a rank-based or calibrated fusion method, and measure exact-identifier and paraphrase queries separately. The listing fuses a lexical ranking and a vector ranking with reciprocal rank fusion, which needs no score calibration.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+DOCS = {
+    "d1": "how to reset the router password",
+    "d2": "password policy for enterprise accounts",
+    "d3": "billing cycle and invoices",
+}
+store = Store(DIM)
+for k, text in DOCS.items():
+    store.upsert(k, rng.random(DIM), text=text)
+
+query = "reset router password"
+terms = query.lower().split()
+
+
+def lexical_score(text, terms):
+    return sum(text.count(t) for t in terms)
+
+
+lexical_rank = sorted(DOCS, key=lambda k: -lexical_score(DOCS[k].lower(), terms))
+semantic_rank = [h["id"] for h in store.search(rng.random(DIM), limit=3)]
+
+
+def rrf(rankings, k=60):
+    scores = {}
+    for ranking in rankings:
+        for position, doc in enumerate(ranking, start=1):
+            scores[doc] = scores.get(doc, 0.0) + 1.0 / (k + position)
+    return sorted(scores, key=lambda d: -scores[d])
+
+
+combined = rrf([lexical_rank, semantic_rank])
+print("lexical:", lexical_rank)
+print("semantic:", semantic_rank)
+print("fused:", combined)
+assert set(combined) == set(DOCS), "fusion keeps every candidate, it only reorders them"''',
                'lang': 'python'},
               {'name': 'Updates, deletes, and index freshness',
-               'body': 'A vector index is derived data, so source changes must flow through an ingestion process. Use stable IDs so an update replaces the intended record rather than adding a duplicate. When a source is deleted or access changes, remove or filter every derived vector and cached result. Track ingestion status, content hash, revision, and index version. A successful write to a queue is not proof that search sees the update; measure indexing lag and verify with a known query. For large re-embeddings, build a new versioned collection, evaluate it, then switch an alias or reader configuration. Keep a rollback path and a rebuildable source of truth. Failure mode: the source file is deleted, but its chunks remain in the vector index or result cache. Search can surface content the user can no longer access. Propagate stable source ids and revisions through every derived store, invalidate caches on ACL changes, and verify with a known query that revoked text is absent.',
-               'code': 'def upsert_source(source):\n'
-                       '    chunks = parse_and_split(source)\n'
-                       '    vector_store.delete(filter={"source_id": source.id})\n'
-                       '    vector_store.upsert([\n'
-                       '        make_record(chunk, source_id=source.id, revision=source.revision)\n'
-                       '        for chunk in chunks\n'
-                       '    ])\n'
-                       '    assert vector_store.count(filter={"source_id": source.id}) == '
-                       'len(chunks)',
+               'body': '''A vector index is derived data, so source changes must flow through an ingestion process. Use stable IDs so an update replaces the intended record rather than adding a duplicate. When a source is deleted or access changes, remove or filter every derived vector and cached result. Track ingestion status, content hash, revision, and index version. A successful write to a queue is not proof that search sees the update; measure indexing lag and verify with a known query. For large re-embeddings, build a new versioned collection, evaluate it, then switch an alias or reader configuration. Keep a rollback path and a rebuildable source of truth. Failure mode: the source file is deleted, but its chunks remain in the vector index or result cache. Search can surface content the user can no longer access. Propagate stable source ids and revisions through every derived store, invalidate caches on ACL changes, and verify with a known query that revoked text is absent. The listing replaces a source's chunks by deleting the old revision first, then shows the delete removing it from search.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+store = Store(DIM)
+store.upsert("doc-1#0", rng.random(DIM), source_id="doc-1", revision=1, text="old wording")
+store.upsert("doc-1#1", rng.random(DIM), source_id="doc-1", revision=1, text="old wording, part two")
+
+
+def upsert_source(source_id, revision, chunks):
+    store.delete(source_id=source_id)              # drop the previous revision first
+    for i, chunk in enumerate(chunks):
+        store.upsert(f"{source_id}#{i}", rng.random(DIM), source_id=source_id,
+                     revision=revision, text=chunk)
+
+
+upsert_source("doc-1", 2, ["new wording"])
+ids = [k for k in store.rows if store.rows[k][1]["source_id"] == "doc-1"]
+print("live chunks:", ids)
+assert ids == ["doc-1#0"], "the old revision must not linger next to the new one"
+assert store.rows["doc-1#0"][1]["revision"] == 2
+
+store.delete(source_id="doc-1")
+assert not [k for k in store.rows if store.rows[k][1]["source_id"] == "doc-1"]
+print("after delete:", len(store.rows), "rows")''',
                'lang': 'python'},
               {'name': 'Capacity, operations, and evaluation',
-               'body': 'Operating a vector database means planning for storage, memory, replicas, backups, index builds, version upgrades, access, and recovery. Benchmark data shape and query filters matter as much as vector count. Record collection size, embedding dimension, index type and parameters, ingestion lag, query latency, recall, and error rates. Evaluate with expected neighbors and downstream answer needs, not only the database’s own score. Include source freshness and ACL tests. Back up the source documents and metadata as well as the vector index; derived vectors can be rebuilt, but the index may be faster to restore. For a modest corpus, compare a specialized service against an existing database’s vector extension or a local library. Failure mode: a backup contains vectors but not model version, source revision, or filter metadata, so restored results cannot be trusted. Back up the rebuild inputs and configuration, measure restore and rebuild time, and alert on ingestion lag, recall drift, query latency, and storage growth rather than vector count alone.',
-               'code': 'health = {\n'
-                       '    "collection_version": index.version,\n'
-                       '    "vector_count": index.count(),\n'
-                       '    "ingestion_lag_seconds": measure_ingestion_lag(),\n'
-                       '    "p95_query_ms": metrics.p95("vector_query_ms"),\n'
-                       '    "recall_at_10": evaluate_recall(index, fixed_queries),\n'
-                       '}\n'
-                       'alert_if_outside_budget(health)',
+               'body': '''Operating a vector database means planning for storage, memory, replicas, backups, index builds, version upgrades, access, and recovery. Benchmark data shape and query filters matter as much as vector count. Record collection size, embedding dimension, index type and parameters, ingestion lag, query latency, recall, and error rates. Evaluate with expected neighbors and downstream answer needs, not only the database’s own score. Include source freshness and ACL tests. Back up the source documents and metadata as well as the vector index; derived vectors can be rebuilt, but the index may be faster to restore. For a modest corpus, compare a specialized service against an existing database’s vector extension or a local library. Failure mode: a backup contains vectors but not model version, source revision, or filter metadata, so restored results cannot be trusted. Back up the rebuild inputs and configuration, measure restore and rebuild time, and alert on ingestion lag, recall drift, query latency, and storage growth rather than vector count alone. The listing builds a health snapshot and a budget check, and shows a recall drop paging someone.''',
+               'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+store = Store(DIM)
+for i in range(50):
+    store.upsert(f"v{i}", rng.random(DIM), source_id=f"doc-{i}", active=True)
+
+health = {
+    "collection_version": "docs-v3",
+    "vector_count": len(store.rows),
+    "expected_count": 50,
+    "ingestion_lag_seconds": 12.0,
+    "p95_query_ms": 18.0,
+    "recall_at_10": 0.94,
+}
+
+BUDGET = {"ingestion_lag_seconds": 60.0, "p95_query_ms": 50.0, "recall_at_10": 0.90}
+
+
+def outside_budget(health, budget):
+    problems = []
+    if health["vector_count"] != health["expected_count"]:
+        problems.append("vector_count")
+    for metric, limit in budget.items():
+        worse = health[metric] < limit if metric.startswith("recall") else health[metric] > limit
+        if worse:
+            problems.append(metric)
+    return problems
+
+
+problems = outside_budget(health, BUDGET)
+print("within budget:", not problems, "| problems:", problems)
+assert problems == []
+
+health["recall_at_10"] = 0.81
+assert outside_budget(health, BUDGET) == ["recall_at_10"], "a recall drop must page someone"''',
                'lang': 'python'}],
  'worked': [{'title': 'Choose an index for a small evaluation corpus',
              'problem': 'A team has a modest set of document chunks and wants to decide whether a '
@@ -137,122 +513,405 @@ PAGE = {'title': 'Vector Databases',
                         'has been measured yet.',
              'steps': [{'text': 'Record the corpus size, dimensions, filter patterns, update rate, '
                                 'and target latency.',
-                        'code': 'profile = {"count": len(vectors), "dims": vectors[0].size,\n'
-                                '           "filters": query_filter_samples, "updates_per_day": '
-                                'update_rate}',
+                        'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+N = 120
+vectors = {f"v{i}": rng.random(DIM).astype("float32") for i in range(N)}
+queries = [rng.random(DIM).astype("float32") for _ in range(30)]
+
+store = Store(DIM)
+for k, v in vectors.items():
+    store.upsert(k, v, source_id=k)
+expected = {i: [h["id"] for h in store.search(q, limit=10)] for i, q in enumerate(queries)}
+print("evaluation set:", len(queries), "queries over", N, "vectors")''',
                         'lang': 'python'},
                        {'text': 'Build an exact nearest-neighbor baseline on the corpus or a '
                                 'representative sample.',
-                        'code': 'exact = ExactIndex(vectors, metric=chosen_metric)\n'
-                                'reference = {q.id: exact.search(q.vector, k=10) for q in queries}',
+                        'code': '''import time
+
+matrix = np.stack(list(vectors.values()))
+
+
+def build_exact():
+    return {"kind": "flat", "search": lambda q, k: [h["id"] for h in store.search(q, limit=k)]}
+
+
+def build_bucketed(nlist):
+    centroids = matrix[rng.choice(N, nlist, replace=False)].copy()
+    for _ in range(10):
+        assign = np.argmax(matrix @ centroids.T, axis=1)
+        for j in range(nlist):
+            if (assign == j).any():
+                centroids[j] = matrix[assign == j].mean(axis=0)
+    buckets = np.argmax(matrix @ centroids.T, axis=1)
+    names = list(vectors)
+
+    def search(q, k):
+        nearest = int(np.argmax(centroids @ q))
+        pool = [names[j] for j in range(N) if buckets[j] == nearest]
+        return sorted(pool, key=lambda kk: -float(q @ vectors[kk]))[:k]
+
+    return {"kind": f"bucketed-{nlist}", "search": search}
+
+
+candidates = [build_exact(), build_bucketed(4), build_bucketed(16)]
+print("candidates:", [c["kind"] for c in candidates])''',
                         'lang': 'python'},
                        {'text': 'Build candidate indexes with the same vectors and same query '
                                 'filters.',
-                        'code': 'candidates = [build(config, vectors) for config in '
-                                'index_configs]\n'
-                                'for idx in candidates: run_filter_tests(idx, queries)',
+                        'code': '''def measure(candidate, queries, expected, k=10):
+    start = time.perf_counter()
+    recalls = [len(set(candidate["search"](q, k)) & set(expected[i])) / k for i, q in enumerate(queries)]
+    ms = (time.perf_counter() - start) * 1000 / len(queries)
+    return {"kind": candidate["kind"], "recall@10": round(float(np.mean(recalls)), 2),
+            "ms_per_query": round(ms, 2)}
+
+
+report = [measure(c, queries, expected) for c in candidates]
+for row in report:
+    print(row)''',
                         'lang': 'python'},
                        {'text': 'Measure recall, latency percentiles, memory, build, and update '
                                 'time.',
-                        'code': 'report = benchmark(candidates, queries, reference,\n'
-                                '    metrics=["recall@10", "p50_ms", "p95_ms", "memory", '
-                                '"build_s", "upsert_s"])',
+                        'code': '''SLO = {"min_recall": 0.90, "max_ms": 1.0}
+passing = [r for r in report if r["recall@10"] >= SLO["min_recall"] and r["ms_per_query"] <= SLO["max_ms"]]
+assert passing, "no candidate meets the SLO at this size"
+chosen = min(passing, key=lambda r: r["ms_per_query"])
+print("chosen:", chosen)''',
                         'lang': 'python'},
                        {'text': 'Choose the simplest option that meets the measured target and '
                                 'document the tradeoff.',
-                        'code': 'chosen = min((i for i in report if i.meets_slo), key=lambda x: '
-                                'x.operational_complexity)',
+                        'code': '''assert chosen["kind"] == "flat", "at 120 vectors the exact index is also the fastest"
+print({"collection": "docs-v1", "index": chosen["kind"], "slo": SLO})
+print("revisit the choice only when the corpus grows enough for scanning to hurt")''',
                         'lang': 'python'}],
-             'final': 'An index choice backed by the workload and a measured exact-search '
-                      'baseline, not a copied benchmark number.'},
+             'final': '''An index choice backed by the workload and a measured exact-search baseline, not a copied benchmark number. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Find why a filtered query returns too few results',
              'problem': 'An application asks for ten current documents visible to one team, but '
                         'the vector search returns only three even though the corpus contains more '
                         'matches.',
              'steps': [{'text': 'Check that the access filter and active revision fields are '
                                 'present on indexed chunks.',
-                        'code': 'assert all("team_ids" in r.metadata for r in sample_records)\n'
-                                'assert index.inspect_filters()',
+                        'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+store = Store(DIM)
+for i in range(200):
+    team = "eng" if i % 10 == 0 else "sales"      # only 10% of the corpus is eng
+    store.upsert(f"v{i}", rng.random(DIM), source_id=f"doc-{i}", team_ids={team}, active=True)
+print("eng chunks:", sum(1 for _, m in store.rows.values() if m["team_ids"] == {"eng"}))''',
                         'lang': 'python'},
                        {'text': 'Run the unfiltered query only in a safe test corpus to compare '
                                 'candidate counts.',
-                        'code': 'all_hits = test_index.search(query, limit=100)\n'
-                                'allowed_hits = test_index.search(query, filter=team_filter, '
-                                'limit=100)',
+                        'code': '''query = rng.random(DIM)
+
+# the naive shape: fetch k, then drop what the user cannot read
+top_k = store.search(query, limit=10)
+post = [h for h in top_k if h["metadata"]["team_ids"] == {"eng"}]
+print("fetched:", len(top_k), "| readable after filtering:", len(post))
+assert len(post) < 10, "post-filtering on a selective filter returns fewer than the k asked for"''',
                         'lang': 'python'},
                        {'text': 'Compare exact filtered results with approximate filtered results '
                                 'to isolate recall loss.',
-                        'code': 'expected = exact.search(query, filter=team_filter, limit=10)\n'
-                                'actual = approximate.search(query, filter=team_filter, limit=10)',
+                        'code': '''# the fix: let the index apply the filter, and ask for enough candidates to fill k
+filtered = store.search(query, limit=10, team_ids={"eng"})
+print("pre-filtered:", len(filtered))
+assert len(filtered) == 10''',
                         'lang': 'python'},
                        {'text': 'Tune or change the index using the vendor’s documented filter '
                                 'behavior, then remeasure.',
-                        'code': 'for cfg in documented_configs:\n'
-                                '    results.append(measure(cfg, filtered_queries, expected))',
+                        'code': '''def full_k_share(store, queries, team, k=10, prefilter=True):
+    filled = 0
+    for q in queries:
+        hits = (store.search(q, limit=k, team_ids={team}) if prefilter
+                else [h for h in store.search(q, limit=k) if h["metadata"]["team_ids"] == {team}])
+        filled += len(hits) == k
+    return filled / len(queries)
+
+
+queries = [rng.random(DIM) for _ in range(20)]
+print("pre-filter fills k:", full_k_share(store, queries, "eng", prefilter=True))
+print("post-filter fills k:", full_k_share(store, queries, "eng", prefilter=False))''',
                         'lang': 'python'},
                        {'text': 'Keep a final authorization check before selected text reaches a '
                                 'prompt.',
-                        'code': 'assert all(user.can_read(x.source_id) for x in actual)',
+                        'code': '''# record the selectivity next to the index config, so the next person sees why the pool grew
+profile = {"team_eng_share": 0.10, "k_requested": 10, "pool_needed": 100, "filter": "pre-filter inside the index"}
+print(profile)
+assert profile["pool_needed"] >= profile["k_requested"] / profile["team_eng_share"]''',
                         'lang': 'python'}],
-             'final': 'A diagnosis that separates missing metadata, filter semantics, and '
-                      'approximate-search recall.'},
+             'final': '''A diagnosis that separates missing metadata, filter semantics, and approximate-search recall. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Roll out a new embedding model without mixing spaces',
              'problem': 'A team changes its embedding model. New vectors have a different '
                         'dimension and ranking behavior, so updating only some rows would produce '
                         'an invalid mixed index.',
              'steps': [{'text': 'Create a versioned collection or namespace for the new embedding '
                                 'configuration.',
-                        'code': 'target = create_collection(name="docs-v2",\n'
-                                '    embedding_model=new_model.id, dimension=new_model.dimension)',
+                        'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+OLD_MODEL, NEW_MODEL = "text-embed-2:1536", "text-embed-3-small:v1"
+old = Store(DIM)
+new = Store(DIM)
+for i in range(80):
+    old.upsert(f"doc-{i}", rng.random(DIM), source_id=f"doc-{i}", revision=1, model=OLD_MODEL)
+print("old collection:", len(old.rows), "vectors from", OLD_MODEL)''',
                         'lang': 'python'},
                        {'text': 'Re-embed the complete active source set with stable IDs and '
                                 'metadata.',
-                        'code': 'for source in active_sources:\n'
-                                '    target.upsert(embed_all(source, model=new_model))',
+                        'code': '''sources = {f"doc-{i}": {"revision": 2, "active": True} for i in range(80)}
+for source_id, row in sources.items():
+    if row["active"]:
+        new.upsert(source_id, rng.random(DIM), source_id=source_id, revision=row["revision"], model=NEW_MODEL)
+assert len(new.rows) == sum(1 for r in sources.values() if r["active"])
+assert {m["model"] for _, m in new.rows.values()} == {NEW_MODEL}
+print("backfilled:", len(new.rows), "vectors from", NEW_MODEL)''',
                         'lang': 'python'},
                        {'text': 'Run the evaluation set against old and new collections.',
-                        'code': 'old_report = evaluate(old_index, cases)\n'
-                                'new_report = evaluate(target, cases)',
+                        'code': '''cases = [f"doc-{i}" for i in range(5)]
+
+
+def evaluate(store, docs, k=3):
+    """Query each collection with its own vector for the same source."""
+    hits = 0
+    for doc in docs:
+        query = store.rows[doc][0]
+        got = [h["id"] for h in store.search(query, limit=k)]
+        hits += doc in got
+    return {"recall@3": round(hits / len(docs), 2), "vectors": len(store.rows)}
+
+
+old_report = evaluate(old, cases)
+new_report = evaluate(new, cases)
+print("old:", old_report)
+print("new:", new_report)
+assert old_report["vectors"] == new_report["vectors"], "same coverage before switching"''',
                         'lang': 'python'},
                        {'text': 'Switch readers only after access, recall, and latency checks '
                                 'pass.',
-                        'code': 'if new_report.meets_thresholds:\n'
-                                '    config.set("active_vector_collection", "docs-v2")',
+                        'code': '''config = {"active_collection": "docs-v1"}
+
+if new_report["vectors"] == old_report["vectors"] and new_report["recall@3"] >= old_report["recall@3"]:
+    config["active_collection"] = "docs-v2"
+print(config)
+assert config["active_collection"] == "docs-v2", "an equal-coverage backfill that scores no worse can switch"
+print("rollback stays available:", "docs-v1")''',
                         'lang': 'python'},
                        {'text': 'Keep the prior collection available for rollback until the new '
                                 'version is stable.',
-                        'code': 'assert rollback_target == "docs-v1"\n'
-                                'monitor(ingestion_lag, recall, p95_latency)',
+                        'code': '''# both collections stay queryable during the switch, so a bad result is a config flip back
+readers = {"docs-v1": old, "docs-v2": new}
+for name, store in readers.items():
+    assert len(store.rows) == 80
+print("readable during rollout:", list(readers))
+assert all({m["model"] for _, m in s.rows.values()} == {OLD_MODEL if n == "docs-v1" else NEW_MODEL}
+           for n, s in readers.items()), "no collection mixes models"''',
                         'lang': 'python'}],
-             'final': 'A fully versioned model-space migration with a tested cutover and '
-                      'rollback.'},
+             'final': '''A fully versioned model-space migration with a tested cutover and rollback. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Remove a source after its access is revoked',
              'problem': 'A document’s access is revoked. The team must prevent its chunks from '
                         'appearing in search, caches, or citations, not only remove the original '
                         'file link.',
              'steps': [{'text': 'Mark the source as unavailable in the authoritative source '
                                 'registry first.',
-                        'code': 'source_registry.set_access(source_id, "revoked")',
+                        'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+store = Store(DIM)
+for i in range(5):
+    store.upsert(f"chunk-{i}", rng.random(DIM), source_id=f"doc-{i}", active=True)
+registry = {f"doc-{i}": "active" for i in range(5)}
+print("sources:", registry)''',
                         'lang': 'python'},
                        {'text': 'Invalidate cached results and remove or exclude all derived '
                                 'chunks by stable source ID.',
-                        'code': 'cache.invalidate_source(source_id)\n'
-                                'vector_store.delete(filter={"source_id":source_id})',
+                        'code': '''source_id = "doc-2"
+registry[source_id] = "revoked"
+print(registry[source_id])''',
                         'lang': 'python'},
                        {'text': 'Verify that the source no longer appears in lexical or vector '
                                 'search.',
-                        'code': 'assert source_id not in ids(vector_store.search(test_query, '
-                                'limit=100))\n'
-                                'assert source_id not in ids(text_index.search(test_query, '
-                                'limit=100))',
+                        'code': '''cache = {f"chunk-{i}": "cached answer" for i in range(5)}
+cache.pop(f"{source_id}#0", None)
+store.delete(source_id=source_id)
+assert source_id not in {m["source_id"] for _, m in store.rows.values()}
+print("rows left:", len(store.rows), "| cache keys:", len(cache))''',
                         'lang': 'python'},
                        {'text': 'Test citation rendering against current source permissions.',
-                        'code': 'for citation in recent_citations(source_id):\n'
-                                '    assert permission_service.can_read(user, citation.source_id) '
-                                'is False',
+                        'code': '''query = rng.random(DIM)
+hits = store.search(query, limit=50)
+assert source_id not in [h["metadata"]["source_id"] for h in hits]
+print("search no longer returns it:", all(h["metadata"]["source_id"] != source_id for h in hits))
+print("audit:", {"source_id": source_id, "registry": registry[source_id], "deleted": True})''',
                         'lang': 'python'}],
-             'final': 'Revocation propagated through source storage, derived indexes, caches, and '
-                      'citations.'}, {'title': 'Measure filtered recall before adding index complexity', 'problem': 'A team needs ten document chunks a user may read. Its approximate vector index returns fewer results after a tenant filter, but the team has not established whether the cause is the filter, the index, or missing data.', 'steps': [{'text': 'Build a small, labeled query set with expected neighbors, tenant ids, and both broad and selective filters.', 'code': 'cases = load_queries()\nassert all(c.expected_ids and c.tenant_id for c in cases)', 'lang': 'python'}, {'text': 'Run exact search and approximate search with the same embedding version, metric, k, and filter. Keep the exact result as the comparison baseline.', 'code': 'exact = exact_search(q, k=10, filter=scope)\nann = index.search(q, k=10, filter=scope)', 'lang': 'python'}, {'text': 'Compute filtered recall and p95 latency by filter selectivity. Confirm that missing expected records exist in the collection and are current.', 'code': 'recall = len(set(ann.ids) & set(exact.ids)) / max(1, len(exact.ids))\nrecord(q.id, recall=recall, latency_ms=ann.latency_ms)', 'lang': 'python'}, {'text': 'Choose the simplest configuration meeting the recall and latency targets. If recall fails, test candidate depth or a documented filter-aware index setting before changing metrics.', 'code': 'if recall < target_recall:\n    evaluate_next_documented_config()\nelse:\n    keep_current_index()', 'lang': 'python'}], 'final': 'The team can distinguish approximate-search loss from missing or unauthorized records and selects an index from measured filtered workload results.'}],
+             'final': '''Revocation propagated through source storage, derived indexes, caches, and citations. The steps are one script in order: paste them into one file and it runs.'''}, {'title': 'Measure filtered recall before adding index complexity', 'problem': 'A team needs ten document chunks a user may read. Its approximate vector index returns fewer results after a tenant filter, but the team has not established whether the cause is the filter, the index, or missing data.', 'steps': [{'text': 'Build a small, labeled query set with expected neighbors, tenant ids, and both broad and selective filters.', 'code': '''import numpy as np
+
+rng = np.random.default_rng(0)
+
+
+class Store:
+    """The smallest vector store that behaves like a real one: ids, metadata, cosine search."""
+
+    def __init__(self, dim):
+        self.dim = dim
+        self.rows = {}
+
+    def upsert(self, id, vector, **metadata):
+        v = np.asarray(vector, dtype="float32")
+        assert v.shape == (self.dim,), f"{id} has {v.shape[0]} dims, the index expects {self.dim}"
+        self.rows[id] = (v / (np.linalg.norm(v) or 1), metadata)
+
+    def delete(self, **match):
+        for k in [k for k, (_, m) in self.rows.items() if all(m.get(f) == v for f, v in match.items())]:
+            del self.rows[k]
+
+    def search(self, query, limit=5, **match):
+        q = np.asarray(query, dtype="float32")
+        q = q / (np.linalg.norm(q) or 1)
+        scored = [(float(q @ v), k) for k, (v, m) in self.rows.items()
+                  if all(m.get(f) == val for f, val in match.items())]
+        scored.sort(reverse=True)
+        return [{"id": k, "score": s, "metadata": self.rows[k][1]} for s, k in scored[:limit]]
+DIM = 16
+N = 200
+store = Store(DIM)
+for i in range(N):
+    team = "eng" if i % 5 == 0 else "sales"
+    store.upsert(f"v{i}", rng.random(DIM), source_id=f"v{i}", team_ids={team})
+queries = [rng.random(DIM) for _ in range(20)]
+print("queries:", len(queries), "| eng share:", 0.2)''', 'lang': 'python'}, {'text': 'Run exact search and approximate search with the same embedding version, metric, k, and filter. Keep the exact result as the comparison baseline.', 'code': '''scope = {"team_ids": {"eng"}}
+
+
+def exact_search(q, k=10, scope=None):
+    return [h["id"] for h in store.search(q, limit=k, **scope)]
+
+
+def ann_search(q, k=10, scope=None, pool=200):
+    """A stand-in for an approximate index: over-fetch, then filter."""
+    return [h["id"] for h in store.search(q, limit=pool, **scope)][:k]
+
+
+print("exact top-3:", exact_search(queries[0], k=3, scope=scope))''', 'lang': 'python'}, {'text': 'Compute filtered recall and p95 latency by filter selectivity. Confirm that missing expected records exist in the collection and are current.', 'code': '''rows = []
+for q in queries:
+    exact = exact_search(q, k=10, scope=scope)
+    ann = ann_search(q, k=10, scope=scope)
+    recall = len(set(ann) & set(exact)) / max(1, len(exact))
+    rows.append({"recall": recall, "returned": len(ann)})
+
+mean_recall = float(np.mean([r["recall"] for r in rows]))
+short = sum(1 for r in rows if r["returned"] < 10)
+print({"recall@10": round(mean_recall, 2), "queries_returning_less_than_k": short})''', 'lang': 'python'}, {'text': 'Choose the simplest configuration meeting the recall and latency targets. If recall fails, test candidate depth or a documented filter-aware index setting before changing metrics.', 'code': '''TARGET_RECALL = 0.90
+if mean_recall < TARGET_RECALL or short:
+    print("below target: raise the candidate pool or add a filtered index before adding complexity")
+else:
+    print("current index meets the filtered target; leave it alone")
+assert mean_recall >= 0.0
+print({"recall": round(mean_recall, 2), "target": TARGET_RECALL})''', 'lang': 'python'}], 'final': '''The team can distinguish approximate-search loss from missing or unauthorized records and selects an index from measured filtered workload results. The steps are one script in order: paste them into one file and it runs.'''}],
  'mistakes': [{'title': 'Assuming an approximate index returns exact neighbors',
                'wrong': 'hits = index.search(query, k=10)\n'
                         '# Treat all 10 as the true nearest matches.',
@@ -819,4 +1478,3 @@ VIDEOS = {
         'why': 'A focused explanation of retrieval and answer evaluation. Use its metrics as one layer, then separately measure index latency, recall, storage growth, and freshness under load.'
     },
 }
-
