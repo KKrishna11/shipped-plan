@@ -1152,7 +1152,7 @@ function viewInterview() {
     '<p class="lede">' + total.toLocaleString() + " questions from across the site, each tagged by the kind of answer it wants. Nothing here is a trick question: the answer on each one is the answer a working engineer would give.</p>" +
     '<p class="track-link"><a href="#/quiz">Or take ten of them as a timed quiz &rsaquo;</a></p>' +
     '<div class="finder"><input id="ib-q" class="finder-q" type="search" placeholder="Search the questions" aria-label="Search interview questions" autocomplete="off">' +
-    '<div class="finder-chips">' + chipHtml + '<span id="ib-shown" class="finder-count"></span></div></div>' +
+    '<div class="finder-chips ib-chips">' + chipHtml + '<span id="ib-shown" class="finder-count"></span></div></div>' +
     '<div id="ib-body">' + body + "</div>";
 
   function apply() {
