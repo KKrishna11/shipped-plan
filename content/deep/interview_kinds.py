@@ -38,3 +38,5 @@ KINDS["regression-classification-and-clustering"] = ["fundamentals", "fundamenta
 
 KINDS["neural-networks-and-backpropagation"] = ["fundamentals", "fundamentals", "fundamentals", "fundamentals", "debugging",
                                                  "debugging", "debugging", "system design", "fundamentals", "debugging"]
+
+KINDS["pytorch"] = ["fundamentals", "fundamentals", "fundamentals", "fundamentals", "debugging", "practical", "system design", "practical", "debugging", "debugging"]

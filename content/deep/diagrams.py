@@ -622,3 +622,42 @@ DIAGRAMS["neural-networks-and-backpropagation"] = {"concept": {
         ),
     },
 }}
+
+DIAGRAMS["pytorch"] = {"concept": {
+  "Dataset, DataLoader and the loop you own": {
+    "svg": chain([
+      {"t": "Batch from the loader", "s": "64 examples, shuffled, in worker processes", "f": "fails here: num_workers 0 with heavy Python transforms, so the GPU waits and the run looks slow rather than broken"},
+      {"t": "zero_grad", "s": "clear last step's gradients", "f": "fails here: skipped, so gradients accumulate and the step size grows until the loss explodes"},
+      {"t": "Forward and loss", "s": "logits, then cross-entropy on raw logits", "f": "fails here: softmax applied before the loss, so it plateaus at the value of guessing"},
+      {"t": "backward", "s": "fills .grad on every parameter", "f": "fails here: a loss kept in a list holds the graph, so memory climbs every step"},
+      {"t": "step", "s": "the optimiser moves each weight", "f": "fails here: learning rate too high, so the loss oscillates or turns to NaN"},
+      {"t": "Validate, then checkpoint", "s": "eval() and no_grad, best metric only", "f": "fails here: validation run without eval() or no_grad, so the number is random and memory leaks"},
+    ]),
+    "caption": "One step of the loop, and the six places it silently goes wrong.",
+    "steps": steps(
+      ("Batch from the loader", "hands the model a tensor of examples", "shape (batch, features) on the right device", "the loader is the bottleneck when transforms are Python and workers are zero: compare steps per second at 0, 4 and 8 workers before touching the model"),
+      ("zero_grad", "clears the gradients from the previous step", "every .grad set to zero", "skipping it means each step uses the sum of all previous gradients, which reads as a learning rate that is too high: zero at the top of the step"),
+      ("Forward and loss", "computes logits and one scalar", "a loss tensor with a graph attached", "pre-softmaxing before CrossEntropyLoss squashes the logits and the loss sits at the guessing value: pass raw logits"),
+      ("backward", "walks the graph backwards and fills .grad", "a gradient per parameter", "keeping loss tensors in a list keeps every graph alive, so memory climbs each step: append loss.item() instead"),
+      ("step", "moves each weight against its gradient", "updated parameters", "a learning rate that is too high gives an oscillating or NaN loss, which is why the sweep comes before any architecture change"),
+      ("Validate, then checkpoint", "measures on held-out data and saves the best", "a validation number and a file that resumes", "validation without eval() and no_grad gives random predictions and a memory leak: the mode is part of the measurement"),
+    ),
+  },
+  "Profiling: where the step time actually goes": {
+    "svg": chain([
+      {"t": "Measure steps per second", "s": "one number, before any change", "f": "fails here: an epoch time that includes validation and checkpointing, so the comparison is meaningless"},
+      {"t": "Profile one step", "s": "CPU and CUDA time per operation", "f": "fails here: profiler left on for the whole run, which changes the timing it is measuring"},
+      {"t": "Read the top entry", "s": "a CUDA kernel, or a Python transform", "f": "fails here: assuming the model is the cost before looking at the table"},
+      {"t": "Fix the real bottleneck", "s": "more workers, cheaper transforms, larger batch", "f": "fails here: a bigger model added to hide loader stalls, which makes the run slower and the conclusion wrong"},
+      {"t": "Measure again", "s": "same batch, same machine, same seed", "f": "fails here: comparing across machines or batch sizes and calling it a speedup"},
+    ]),
+    "caption": "The order to make a training run faster, and the mistake at each step.",
+    "steps": steps(
+      ("Measure steps per second", "gives one comparable number", "steps per second at a fixed batch size", "an epoch time that includes validation and checkpointing mixes three costs: measure the training step alone"),
+      ("Profile one step", "shows where the time goes", "a table sorted by CUDA time", "a profiler left on for the whole run adds overhead and distorts the measurement: profile a few steps, then turn it off"),
+      ("Read the top entry", "names the real cost", "a kernel name or a Python function", "assuming the model is the cost is the common error: a loader-bound run shows the GPU idle between steps"),
+      ("Fix the real bottleneck", "changes one thing", "more workers, cheaper transforms, or a larger batch", "adding capacity to hide a loader stall makes the run slower and the diagnosis wrong"),
+      ("Measure again", "proves the change worked", "the same number, improved", "comparing across machines or batch sizes is not a speedup: hold everything else fixed"),
+    ),
+  },
+}}
