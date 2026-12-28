@@ -938,3 +938,40 @@ DIAGRAMS["postgresql"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["python"] = {"concept": {
+  "Concurrency: threads, processes, asyncio and the GIL": {
+    "svg": chain([
+      {"t": "What is the time spent on?", "s": "waiting on I/O, or computing", "f": "fails here: assuming threads speed up CPU work, so the code gets more complex and no faster"},
+      {"t": "I/O bound, many calls", "s": "asyncio with async libraries", "f": "fails here: a blocking call inside async code, which stops every other task"},
+      {"t": "I/O bound, blocking library", "s": "a thread pool", "f": "fails here: unbounded threads, so the pool becomes the outage"},
+      {"t": "CPU bound", "s": "processes, one interpreter per core", "f": "fails here: threads for CPU work, which serialise on the GIL and add overhead"},
+      {"t": "Measure it", "s": "wall clock and CPU time before and after", "f": "fails here: rewriting for concurrency without a measurement that proves the wait was the problem"},
+    ]),
+    "caption": "Choosing a concurrency model, and the mistake at each step.",
+    "steps": steps(
+      ("What is the time spent on?", "decides the model", "a measured split of wait versus compute", "threads for CPU work serialise on the GIL: measure first, then pick"),
+      ("I/O bound, many calls", "wants cooperative waiting", "asyncio with async libraries", "a blocking call inside async code stops every task: use async libraries or asyncio.to_thread"),
+      ("I/O bound, blocking library", "wants threads", "a bounded thread pool", "unbounded threads exhaust memory and file descriptors: cap the pool and queue the rest"),
+      ("CPU bound", "wants processes", "one interpreter per core", "threads for CPU work add overhead without parallelism because of the GIL"),
+      ("Measure it", "proves the change worked", "wall clock and CPU time", "a rewrite without a before and after number is a guess, and usually a slower one"),
+    ),
+  },
+  "Dicts, sets and the right data structure": {
+    "svg": chain([
+      {"t": "A lookup inside a loop", "s": "membership, or a get by id", "f": "fails here: a list lookup, which is a scan per row and turns the loop quadratic"},
+      {"t": "Choose the structure", "s": "dict for a key, set for membership", "f": "fails here: a set when order matters, or a dict when only membership does"},
+      {"t": "Build it once", "s": "outside the loop, not inside", "f": "fails here: rebuilding the dict on every iteration, which is the same quadratic cost in a different shape"},
+      {"t": "Measure", "s": "time the section", "f": "fails here: guessing which loop is slow, so the rewrite targets the wrong one"},
+      {"t": "Report the change", "s": "before and after", "f": "fails here: no numbers, so nobody knows whether it helped or the data was smaller that day"},
+    ]),
+    "caption": "The most common Python performance bug, and its five forms.",
+    "steps": steps(
+      ("A lookup inside a loop", "turns a linear algorithm quadratic", "one lookup per row", "a list membership test scans until it finds a match: n rows against n items is n squared"),
+      ("Choose the structure", "matches the access pattern", "a dict or a set", "a set when order matters loses the order, a dict when only membership matters costs memory: pick deliberately"),
+      ("Build it once", "pays the cost once", "the structure created before the loop", "rebuilding the dict per iteration is the same quadratic cost wearing a different hat"),
+      ("Measure", "finds the real hot section", "a per-section timing", "guessing targets the loop that looks slow rather than the one that is: time the sections"),
+      ("Report the change", "proves the fix", "before and after numbers", "without numbers the change is unverified, and the data may have been smaller that day"),
+    ),
+  },
+}}

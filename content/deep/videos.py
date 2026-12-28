@@ -243,3 +243,53 @@ VIDEOS["postgresql"] = {
  'Window functions: the report queries people write in code': {'id': 'rIcB4zMYMas', 'title': 'SQL Window Functions | Clearly Explained | PARTITION BY, ORDER BY, ROW_NUMBER, RANK, DENSE_RANK', 'channel': 'Maven Analytics', 'length': '7:52', 'views': '467.2K', 'why': 'The clearest short explanation of partitioning, ordering and the ranking functions, which is most of what window functions are used for in reports.'},
  'From the application: N+1, pooling and pagination': {'id': 'XjYD8SQnfUw', 'title': 'The N+1 Query Problem Explained (Your ORM Is Lying to You)', 'channel': 'prahack', 'length': '8:51', 'views': '1.8K', 'why': 'Shows the N+1 pattern in an ORM and how to spot it, which is the most common reason a page is slow while every query looks fine.'},
 }
+VIDEOS["python"] = {
+    "Types, mutability and the trap of shared defaults": {
+        "id": "_JGmemuINww",
+        "title": "Python Tutorial: Clarifying the Issues with Mutable Default Arguments",
+        "channel": "Corey Schafer", "length": "16:04", "views": "40.2K",
+        "why": "The clearest treatment of the exact trap this concept is about: he shows the shared list surviving between calls, draws the name-versus-object picture, then fixes it with None. Nobody else spends sixteen minutes on one bug this well.",
+    },
+    "Functions, arguments and unpacking": {
+        "id": "m2uURZxex3c",
+        "title": "Python default arguments are awesome!",
+        "channel": "Bro Code", "length": "6:07", "views": "82.8K",
+        "why": "Six minutes on how default arguments are evaluated and when they help, which is the mechanism behind the calling convention. Watch it for defaults, then read this page for *args, **kwargs and keyword-only arguments.",
+    },
+    "Comprehensions, iterators and generators": {
+        "id": "jTYiNjvnHZY",
+        "title": "Python Tutorial: Iterators and Iterables - What Are They and How Do They Work?",
+        "channel": "Corey Schafer", "length": "23:08", "views": "428.7K",
+        "why": "Builds a class that implements __iter__ and __next__ from scratch, so you see why a generator is just a shorter way to write one. That is the mental model the rest of this page depends on.",
+    },
+    "Dicts, sets and the right data structure": {
+        "id": "4t10v2QmTHU",
+        "title": "Python Dictionaries - Visually Explained",
+        "channel": "Visually Explained", "length": "10:12", "views": "112.5K",
+        "why": "Draws the hash table and shows a lookup landing in one step, which is what makes the O(1) claim believable. Animated, no filler, and it covers sets as the same structure without values.",
+    },
+    "Exceptions and context managers": {
+        "id": "-aKFBoZpiqA",
+        "title": "Python Tutorial: Context Managers - Efficiently Managing Resources",
+        "channel": "Corey Schafer", "length": "20:37", "views": "225.9K",
+        "why": "Starts with the try/finally that a context manager replaces, then writes the class version and the contextlib version. The before-and-after is the argument for using one, shown rather than asserted.",
+    },
+    "Modules, virtual environments and pinned dependencies": {
+        "id": "Y21OR1OPC9A",
+        "title": "Python Virtual Environments - Full Tutorial for Beginners",
+        "channel": "Tech With Tim", "length": "9:05", "views": "419.7K",
+        "why": "Nine minutes from 'why does this exist' to creating a venv, activating it, installing and freezing requirements.txt. That freeze step is the one students skip and the one that breaks deploys.",
+    },
+    "Concurrency: threads, processes, asyncio and the GIL": {
+        "id": "QlkXji08lno",
+        "title": "AsyncIO VS Threading VS Multiprocessing in Python",
+        "channel": "Indently", "length": "13:10", "views": "74.6K",
+        "why": "Runs the same task three ways with timings on screen, which is the only way the choice stops being folklore. Watch it after reading about the GIL and the numbers will make sense.",
+    },
+    "Tests, types and making a codebase readable": {
+        "id": "EgpLj86ZHFQ",
+        "title": "Please Learn How To Write Tests in Python… • Pytest Tutorial",
+        "channel": "Tech With Tim", "length": "33:10", "views": "287.8K",
+        "why": "Writes the first test, then fixtures, then parametrisation, in the order you meet them in a real repo. The most-watched pytest walkthrough that is a tutorial rather than a conference talk.",
+    },
+}
