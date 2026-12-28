@@ -40,9 +40,10 @@ PAGE = {'title': 'LangChain',
                    'arguments, state transitions, and final response.',
          'aside': 'The cost of abstraction is another dependency and another contract to learn. '
                   'Use the smallest surface that makes the application easier to test.'},
- 'concepts': [{'name': 'The agent harness and create_agent',
-               'body': '''An agent is a loop, not a single model call. The model reads messages and available tool schemas, then either returns a final answer or requests a tool. The harness validates the selected tool name and arguments, executes only registered tools, appends the result, and calls the model again. In LangChain’s current Python API, create_agent packages that loop and can be extended with middleware. Use it when the next action is not fixed in advance. If your workflow is always retrieve, format, call model, validate, a direct function or chain is simpler and easier to bound. Put a maximum step count and external timeout around any loop, and test the exit condition. A model can repeatedly ask for an action, and each iteration can spend latency and money. The listing runs offline: a scripted chat model replays one tool call and one answer, so you can watch the loop without a provider key.''',
-               'code': '''from langchain.agents import create_agent
+ 'concepts': [
+  {'name': 'The agent harness and create_agent',
+   'body': 'An agent is a loop, not a single model call. The model reads messages and available tool schemas, then either returns a final answer or requests a tool. The harness validates the selected tool name and arguments, executes only registered tools, appends the result, and calls the model again. In LangChain’s current Python API, create_agent packages that loop and can be extended with middleware. Use it when the next action is not fixed in advance. If your workflow is always retrieve, format, call model, validate, a direct function or chain is simpler and easier to bound. Put a maximum step count and external timeout around any loop, and test the exit condition. A model can repeatedly ask for an action, and each iteration can spend latency and money. The listing runs offline: a scripted chat model replays one tool call and one answer, so you can watch the loop without a provider key.',
+   'code': '''from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
@@ -83,10 +84,10 @@ agent = create_agent(
 )
 result = agent.invoke({"messages": [{"role": "user", "content": "Where is order o-1?"}]})
 print(result["messages"][-1].content)''',
-               'lang': 'python'},
-              {'name': 'Messages, state, and the context boundary',
-               'body': '''The conversation is represented as messages with roles and content, rather than one growing string. System instructions, user text, assistant messages, and tool results have different meanings, but all model-visible text can still contain untrusted content. State is the data carried through one invocation and, if you configure persistence, across turns. Separate stable application facts from user-provided text. Do not put credentials, unrelated customer records, or a whole database into a prompt. Give a tool the minimum inputs it needs, and derive the caller’s identity from authenticated server context rather than a model-generated argument. Trim or summarize old conversational context deliberately, because a larger prompt costs more and can bury the current task. Treat returned model content as data until your application validates it. The listing builds the message list and asserts that the account id never appears in prompt text.''',
-               'code': '''from dataclasses import dataclass
+   'lang': 'python'},
+  {'name': 'Messages, state, and the context boundary',
+   'body': 'The conversation is represented as messages with roles and content, rather than one growing string. System instructions, user text, assistant messages, and tool results have different meanings, but all model-visible text can still contain untrusted content. State is the data carried through one invocation and, if you configure persistence, across turns. Separate stable application facts from user-provided text. Do not put credentials, unrelated customer records, or a whole database into a prompt. Give a tool the minimum inputs it needs, and derive the caller’s identity from authenticated server context rather than a model-generated argument. Trim or summarize old conversational context deliberately, because a larger prompt costs more and can bury the current task. Treat returned model content as data until your application validates it. The listing builds the message list and asserts that the account id never appears in prompt text.',
+   'code': '''from dataclasses import dataclass
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
@@ -116,10 +117,10 @@ state = {"messages": messages, "account_id": ctx.account_id, "order_id": ctx.ord
 assert state["account_id"] == "acct-7"
 assert all("acct-7" not in str(m.content) for m in messages), "identity must not be in a prompt"
 print([type(m).__name__ for m in messages], "identity kept out of prompt text")''',
-               'lang': 'python'},
-              {'name': 'Tools are typed capabilities',
-               'body': '''A tool is a callable the model may request, described by a name, schema, and explanation. The schema helps the model form arguments; it is not authorization. A function that accepts an arbitrary account_id and then fetches that account is an insecure direct object reference waiting to happen. Bind identity on the server, validate every field, use narrow read-only tools when possible, and keep writes behind explicit application approval. Make side effects idempotent where retries are possible. Return a compact result that carries provenance, not a raw database dump. Log the chosen tool, validated arguments, caller identity, and result status while redacting secrets. A useful tool description states what it does and what it must not do, but code enforcement is what protects the boundary. The listing runs against an in-memory SQLite table, so the ownership filter is real SQL you can execute.''',
-               'code': '''import sqlite3
+   'lang': 'python'},
+  {'name': 'Tools are typed capabilities',
+   'body': 'A tool is a callable the model may request, described by a name, schema, and explanation. The schema helps the model form arguments; it is not authorization. A function that accepts an arbitrary account_id and then fetches that account is an insecure direct object reference waiting to happen. Bind identity on the server, validate every field, use narrow read-only tools when possible, and keep writes behind explicit application approval. Make side effects idempotent where retries are possible. Return a compact result that carries provenance, not a raw database dump. Log the chosen tool, validated arguments, caller identity, and result status while redacting secrets. A useful tool description states what it does and what it must not do, but code enforcement is what protects the boundary. The listing runs against an in-memory SQLite table, so the ownership filter is real SQL you can execute.',
+   'code': '''import sqlite3
 from contextvars import ContextVar
 
 from langchain_core.tools import tool
@@ -153,10 +154,10 @@ def order_status(order_id: str) -> dict:
 current_account.set("acct-alice")
 print(order_status.invoke({"order_id": "o-2"}))
 print(order_status.invoke({"order_id": "o-1"}))''',
-               'lang': 'python'},
-              {'name': 'Model and provider configuration',
-               'body': '''A chat model adapter normalizes the message-in and response-out interface, while each provider still has different model names, token limits, tool behavior, rate limits, and data handling terms. Keep provider selection explicit in configuration and pin compatible dependency versions in the lockfile. Do not silently assume that two models follow the same schema or refusal behavior. Add a small contract test for the messages and tool calls your application depends on, then run it when changing providers or versions. Put API keys in environment variables or a secret manager, never in source code or prompts. Choose a model by measured task quality, latency, cost, and policy fit on your own evaluation set. A provider swap is a behavior change, so roll it out behind a configuration flag and observe failures. The listing defaults to a scripted model so the contract test runs with no key; set MODEL_PROVIDER and MODEL_NAME to point it at a real provider.''',
-               'code': '''import os
+   'lang': 'python'},
+  {'name': 'Model and provider configuration',
+   'body': 'A chat model adapter normalizes the message-in and response-out interface, while each provider still has different model names, token limits, tool behavior, rate limits, and data handling terms. Keep provider selection explicit in configuration and pin compatible dependency versions in the lockfile. Do not silently assume that two models follow the same schema or refusal behavior. Add a small contract test for the messages and tool calls your application depends on, then run it when changing providers or versions. Put API keys in environment variables or a secret manager, never in source code or prompts. Choose a model by measured task quality, latency, cost, and policy fit on your own evaluation set. A provider swap is a behavior change, so roll it out behind a configuration flag and observe failures. The listing defaults to a scripted model so the contract test runs with no key; set MODEL_PROVIDER and MODEL_NAME to point it at a real provider.',
+   'code': '''import os
 from dataclasses import dataclass
 
 from langchain.chat_models import init_chat_model
@@ -201,10 +202,10 @@ def contract_test(model) -> None:
 
 
 contract_test(build_model(config_from_env()))''',
-               'lang': 'python'},
-              {'name': 'Structured output is a contract to validate',
-               'body': '''Free-form prose is hard to consume safely. Structured output asks the model for a schema, often a Pydantic model or JSON schema, and lets the application receive a typed shape. It reduces parsing work but does not prove that a value is true, allowed, or complete. A model may omit a field, choose an unsupported enum, or produce a plausible but wrong amount. Validate ranges and cross-field rules after generation, and reject or ask for repair when required fields are missing. Keep the raw response and validation outcome in a protected trace for debugging. Use a deterministic function for arithmetic and authoritative lookups, not the model. If output triggers a downstream side effect, stage it and require the product’s approval policy before committing. The listing validates a raw model response with Pydantic; with a provider configured, model.with_structured_output(ReturnDraft) returns the same object.''',
-               'code': r'''from pydantic import BaseModel, Field, ValidationError, model_validator
+   'lang': 'python'},
+  {'name': 'Structured output is a contract to validate',
+   'body': 'Free-form prose is hard to consume safely. Structured output asks the model for a schema, often a Pydantic model or JSON schema, and lets the application receive a typed shape. It reduces parsing work but does not prove that a value is true, allowed, or complete. A model may omit a field, choose an unsupported enum, or produce a plausible but wrong amount. Validate ranges and cross-field rules after generation, and reject or ask for repair when required fields are missing. Keep the raw response and validation outcome in a protected trace for debugging. Use a deterministic function for arithmetic and authoritative lookups, not the model. If output triggers a downstream side effect, stage it and require the product’s approval policy before committing. The listing validates a raw model response with Pydantic; with a provider configured, model.with_structured_output(ReturnDraft) returns the same object.',
+   'code': r'''from pydantic import BaseModel, Field, ValidationError, model_validator
 
 
 class ReturnDraft(BaseModel):
@@ -232,10 +233,10 @@ except ValidationError as exc:
 # with a provider configured, the same object comes back typed:
 #   draft = model.with_structured_output(ReturnDraft).invoke(prompt)
 print("accepted:", draft.model_dump())''',
-               'lang': 'python'},
-              {'name': 'Retrieval brings selected evidence into context',
-               'body': '''Retrieval is an application path: split source documents into records, embed or index them, search for likely relevant passages, and give the selected passages to the model with instructions to stay grounded. A vector store is one possible index, not the whole RAG system. Preserve source IDs and metadata so answers can point back to the original material. Filter by tenant and permissions before or during search, not after a model has already seen another customer’s text. Measure retrieval separately from answer quality: if the right passage never arrives, prompt wording cannot fix it. LangChain provides retriever and vector-store interfaces, but chunk boundaries, access filters, ranking, and refresh policy remain application decisions. The listing uses FakeEmbeddings and an in-memory store so it runs offline; the tenant filter, not the ranking, is the part to copy.''',
-               'code': r'''from langchain_core.documents import Document
+   'lang': 'python'},
+  {'name': 'Retrieval brings selected evidence into context',
+   'body': 'Retrieval is an application path: split source documents into records, embed or index them, search for likely relevant passages, and give the selected passages to the model with instructions to stay grounded. A vector store is one possible index, not the whole RAG system. Preserve source IDs and metadata so answers can point back to the original material. Filter by tenant and permissions before or during search, not after a model has already seen another customer’s text. Measure retrieval separately from answer quality: if the right passage never arrives, prompt wording cannot fix it. LangChain provides retriever and vector-store interfaces, but chunk boundaries, access filters, ranking, and refresh policy remain application decisions. The listing uses FakeEmbeddings and an in-memory store so it runs offline; the tenant filter, not the ranking, is the part to copy.',
+   'code': r'''from langchain_core.documents import Document
 from langchain_core.embeddings.fake import FakeEmbeddings
 from langchain_core.vectorstores import InMemoryVectorStore
 
@@ -261,10 +262,88 @@ prompt = f"Answer only from these passages. Say when absent.\n{context}\nQ: how 
 
 assert all(d.metadata["tenant"] == TENANT for d in hits), "another tenant's text reached the prompt"
 print(context)''',
-               'lang': 'python'},
-              {'name': 'Middleware shapes the loop and its limits',
-               'body': '''Middleware is code that runs at defined points around the agent loop, such as before a model call, after a tool call, or when the model finishes. Use it for cross-cutting controls that must not be left to a prompt: redact sensitive inputs, enforce a step budget, validate tool requests, record timing, or route a human approval. Prefer a small middleware with one invariant over a large callback that quietly changes unrelated state. Put hard limits in code and fail closed if the validation path errors. The current LangChain agent API supports middleware and built-in options, but exact hooks vary by version. Read the installed version’s documentation and test the order in which hooks run, especially around exceptions and tool retries. The listing enforces the budget with ToolCallLimitMiddleware and a scripted model that keeps asking for the same tool.''',
-               'code': '''from langchain.agents import create_agent
+   'lang': 'python'},
+  {'name': 'Document loaders and splitters',
+   'body': 'Retrieval is only as good as the text you put in the index, and the loader and splitter decide that text. A loader turns a source into documents: a directory of markdown, a PDF, a web page, a database row, a support ticket export. Keep the metadata it brings, because the metadata is what filtering and citation rely on later: source id, title, section, version, tenant, and the date the document was last true. A splitter then cuts each document into chunks small enough to retrieve and large enough to answer from. Chunk size is a trade with two failure modes: chunks too large dilute the embedding so the retriever cannot tell which part matters, and chunks too small lose the sentence that made the passage mean something. Split on structure before length, headings and paragraphs before characters, and overlap the cuts by a sentence or two so a claim that straddles a boundary survives. Carry the start offset so a citation can point at the exact place in the source. \n\nTwo habits prevent most retrieval bugs. Re-index deliberately: a document that changed needs its old chunks deleted, not added to, or the index answers with a superseded policy, which is worse than answering with nothing. And test the splitter on the documents that break it, a table, a list of clauses, a page of headers and footers, because the default separators will happily cut a table row in half. Keep the loader deterministic and versioned too: when a parser upgrade changes the text it produces, the embeddings change, and the retrieval quality moves without anyone editing a prompt.',
+   'code': r'''from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+POLICY = """Returns are accepted within 30 days of delivery, with the original receipt.
+Items must be unused and in the original packaging. Refunds are issued to the original
+payment method within five working days of the item arriving at our warehouse.
+
+Faulty items are refunded in full including the original shipping cost. A faulty item
+reported after 30 days is repaired or replaced at our discretion."""
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=140,
+    chunk_overlap=20,                 # overlap keeps a sentence that straddles a cut readable
+    add_start_index=True,             # the offset, so a citation can point at the source
+    separators=["\n\n", "\n", ". ", " "],
+)
+
+chunks = splitter.create_documents(
+    [POLICY],
+    metadatas=[{"source_id": "policy-14", "version": 3}],
+)
+
+print(len(chunks), [c.metadata["start_index"] for c in chunks])
+print(chunks[0].metadata, "|", chunks[0].page_content[:70])''',
+   'lang': 'python'},
+  {'name': 'Caching',
+   'body': 'A cache is the cheapest latency and cost win in an LLM application, and the easiest way to serve a stale or wrong answer. LangChain caches at the model call, keyed by a hash of the prompt, the model and the sampling settings, so a repeated question is answered without a request. The default is a process local store, which is right for a single worker and wrong for a fleet: use a shared store such as Redis or SQLite when several workers serve the same traffic, and give it a TTL that matches how long the answer stays true rather than how long the process runs. Cache the layers separately, because they change on different clocks: an embedding for a chunk is stable for as long as the chunk and the embedding model are, a retrieval result is stable until the index changes, and a model answer is stable only as long as the policy it describes. \n\nWhat must not be cached is the part that makes a cache dangerous. A key that omits the tenant, the user or the permission scope will serve one customer the answer built for another, so the scope belongs in the key, not in the prompt. A key that omits the prompt version serves yesterday rules after a deploy. A temperature above zero makes each call its own key, which is correct and also means the cache does nothing. Measure the hit rate and the age of what is served, and make the TTL a decision you can point at, because a cache without one is a copy of the world as it was on the day it was written.',
+   'code': '''from langchain_core.caches import InMemoryCache
+from langchain_core.globals import set_llm_cache
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+
+class CountingModel(GenericFakeChatModel):
+    """Counts real generations, so a cache hit is visible as a missing call."""
+    calls: int = 0
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.calls += 1
+        return super()._generate(messages, stop, run_manager, **kwargs)
+
+set_llm_cache(InMemoryCache())          # process local; Redis or SQLite for shared
+
+model = CountingModel(messages=iter([AIMessage(content="five working days"),
+                                     AIMessage(content="a different answer")]))
+question = [HumanMessage("how long do refunds take?")]
+
+print(model.invoke(question).content, "calls:", model.calls)   # five working days, 1
+print(model.invoke(question).content, "calls:", model.calls)   # same answer, still 1
+# the key is a hash of model, prompt and sampling settings, so a prompt change misses the
+# cache and a temperature above zero makes every call its own key''',
+   'lang': 'python'},
+  {'name': 'Async and batching',
+   'body': 'An agent loop is mostly waiting: on the model, on a tool, on a retriever. Async is how one process keeps working while it waits, and batching is how the provider is asked to do several calls at once. The two are different tools. Async pays off where a request fans out, such as four independent tool calls or a page of documents to embed, and it is wasted where the calls are sequential by nature, because a chain of steps still has to happen in order. Batching pays off for evaluation and backfills, where thousands of independent prompts can be sent with a bounded concurrency, and it is a liability in a request path that already has a deadline. In LangChain the surface is the same shape as the sync one: ainvoke, abatch, astream, and the graph equivalent, with a max_concurrency setting that exists to protect the provider rate limit rather than to go as fast as possible. \n\nThe mistakes are predictable. A blocking SDK call inside an event loop stalls every other request on that worker, so the whole path has to be async or the sync call belongs in a thread. An unbounded gather over a thousand prompts opens a thousand connections and returns rate limit errors, so the bound comes first and the retry with backoff second. A stream that is not consumed leaves the connection open. A batch job without a per item timeout hangs on one bad input. And concurrency hides ordering: results come back in completion order unless you keep the index, so pair each result with the case it belongs to before you score it. Measure the event loop, not only the endpoint: a p99 that looks fine on average traffic often hides one synchronous call that blocks the loop under load.',
+   'code': '''import asyncio
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage, HumanMessage
+
+model = GenericFakeChatModel(messages=iter([AIMessage(content=f"answer {i}") for i in range(6)]))
+
+async def main() -> None:
+    questions = [[HumanMessage(f"question {i}")] for i in range(3)]
+
+    # batch: one call, the provider does the concurrency, the client bounds it
+    replies = await model.abatch(questions, config={"max_concurrency": 2})
+    print([r.content for r in replies])
+
+    # stream: first token early matters more than total time for a chat surface
+    first = None
+    async for chunk in model.astream([HumanMessage("stream please")]):
+        first = first or chunk.content
+    print("first chunk:", first)
+
+asyncio.run(main())
+# and the rules that keep this safe: an async client inside an async server, a bound on
+# concurrency so one burst does not exhaust the provider rate limit, a timeout per call,
+# and no blocking SDK call inside the event loop''',
+   'lang': 'python'},
+  {'name': 'Middleware shapes the loop and its limits',
+   'body': 'Middleware is code that runs at defined points around the agent loop, such as before a model call, after a tool call, or when the model finishes. Use it for cross-cutting controls that must not be left to a prompt: redact sensitive inputs, enforce a step budget, validate tool requests, record timing, or route a human approval. Prefer a small middleware with one invariant over a large callback that quietly changes unrelated state. Put hard limits in code and fail closed if the validation path errors. The current LangChain agent API supports middleware and built-in options, but exact hooks vary by version. Read the installed version’s documentation and test the order in which hooks run, especially around exceptions and tool retries. The listing enforces the budget with ToolCallLimitMiddleware and a scripted model that keeps asking for the same tool.',
+   'code': '''from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
@@ -303,10 +382,52 @@ agent = create_agent(
 agent.invoke({"messages": [{"role": "user", "content": "check SKU-X"}]})
 print("tool executions:", len(CALLS), "(budget 2)")
 assert len(CALLS) == 2, "the middleware must stop the third call"''',
-               'lang': 'python'},
-              {'name': 'Tracing and evaluation close the feedback loop',
-               'body': '''A trace records the steps inside a run: model request, tool call, tool result, duration, and failure. That is how you tell a retrieval miss from a bad instruction or a provider timeout. Traces may contain personal or confidential data, so choose retention, redaction, access control, and sampling deliberately. Evaluation compares outputs against examples and behavioral criteria, not against one attractive demo. Build a small dataset with ordinary questions, missing evidence, adversarial text in retrieved documents, permission boundaries, and malformed tool results. Score retrieval relevance and answer correctness separately, then add regression tests for tool authorization and latency budgets. Keep a human review path for costly or irreversible actions. A green trace is evidence that a run completed, not proof that the answer was right. The listing runs two cases through the real agent loop and fails the case that drops its citation.''',
-               'code': '''from langchain.agents import create_agent
+   'lang': 'python'},
+  {'name': 'Human in the loop',
+   'body': 'A human in the loop is a checkpoint inside the agent run, not a review after it. The shape is: the model proposes an action, the run pauses and stores itself, a person approves, edits or rejects, and the run continues with that decision recorded against it. Pausing is the part that needs infrastructure, because a pause has to live somewhere: a checkpointer and a thread id, which is also what lets an approval arrive an hour later from a different process. In LangChain the middleware does the wiring, interrupt_on names the tools that need a decision, and the resume carries the decision back into the same run. The tools that need it are the ones that are hard to undo: sending a message, issuing a refund, changing an account, deleting a record, anything that costs money or reaches another person. \n\nDesign the approval for the person doing it. The interrupt payload should carry what they need to decide in seconds, which is the action, the amount, the recipient and the reason, not the whole transcript. Approve, edit and reject are three different outcomes and the edit is the one that usually matters, because the reviewer who rewrites the email is telling you where the prompt fails. Rejection must produce a path, a fallback answer or a handoff, or the run simply ends. And the side effect itself still needs an idempotency key, because the pause is not a transaction: a resume can be replayed, a worker can die between the decision and the call, and the customer should not get two emails because of it. Keep an audit of who approved what and when, since the point of the gate is that someone is accountable for it.',
+   'code': '''from langchain.agents import create_agent
+from langchain.agents.middleware import HumanInTheLoopMiddleware
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+
+SENT: list[str] = []
+
+@tool
+def send_refund_email(order_id: str) -> str:
+    """Email the customer that a refund was issued."""
+    SENT.append(order_id)
+    return f"emailed about {order_id}"
+
+class ScriptedModel(GenericFakeChatModel):
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+model = ScriptedModel(messages=iter([
+    AIMessage(content="", tool_calls=[{"name": "send_refund_email",
+                                       "args": {"order_id": "o-1"}, "id": "call_1"}]),
+    AIMessage(content="The customer has been emailed."),
+]))
+
+agent = create_agent(
+    model=model,
+    tools=[send_refund_email],
+    middleware=[HumanInTheLoopMiddleware(interrupt_on={"send_refund_email": True})],
+    checkpointer=InMemorySaver(),          # the pause has to be stored somewhere
+)
+
+cfg = {"configurable": {"thread_id": "ticket-42"}}
+out = agent.invoke({"messages": [{"role": "user", "content": "refund order o-1"}]}, cfg)
+print("paused:", "__interrupt__" in out, "sent:", SENT)     # nothing sent yet
+
+agent.invoke(Command(resume={"decisions": [{"type": "approve"}]}), cfg)   # a person says yes
+print("sent after approval:", SENT)''',
+   'lang': 'python'},
+  {'name': 'Tracing and evaluation close the feedback loop',
+   'body': 'A trace records the steps inside a run: model request, tool call, tool result, duration, and failure. That is how you tell a retrieval miss from a bad instruction or a provider timeout. Traces may contain personal or confidential data, so choose retention, redaction, access control, and sampling deliberately. Evaluation compares outputs against examples and behavioral criteria, not against one attractive demo. Build a small dataset with ordinary questions, missing evidence, adversarial text in retrieved documents, permission boundaries, and malformed tool results. Score retrieval relevance and answer correctness separately, then add regression tests for tool authorization and latency budgets. Keep a human review path for costly or irreversible actions. A green trace is evidence that a run completed, not proof that the answer was right. The listing runs two cases through the real agent loop and fails the case that drops its citation.',
+   'code': '''from langchain.agents import create_agent
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
@@ -348,7 +469,34 @@ for case in CASES:
 
 print(f"{passed}/{len(CASES)} cases cite the source")
 assert passed == 1, "the uncited answer must fail the case"''',
-               'lang': 'python'}],
+   'lang': 'python'},
+  {'name': 'When not to use LangChain',
+   'body': 'The honest answer to when not to use LangChain is: when the abstraction costs more than it saves. A single prompt against one model with no tools and no retrieval is thirty lines of SDK code that you can read, debug and upgrade without a framework, and the framework adds a dependency tree and an indirection between you and the request. A latency critical path with a fixed prompt, a strict budget and a hand tuned cache is easier to reason about when the call is visible. And a team with one provider and no plans to change it gets little from the provider neutral layer that the framework exists to provide. \n\nThe costs to weigh are real but manageable. The framework moves quickly, so upgrades are migrations and versions need pinning. Its abstractions sit between you and the wire, which is fine until you need to see the exact request, so know how to log the underlying call. Its convenience hides token cost, since a chain of steps is easy to extend and hard to budget. Where it earns its place is the standard shape: tools, retrieval, structured output, middleware, streaming, tracing and a checkpointer, all of which you would otherwise write, and write differently in each service. The decision is not framework or no framework, it is whether the parts you would otherwise build are the parts that differentiate your product. If they are not, take the framework and spend the time on the prompt, the eval set and the guardrails.',
+   'code': '''# the decision, as a rule of thumb
+# a prompt, one model call, no tools, no retrieval            -> call the provider SDK directly
+# a prototype or a spike, changed every day                   -> the framework, for speed
+# tools, retrieval, structured output, tracing, all standard  -> the framework earns its place
+# one workflow with strict latency and a fixed prompt         -> hand written, measured, cached
+# a team that needs one shape across providers                -> the framework, if you pin versions
+
+# the costs it adds, to weigh honestly
+# a dependency tree that changes faster than your product
+# abstraction over the request, so the wire format is a step away
+# an upgrade that is a migration rather than a version bump''',
+   'lang': 'text'},
+  {'name': 'Deployment',
+   'body': 'A deployed agent is a stateless service in front of a stateful store. The worker holds no conversation: state lives behind a thread id in the checkpointer, so any replica can serve the next turn and a restart loses nothing. Configuration comes from the environment, not the code: model id, prompt version, step and token limits, timeouts, and keys read from a secret store at startup. Everything that could change between a test and an incident is visible in one place, and a rollback is a configuration change rather than a deploy. \n\nWhat separates an agent deployment from a normal web service is that its cost and its failure modes are unbounded by default. So the service carries a request budget: a maximum number of model calls, a token ceiling, a wall clock deadline that starts before the first model call, and a fallback answer when any of them is hit, because an exception after forty seconds of work is the worst possible response. It streams to the client so a slow model reads as progress, and it exposes a health check that does not call the model and a readiness check that does. Pin the framework and the provider SDK in a lock file and upgrade on purpose, with the eval set run before and after, since a framework upgrade can change a prompt template or a default. Emit traces with the prompt version, the model id and the cost of every run, and alert on the tail: the runs that cost ten times the median are the ones that tell you the loop is broken.',
+   'code': '''# what a deployed agent actually needs, in order
+#   a stateless worker: state in a store keyed by thread id, never in memory
+#   config from the environment: model id, prompt version, limits, keys from a secret store
+#   a request budget: max steps, max tokens, max wall seconds, and a fallback answer
+#   streaming to the client, so a slow model is visible as progress rather than a hang
+#   a health check that does not call the model, and a readiness check that does
+#   pinned versions of the framework and the provider SDK, in a lock file, upgraded on purpose
+#   traces and cost metrics per run, with the prompt version on every trace
+#   an eval set in CI, so a prompt or model change is measured before it ships''',
+   'lang': 'text'},
+ ],
  'worked': [{'title': 'A support answer grounded in a return policy',
              'problem': 'A support team wants a draft answer based on a policy document and the '
                         'current customer’s order. It must never treat a paragraph in the customer '
