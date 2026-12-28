@@ -300,3 +300,43 @@ DIAGRAMS["transformer-architecture"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["tokens-embeddings-and-context-windows"] = {"concept": {
+    "The budget: what a prompt is made of": {
+        "svg": chain([
+            {"t": "System rules", "s": "who the model is, what it must never do", "f": "fails here: rules grow every sprint until they cost more than the question"},
+            {"t": "Examples", "s": "two or three, in the shape of the answer", "f": "fails here: six examples kept from a demo, never re-measured"},
+            {"t": "Retrieved context", "s": "the few chunks that answer this question", "f": "fails here: twelve chunks pasted because retrieval is imprecise"},
+            {"t": "History", "s": "the last turns, plus a summary of the older ones", "f": "fails here: the whole transcript grows without a cap"},
+            {"t": "The question", "s": "what the person actually asked", "f": "fails here: it is the smallest part, and the one that gets truncated"},
+            {"t": "Reserved for the answer", "s": "space the generation needs to finish", "f": "fails here: no reservation means a cut-off answer mid-sentence"},
+        ]),
+        "caption": "A prompt is five purchases and a reservation, all from one budget.",
+        "steps": steps(
+            ("System rules", "state the job, the limits and what counts as data rather than instructions", "a fixed block, sent every call", "the rules accumulate one sentence at a time until they are a thousand tokens: review them like code, with a token count in the diff"),
+            ("Examples", "show the exact output shape you want, including one hard case", "the two or three best examples, not all of them", "six examples from the original demo cost 900 tokens and add nothing: cut to two, then prove quality held on the eval set"),
+            ("Retrieved context", "carries the facts for this question so the model does not invent them", "chunks with their source and section", "twelve chunks at 300 tokens each is 3,600 tokens per call: rerank and keep four, and check the retrieval eval before and after"),
+            ("History", "keeps continuity, and the pinned facts that must never be lost", "recent turns verbatim plus a summary of older ones", "the transcript grows without a cap until the request is rejected: summarise the oldest half once the recent turns pass their budget"),
+            ("The question", "is the one part you cannot trim", "the user's words, inside a labelled block", "it is the smallest item and the first thing a naive truncation drops: reserve its space, and trim the context instead"),
+            ("Reserved for the answer", "is the space generation needs to finish a thought", "max_tokens set from the product's need, not the window", "without a reservation the answer stops mid-sentence and looks like a model failure: reserve it explicitly and assert the sum in code"),
+        ),
+    },
+    "Vector search: exact, approximate, and what recall costs": {
+        "svg": chain([
+            {"t": "Question", "s": "the user's words, embedded once", "f": "fails here: embedded with a different model than the index"},
+            {"t": "Index lookup", "s": "HNSW or IVF finds the nearest vectors fast", "f": "fails here: the approximation misses the true nearest neighbour"},
+            {"t": "Top-k candidates", "s": "twenty chunks, not five, before reranking", "f": "fails here: k too small and the right chunk is never in the list"},
+            {"t": "Rerank", "s": "a cross-encoder scores each candidate against the question", "f": "fails here: reranker adds 100-200ms, so it must earn its place"},
+            {"t": "Score threshold", "s": "below this, say you do not know", "f": "fails here: no threshold means confident answers from irrelevant chunks"},
+            {"t": "Answer with citations", "s": "the chunk text, its source and its section", "f": "fails here: a citation that cannot be opened is worse than none"},
+        ]),
+        "caption": "From a question to a cited answer, and the six places retrieval quietly fails.",
+        "steps": steps(
+            ("Question", "is embedded with the exact model and version that built the index", "one vector, same dimensions as the stored ones", "index built with an older embedding model and queried with a newer one: similarity is noise that still returns results, so store the model name beside the index"),
+            ("Index lookup", "finds approximate nearest neighbours quickly, trading a little recall for speed", "k candidate ids with scores", "an ANN index can miss the true nearest neighbour: measure recall@k against an exact scan on a sample, and pick the index parameters from that number"),
+            ("Top-k candidates", "gathers more than you will show, so the reranker has something to choose from", "twenty chunks with text and metadata", "k of five leaves no room for a reranker to fix anything: retrieve twenty, rerank, show five"),
+            ("Rerank", "scores each candidate against the question with a model that reads both", "the same chunks in a better order", "the reranker costs 100 to 200 milliseconds: measure the recall it buys, and skip it if the answer quality does not move"),
+            ("Score threshold", "decides when the honest answer is that nothing relevant was found", "either the top chunks or a refusal", "no threshold means the assistant answers from an unrelated chunk with full confidence: calibrate it on your eval set, and show the sources so the reader can judge"),
+            ("Answer with citations", "shows the chunk, its section and its source so a person can check it", "the answer plus links a human can open", "a citation pointing at a document id nobody can open is worse than no citation: store the page or section, and test that the link resolves"),
+        ),
+    },
+}}
