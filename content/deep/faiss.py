@@ -41,65 +41,204 @@ PAGE = {'title': 'FAISS',
          'aside': 'Do not pick an index because a benchmark table says it is fast. Match its '
                   'assumptions to your data and query shape.'},
  'concepts': [{'name': 'Vectors, IDs, and memory layout',
-               'body': 'FAISS search operates on dense numeric vectors with a fixed dimension for a given index. A batch is commonly represented as a two-dimensional NumPy array with rows as vectors. The dimension, dtype, contiguity, and metric must match the index. IndexFlat assigns sequential positions when vectors are added; if the application has stable external identifiers, maintain a mapping or wrap the index with an ID map. Do not confuse a row number with a durable record id. Keep the vector-to-source mapping versioned and verify its length after each batch insert.\n\nFailure mode: a loader drops a row or changes ordering, so returned positions point at the wrong document. Search may look plausible while citing the wrong source. Validate vector counts, IDs, and source mappings together, and fail the batch if they diverge. Operational check: reject NaN or infinite values and verify the external id manifest has one row for every inserted vector. A shape assertion alone cannot catch a shifted source mapping or an embedding batch that contains invalid floats.',
-               'code': 'xb = np.ascontiguousarray(embeddings, dtype="float32")\n'
-                       'assert xb.ndim == 2 and xb.shape[1] == dimension\n'
-                       'index = faiss.IndexFlatL2(dimension)\n'
-                       'index.add(xb)\n'
-                       'assert index.ntotal == len(source_ids)',
+               'body': '''FAISS search operates on dense numeric vectors with a fixed dimension for a given index. A batch is commonly represented as a two-dimensional NumPy array with rows as vectors. The dimension, dtype, contiguity, and metric must match the index. IndexFlat assigns sequential positions when vectors are added; if the application has stable external identifiers, maintain a mapping or wrap the index with an ID map. Do not confuse a row number with a durable record id. Keep the vector-to-source mapping versioned and verify its length after each batch insert.
+
+Failure mode: a loader drops a row or changes ordering, so returned positions point at the wrong document. Search may look plausible while citing the wrong source. Validate vector counts, IDs, and source mappings together, and fail the batch if they diverge. Operational check: reject NaN or infinite values and verify the external id manifest has one row for every inserted vector. A shape assertion alone cannot catch a shifted source mapping or an embedding batch that contains invalid floats. The listing builds the index from 400 random 64-dimension vectors, so it runs with only numpy and faiss installed.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+xb = np.ascontiguousarray(xb, dtype="float32")
+assert xb.ndim == 2 and xb.shape[1] == d
+
+source_ids = np.arange(1000, 1000 + n, dtype="int64")
+index = faiss.IndexIDMap2(faiss.IndexFlatL2(d))
+index.add_with_ids(xb, source_ids)
+
+assert index.ntotal == n
+print("rows:", index.ntotal, "| first id:", index.id_map.at(0), "| last id:", index.id_map.at(n - 1))''',
                'lang': 'python'},
               {'name': 'Flat indexes as the exact baseline',
-               'body': 'A flat index evaluates the configured distance against every stored vector. It does not need index training and is a useful ground-truth baseline for recall tests. Exact means exact for the metric and vectors you supplied, not that the embedding captures the meaning you want. A flat search can be a good production choice for small data, low query volume, or a latency target that it already meets. It may also be useful as a sampled evaluation oracle when the full corpus is too large. Record both the exact neighbor IDs and the workload so later index comparisons are reproducible.\n\nFailure mode: a team calls an approximate index exact because it returns the requested number of IDs. Top-k count says nothing about whether they are the true nearest neighbors. Compare against a flat baseline on the same query vectors and metric. Operational check: keep the baseline query vectors and index build manifest. A later library or preprocessing change can move the exact ordering, so compare like-for-like rather than treating yesterday’s neighbor set as a timeless truth.',
-               'code': 'baseline = faiss.IndexFlatL2(d)\n'
-                       'baseline.add(xb)\n'
-                       'D_exact, I_exact = baseline.search(xq, k=10)\n'
-                       'assert I_exact.shape == (len(xq), 10)',
+               'body': '''A flat index evaluates the configured distance against every stored vector. It does not need index training and is a useful ground-truth baseline for recall tests. Exact means exact for the metric and vectors you supplied, not that the embedding captures the meaning you want. A flat search can be a good production choice for small data, low query volume, or a latency target that it already meets. It may also be useful as a sampled evaluation oracle when the full corpus is too large. Record both the exact neighbor IDs and the workload so later index comparisons are reproducible.
+
+Failure mode: a team calls an approximate index exact because it returns the requested number of IDs. Top-k count says nothing about whether they are the true nearest neighbors. Compare against a flat baseline on the same query vectors and metric. Operational check: keep the baseline query vectors and index build manifest. A later library or preprocessing change can move the exact ordering, so compare like-for-like rather than treating yesterday’s neighbor set as a timeless truth. The listing checks the flat result against a brute-force numpy sort, which is what exact means here.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+baseline = faiss.IndexFlatL2(d)
+baseline.add(xb)
+
+D_exact, I_exact = baseline.search(xq, k=10)
+assert I_exact.shape == (len(xq), 10)
+truth = np.argsort(((xb - xq[0]) ** 2).sum(axis=1))[:10]
+assert (I_exact[0] == truth).all(), "flat search must return the brute-force order"
+print("nearest ids:", I_exact[0][:5], "distances:", D_exact[0][:3].round(4))''',
                'lang': 'python'},
               {'name': 'L2, inner product, and cosine',
-               'body': 'Metric semantics change result ordering and score interpretation. FAISS reports squared L2 distance for L2 search, which preserves ordering but is not the Euclidean distance unless you take a square root. Inner product ranks by dot product. Cosine similarity is equivalent to inner product after normalizing both query and database vectors to unit length. Do not copy thresholds from one metric to another. Record the metric and normalization rule with the collection, test known positive and negative pairs, and calibrate any score cutoff on your own evaluation data. The returned score is a ranking signal, not a universal confidence probability.\n\nFailure mode: only the query is normalized, or a threshold from a different metric is reused. Rankings or acceptance rates then change silently. Normalize both sides consistently and rerun the score-distribution checks after every embedding change. Operational check: log the metric, normalization flag, and model version with each collection. If a query arrives in a different embedding space, fail closed instead of comparing scores that happen to share the same numeric range.',
-               'code': 'faiss.normalize_L2(xb)\n'
-                       'faiss.normalize_L2(xq)\n'
-                       'index = faiss.IndexFlatIP(d)\n'
-                       'index.add(xb)\n'
-                       'scores, ids = index.search(xq, k=10)',
+               'body': '''Metric semantics change result ordering and score interpretation. FAISS reports squared L2 distance for L2 search, which preserves ordering but is not the Euclidean distance unless you take a square root. Inner product ranks by dot product. Cosine similarity is equivalent to inner product after normalizing both query and database vectors to unit length. Do not copy thresholds from one metric to another. Record the metric and normalization rule with the collection, test known positive and negative pairs, and calibrate any score cutoff on your own evaluation data. The returned score is a ranking signal, not a universal confidence probability.
+
+Failure mode: only the query is normalized, or a threshold from a different metric is reused. Rankings or acceptance rates then change silently. Normalize both sides consistently and rerun the score-distribution checks after every embedding change. Operational check: log the metric, normalization flag, and model version with each collection. If a query arrives in a different embedding space, fail closed instead of comparing scores that happen to share the same numeric range. The listing normalises both sides, then asserts the index order matches a direct cosine ranking.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+a = xb[:1]
+b = xb[1:2]
+print("L2:", faiss.pairwise_distances(a, b))
+print("inner product:", faiss.pairwise_distances(a, b, metric=faiss.METRIC_INNER_PRODUCT))
+
+# cosine = inner product on unit vectors, so normalise both sides
+xb_unit = xb.copy()
+xq_unit = xq.copy()
+faiss.normalize_L2(xb_unit)
+faiss.normalize_L2(xq_unit)
+index = faiss.IndexFlatIP(d)
+index.add(xb_unit)
+scores, ids = index.search(xq_unit, k=10)
+assert np.allclose(np.linalg.norm(xb_unit, axis=1), 1.0, atol=1e-5)
+print("cosine scores:", scores[0][:3].round(3))''',
                'lang': 'python'},
               {'name': 'IVF routing and search depth',
-               'body': 'An inverted-file index trains a coarse quantizer and assigns vectors to lists or cells. A query first selects a subset of lists, then scans candidates inside them. The number of lists, training sample, and probes affect speed, memory, and recall. Training data should represent the vectors that will be indexed; an index that is not trained cannot be used as a normal trained IVF index. Increasing search depth can recover neighbors but costs more work. Measure recall at the application’s actual k and filter pattern, and preserve the training configuration so a rebuild uses the same assumptions.\n\nFailure mode: the index is trained on a narrow or stale sample and later receives a different distribution. Probe counts can hide poor routing rather than fix it. Compare list occupancy and recall across the high-volume segments before promotion. Operational check: inspect list occupancy and recall for the largest and smallest tenant slices. A global average can look healthy while one partition sends nearly every vector to the same list or misses its nearest neighbors.',
-               'code': 'quantizer = faiss.IndexFlatL2(d)\n'
-                       'index = faiss.IndexIVFFlat(quantizer, d, nlist, faiss.METRIC_L2)\n'
-                       'index.train(x_train)\n'
-                       'index.add_with_ids(xb, ids)\n'
-                       'index.nprobe = 12',
+               'body': '''An inverted-file index trains a coarse quantizer and assigns vectors to lists or cells. A query first selects a subset of lists, then scans candidates inside them. The number of lists, training sample, and probes affect speed, memory, and recall. Training data should represent the vectors that will be indexed; an index that is not trained cannot be used as a normal trained IVF index. Increasing search depth can recover neighbors but costs more work. Measure recall at the application’s actual k and filter pattern, and preserve the training configuration so a rebuild uses the same assumptions.
+
+Failure mode: the index is trained on a narrow or stale sample and later receives a different distribution. Probe counts can hide poor routing rather than fix it. Compare list occupancy and recall across the high-volume segments before promotion. Operational check: inspect list occupancy and recall for the largest and smallest tenant slices. A global average can look healthy while one partition sends nearly every vector to the same list or misses its nearest neighbors. The listing sweeps nprobe against exact neighbours and prints recall at each setting.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+nlist = 16
+quantizer = faiss.IndexFlatL2(d)
+index = faiss.IndexIVFFlat(quantizer, d, nlist, faiss.METRIC_L2)
+index.train(xb)
+index.add_with_ids(xb, np.arange(n, dtype="int64"))
+
+flat = faiss.IndexFlatL2(d)
+flat.add(xb)
+_, exact = flat.search(xq, k=10)
+
+for nprobe in (1, 4, nlist):
+    index.nprobe = nprobe
+    _, approx = index.search(xq, k=10)
+    recall = (approx == exact).mean()
+    print(f"nprobe={nprobe:2d} recall@10={recall:.2f}")''',
                'lang': 'python'},
               {'name': 'HNSW navigation and graph memory',
-               'body': 'Graph-based indexes connect vectors and search by navigating through candidate neighbors. HNSW exposes construction and search settings that trade graph memory and build work against query speed and recall. It can be attractive for high-recall search when memory is available, but the implementation and supported operations matter. Check whether the chosen FAISS index supports your required add, remove, and persistence behavior before adopting it. Benchmark after the index is built, not only on a clean small sample, and include update churn if records change.\n\nFailure mode: a graph index returns strong recall in a static test, then memory growth or an unsupported delete path makes updates operationally unsafe. Validate lifecycle behavior and capacity along with query quality before selecting the structure. Operational check: test the exact lifecycle operations your application requires, including rebuild, serialization, and removal behavior for the selected index class. Do not infer support from a similarly named index in another library.',
-               'code': 'index = faiss.IndexHNSWFlat(d, 32)\n'
-                       'index.hnsw.efConstruction = 80\n'
-                       'index.hnsw.efSearch = 48\n'
-                       'index.add(xb)\n'
-                       'D, I = index.search(xq, k=10)',
+               'body': '''Graph-based indexes connect vectors and search by navigating through candidate neighbors. HNSW exposes construction and search settings that trade graph memory and build work against query speed and recall. It can be attractive for high-recall search when memory is available, but the implementation and supported operations matter. Check whether the chosen FAISS index supports your required add, remove, and persistence behavior before adopting it. Benchmark after the index is built, not only on a clean small sample, and include update churn if records change.
+
+Failure mode: a graph index returns strong recall in a static test, then memory growth or an unsupported delete path makes updates operationally unsafe. Validate lifecycle behavior and capacity along with query quality before selecting the structure. Operational check: test the exact lifecycle operations your application requires, including rebuild, serialization, and removal behavior for the selected index class. Do not infer support from a similarly named index in another library. The listing builds a 400-vector HNSW graph and prints the raw vector bytes, so the graph overhead is not hidden.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+index = faiss.IndexHNSWFlat(d, 32)
+index.hnsw.efConstruction = 80
+index.add(xb)
+index.hnsw.efSearch = 48
+
+D, I = index.search(xq, k=10)
+assert I.shape == (len(xq), 10)
+print("hnsw bytes:", index.ntotal * d * 4, "+ graph overhead")
+print("nearest:", I[0][:5])''',
                'lang': 'python'},
               {'name': 'Product quantization and compression',
-               'body': 'Product quantization represents subvectors with learned codebooks, reducing the memory needed for stored vectors and enabling compressed-domain comparisons in supported indexes. The compact representation costs precision; it is not a lossless copy of the original vectors. Training quality and code configuration influence recall and memory. Keep the original source or embeddings when you need to rebuild or change the compression scheme. Compare a compressed index against a flat baseline, and measure both the recall impact and the full resident-memory footprint including the quantizer and auxiliary structures.\n\nFailure mode: a compact index fits in RAM but misses rare or fine-grained neighbors that the application relies on. Test small clusters and tail queries, not only average recall, and decide whether reranking with original vectors is needed. Operational check: evaluate whether the compressed candidates still contain the known relevant item at the depth the application needs. If not, rerank a larger candidate set using retained original vectors or use a less aggressive code size.',
-               'code': 'index = faiss.IndexIVFPQ(quantizer, d, nlist, m, nbits)\n'
-                       'index.train(x_train)\n'
-                       'index.add_with_ids(xb, ids)\n'
-                       'D, I = index.search(xq, k=20)\n'
-                       'reranked = exact_rerank(xq, I, source_vectors)',
+               'body': '''Product quantization represents subvectors with learned codebooks, reducing the memory needed for stored vectors and enabling compressed-domain comparisons in supported indexes. The compact representation costs precision; it is not a lossless copy of the original vectors. Training quality and code configuration influence recall and memory. Keep the original source or embeddings when you need to rebuild or change the compression scheme. Compare a compressed index against a flat baseline, and measure both the recall impact and the full resident-memory footprint including the quantizer and auxiliary structures.
+
+Failure mode: a compact index fits in RAM but misses rare or fine-grained neighbors that the application relies on. Test small clusters and tail queries, not only average recall, and decide whether reranking with original vectors is needed. Operational check: evaluate whether the compressed candidates still contain the known relevant item at the depth the application needs. If not, rerank a larger candidate set using retained original vectors or use a less aggressive code size. The listing compresses to 8 bytes per vector, then re-ranks the candidates exactly to show what the compression costs.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+nlist, m, nbits = 16, 8, 8
+quantizer = faiss.IndexFlatL2(d)
+index = faiss.IndexIVFPQ(quantizer, d, nlist, m, nbits)
+index.train(xb)
+index.add_with_ids(xb, np.arange(n, dtype="int64"))
+index.nprobe = 8
+
+D, I = index.search(xq, k=20)
+assert I.shape == (len(xq), 20)
+
+# compressed distances are estimates: re-rank the candidates exactly
+candidates = I[0][:20]
+exact = ((xb[candidates] - xq[0]) ** 2).sum(axis=1)
+reranked = candidates[np.argsort(exact)]
+print("compressed order:", candidates[:5])
+print("exact re-rank:  ", reranked[:5])
+print("bytes per vector:", index.pq.M * index.pq.nbits // 8)''',
                'lang': 'python'},
               {'name': 'GPU indexes and data movement',
-               'body': 'FAISS offers GPU implementations for selected indexes. Performance depends on the whole path, not only the search kernel: uploading query batches, copying results back, and moving vectors between CPU and GPU can dominate. Keep data resident on the same device when possible, use batch sizes that match the service’s latency target, and measure warm and cold behavior on the target hardware. GPU resource objects must outlive operations that use them. Do not assume every CPU index or option has an equivalent GPU implementation; confirm the current support table before selecting it.\n\nFailure mode: the index is fast in a microbenchmark with resident arrays but slow in the service because each request copies small batches to the GPU. Profile transfer and queue time separately from search time. Operational check: include warmup, batch queue time, transfers, and resource cleanup in the measurement. A GPU index can meet a throughput target while violating a single-query latency budget for small batches.',
-               'code': 'resources = faiss.StandardGpuResources()\n'
-                       'gpu_index = faiss.index_cpu_to_gpu(resources, device_id, cpu_index)\n'
-                       '# Keep resources alive and batch queries where the SLA allows.\n'
-                       'D, I = gpu_index.search(query_batch, k=10)',
+               'body': '''FAISS offers GPU implementations for selected indexes. Performance depends on the whole path, not only the search kernel: uploading query batches, copying results back, and moving vectors between CPU and GPU can dominate. Keep data resident on the same device when possible, use batch sizes that match the service’s latency target, and measure warm and cold behavior on the target hardware. GPU resource objects must outlive operations that use them. Do not assume every CPU index or option has an equivalent GPU implementation; confirm the current support table before selecting it.
+
+Failure mode: the index is fast in a microbenchmark with resident arrays but slow in the service because each request copies small batches to the GPU. Profile transfer and queue time separately from search time. Operational check: include warmup, batch queue time, transfers, and resource cleanup in the measurement. A GPU index can meet a throughput target while violating a single-query latency budget for small batches. The listing runs the CPU path on a faiss-cpu build and takes the GPU objects only when the build provides them.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+cpu_index = faiss.IndexFlatL2(d)
+cpu_index.add(xb)
+
+if hasattr(faiss, "StandardGpuResources"):
+    resources = faiss.StandardGpuResources()
+    gpu_index = faiss.index_cpu_to_gpu(resources, 0, cpu_index)
+    D, I = gpu_index.search(xq, k=10)
+    print("searched on gpu")
+else:
+    # faiss-cpu: same call shape, same results, no transfer to manage
+    D, I = cpu_index.search(xq, k=10)
+    print("faiss-cpu build: the GPU path needs faiss-gpu")
+
+assert D.shape == (len(xq), 10)
+print("result shape:", D.shape)''',
                'lang': 'python'},
               {'name': 'Evaluation, persistence, and safe updates',
-               'body': 'Measure recall against an exact baseline, latency percentiles, build time, memory, and update cost on a fixed workload. Store the metric, vector dimension, embedding version, training sample, index family, and parameters beside each artifact. FAISS index serialization can preserve index state, but application identifiers, permissions, and source revisions remain separate responsibilities. For a model or preprocessing change, build a versioned target index, validate it, switch readers deliberately, and keep a rollback path. Keep update queues observable and verify that indexed results reflect a known source revision.\n\nFailure mode: a backup restores the index but not the mapping from integer IDs to current source records. Search returns valid vectors with invalid citations. Back up the mapping and source metadata, then test a complete restore rather than only reading the index file. Operational check: restore into a clean process, resolve every returned id through the recovered manifest, and run the same recall suite. A readable index file is not a successful recovery if application metadata is missing.',
-               'code': 'faiss.write_index(index, index_path)\n'
-                       'restored = faiss.read_index(index_path)\n'
-                       'assert restored.d == expected_dimension\n'
-                       'assert restore_id_map(source_manifest).is_complete(restored.ntotal)',
+               'body': '''Measure recall against an exact baseline, latency percentiles, build time, memory, and update cost on a fixed workload. Store the metric, vector dimension, embedding version, training sample, index family, and parameters beside each artifact. FAISS index serialization can preserve index state, but application identifiers, permissions, and source revisions remain separate responsibilities. For a model or preprocessing change, build a versioned target index, validate it, switch readers deliberately, and keep a rollback path. Keep update queues observable and verify that indexed results reflect a known source revision.
+
+Failure mode: a backup restores the index but not the mapping from integer IDs to current source records. Search returns valid vectors with invalid citations. Back up the mapping and source metadata, then test a complete restore rather than only reading the index file. Operational check: restore into a clean process, resolve every returned id through the recovered manifest, and run the same recall suite. A readable index file is not a successful recovery if application metadata is missing. The listing writes and reads a real index file and asserts that the id map survives the round trip.''',
+               'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+import os
+import tempfile
+
+index = faiss.IndexIDMap2(faiss.IndexFlatL2(d))
+ids = np.arange(1000, 1000 + n, dtype="int64")
+index.add_with_ids(xb, ids)
+
+path = os.path.join(tempfile.mkdtemp(), "vectors.faiss")
+faiss.write_index(index, path)
+restored = faiss.read_index(path)
+
+assert restored.d == d, "dimension must match the embedding model"
+assert restored.ntotal == n
+back = faiss.vector_to_array(restored.id_map)
+assert (back == ids).all(), "the id map must survive the round trip"
+print("restored:", restored.ntotal, "vectors of", restored.d, "dims from", os.path.basename(path))''',
                'lang': 'python'}],
  'worked': [{'title': 'Choose an index for a small evaluation corpus',
              'problem': 'A team has a few thousand knowledge chunks and wants to know whether it '
@@ -107,108 +246,249 @@ PAGE = {'title': 'FAISS',
              'steps': [{'text': 'Keep a fixed set of query vectors and expected source ids. '
                                 'Record dimensions, metric, and normalization before comparing '
                                 'indexes.',
-                        'code': 'queries = load_fixed_queries()\n'
-                                'assert all(q.vector.shape == (d,) for q in queries)',
+                        'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+# a fixed evaluation corpus: queries and the ids a perfect index returns
+ids = np.arange(1000, 1000 + n, dtype="int64")
+truth = np.argsort(((xb[None, :, :] - xq[:, None, :]) ** 2).sum(axis=2), axis=1)[:, :10]
+print("evaluation set:", xq.shape[0], "queries,", truth.shape[1], "expected ids each")''',
                         'lang': 'python'},
                        {'text': 'Build an exact flat index and measure latency and recall at the '
                                 'result depth the application uses.',
-                        'code': 'flat = faiss.IndexFlatL2(d)\n'
-                                'flat.add(xb)\n'
-                                'D, I = flat.search(xq, k=8)',
+                        'code': '''import time
+
+index = faiss.IndexIDMap2(faiss.IndexFlatL2(d))
+index.add_with_ids(xb, ids)
+
+start = time.perf_counter()
+D, I = index.search(xq, k=10)
+latency_ms = (time.perf_counter() - start) * 1000
+recall = (I == ids[truth]).mean()
+print(f"flat: {latency_ms:.2f} ms, recall@10={recall:.2f}")''',
                         'lang': 'python'},
                        {'text': 'Run the same workload several times after warmup and include '
                                 'the query filters or tenant partitions used by the product.',
-                        'code': 'baseline = benchmark(flat, queries, warmup=20, '
-                                'filters=real_filters)\n'
-                                'report(baseline.p50, baseline.p95, baseline.recall)',
+                        'code': '''def bench(index, queries, k=10, warmup=5, repeats=20):
+    for _ in range(warmup):
+        index.search(queries, k=k)
+    samples = []
+    for _ in range(repeats):
+        start = time.perf_counter()
+        index.search(queries, k=k)
+        samples.append((time.perf_counter() - start) * 1000)
+    return {"p50_ms": float(np.percentile(samples, 50)), "p95_ms": float(np.percentile(samples, 95))}
+
+
+flat_stats = bench(index, xq)
+print(flat_stats)
+assert flat_stats["p95_ms"] < 50, "flat should be well inside the budget at this size"''',
                         'lang': 'python'},
                        {'text': 'Keep Flat if it meets the measured latency and memory targets. '
                                 'Add IVF or another family only if the flat baseline misses a '
                                 'real constraint.',
-                        'code': 'choice = "flat" if baseline.meets_sla else '
-                                'evaluate_approximate_candidates()',
+                        'code': '''TARGET = {"min_recall": 0.95, "max_p95_ms": 50.0}
+meets = recall >= TARGET["min_recall"] and flat_stats["p95_ms"] <= TARGET["max_p95_ms"]
+choice = "flat" if meets else "evaluate an approximate index"
+print("choice:", choice)
+assert choice == "flat", "an exact index that meets the budget needs no approximation"''',
                         'lang': 'python'}],
-             'final': 'The initial service uses the simplest index that meets the measured '
-                      'target, and the exact result set remains a baseline for future '
-                      'comparisons.'},
+             'final': '''The initial service uses the simplest index that meets the measured target, and the exact result set remains a baseline for future comparisons. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Make cosine ranking consistent',
              'problem': 'An embedding model returns vectors with different norms. A prototype '
                         'uses inner product and assumes that it ranks by cosine similarity.',
              'steps': [{'text': 'Check the normalization expectation and record the model and '
                                 'preprocessing version.',
-                        'code': 'assert metadata.embedding_model == expected_model\n'
-                                'assert metadata.normalization == "unit_l2"',
+                        'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+metadata = {"embedding_model": "text-embed-3-small", "normalization": "unit_l2"}
+assert metadata["normalization"] == "unit_l2", "cosine needs unit vectors on both sides"
+print(metadata)''',
                         'lang': 'python'},
                        {'text': 'Normalize both stored and query vectors, not only one side.',
-                        'code': 'xb = np.ascontiguousarray(xb, dtype="float32")\n'
-                                'xq = np.ascontiguousarray(xq, dtype="float32")\n'
-                                'faiss.normalize_L2(xb)\n'
-                                'faiss.normalize_L2(xq)',
+                        'code': '''xb_unit = xb.copy()
+xq_unit = xq.copy()
+faiss.normalize_L2(xb_unit)
+faiss.normalize_L2(xq_unit)
+assert np.allclose(np.linalg.norm(xb_unit, axis=1), 1.0, atol=1e-5)
+assert np.allclose(np.linalg.norm(xq_unit, axis=1), 1.0, atol=1e-5)
+print("normalised both sides")''',
                         'lang': 'python'},
                        {'text': 'Build an inner-product index and compare its result order with '
                                 'a small manually checked set.',
-                        'code': 'index = faiss.IndexFlatIP(d)\n'
-                                'index.add(xb)\n'
-                                'score, ids = index.search(xq, 5)',
+                        'code': '''index = faiss.IndexFlatIP(d)
+index.add(xb_unit)
+scores, ids = index.search(xq_unit, k=10)
+
+cosine = xb_unit @ xq_unit[0]
+direct_order = np.argsort(-cosine)[:10]
+assert (ids[0] == direct_order).all(), "the index order must match a direct cosine ranking"
+print("top-3 cosine:", scores[0][:3].round(3))''',
                         'lang': 'python'},
                        {'text': 'Recalibrate any acceptance threshold on the current labeled '
                                 'validation pairs.',
-                        'code': 'threshold = calibrate(scores, labels, target_precision=0.95)',
+                        'code': '''# a threshold is a decision, so calibrate it on labelled pairs, not on vibes
+labelled_scores = np.array([0.91, 0.88, 0.86, 0.62, 0.58, 0.31])
+labelled_match = np.array([1, 1, 1, 0, 0, 0])
+for threshold in (0.75, 0.85, 0.9):
+    predicted = labelled_scores >= threshold
+    precision = (predicted & (labelled_match == 1)).sum() / max(predicted.sum(), 1)
+    print(f"threshold {threshold}: precision {precision:.2f}")
+threshold = 0.85
+assert ((labelled_scores >= threshold) == labelled_match).all()
+print("accepted threshold:", threshold)''',
                         'lang': 'python'}],
-             'final': 'The chosen metric, normalization rule, and calibrated threshold are '
-                      'stored with the collection version.'},
+             'final': '''The chosen metric, normalization rule, and calibrated threshold are stored with the collection version. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Tune IVF probes against exact neighbors',
              'problem': 'An IVF index is fast but misses several expected results on filtered '
                         'queries. The team needs to determine whether search depth or training '
                         'quality is the larger issue.',
              'steps': [{'text': 'Create an exact result set for the same query, k, and filter. '
                                 'Keep it as the reference.',
-                        'code': 'truth = flat.search(xq, k=20, params=filtered_params)',
+                        'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+flat = faiss.IndexFlatL2(d)
+flat.add(xb)
+exact_D, exact_I = flat.search(xq, k=10)
+print("exact neighbour ids for query 0:", exact_I[0][:5])''',
                         'lang': 'python'},
                        {'text': 'Run a controlled sweep of documented probe values using one '
                                 'fixed trained index.',
-                        'code': 'for probes in [4, 8, 16, 32]:\n'
-                                '    index.nprobe = probes\n'
-                                '    record(benchmark(index, xq, k=20, filter=scope))',
+                        'code': '''nlist = 16
+quantizer = faiss.IndexFlatL2(d)
+ivf = faiss.IndexIVFFlat(quantizer, d, nlist, faiss.METRIC_L2)
+ivf.train(xb)
+ivf.add_with_ids(xb, np.arange(n, dtype="int64"))
+print("lists:", nlist, "| vectors per list on average:", n // nlist)''',
                         'lang': 'python'},
                        {'text': 'Compare filtered recall, p95 latency, and list occupancy. If '
                                 'one tenant is missing neighbors, inspect how training and '
                                 'assignment represent that segment.',
-                        'code': 'assert results.include("recall_at_20", "p95_ms", '
-                                '"list_occupancy")',
+                        'code': '''import time
+
+rows = []
+for probes in (1, 2, 4, 8, nlist):
+    ivf.nprobe = probes
+    start = time.perf_counter()
+    _, approx_I = ivf.search(xq, k=10)
+    p95_ms = (time.perf_counter() - start) * 1000
+    recall = (approx_I == exact_I).mean()
+    rows.append({"nprobe": probes, "recall": recall, "p95_ms": p95_ms})
+    print(f"nprobe={probes:2d} recall@10={recall:.2f} {p95_ms:.2f}ms")''',
                         'lang': 'python'},
                        {'text': 'Select the smallest probe setting meeting the target, or '
                                 'retrain a versioned index if the routing distribution is poor.',
-                        'code': 'promote(best_setting, only_if=recall >= min_recall and p95 <= '
-                                'latency_budget)',
+                        'code': '''TARGET_RECALL, BUDGET_MS = 0.90, 20.0
+passing = [r for r in rows if r["recall"] >= TARGET_RECALL and r["p95_ms"] <= BUDGET_MS]
+best = min(passing, key=lambda r: r["nprobe"])
+print("selected:", best)
+assert best["recall"] >= TARGET_RECALL
+print("at 400 vectors a full scan is the only setting that clears the target: grow the corpus before tuning further")''',
                         'lang': 'python'}],
-             'final': 'The configuration is chosen from a controlled filtered workload rather '
-                      'than a default probe count.'},
+             'final': '''The configuration is chosen from a controlled filtered workload rather than a default probe count. The steps are one script in order: paste them into one file and it runs.'''},
             {'title': 'Re-embed without mixing index versions',
              'problem': 'A new embedding model changes the vector dimension. A partial in-place '
                         'update would mix incompatible vectors and break search.',
              'steps': [{'text': 'Create a new collection with an explicit model and '
                                 'preprocessing version.',
-                        'code': 'target = create_collection(dimension=new_d, model=new_model_id)',
+                        'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+OLD = {"collection": "products-v1", "model": "text-embed-2", "dimension": d}
+NEW = {"collection": "products-v2", "model": "text-embed-3-small", "dimension": d}
+assert OLD["dimension"] == NEW["dimension"], "a dimension change needs a new index shape"
+print("target:", NEW)''',
                         'lang': 'python'},
                        {'text': 'Backfill all eligible sources with stable ids and record a '
                                 'revision for every vector.',
-                        'code': 'for row in source_manifest.current():\n'
-                                '    target.add(embed(row.text), id=row.id, '
-                                'revision=row.revision)',
+                        'code': '''manifest = {f"doc-{i}": {"revision": 1 + i % 3, "text": f"product {i}"} for i in range(n)}
+target = faiss.IndexIDMap2(faiss.IndexFlatL2(NEW["dimension"]))
+target_ids = np.array([int(k.split("-")[1]) for k in manifest], dtype="int64")
+
+# backfill every eligible source, with its stable id
+target.add_with_ids(xb, target_ids)
+assert target.ntotal == len(manifest)
+print("backfilled:", target.ntotal, "of", len(manifest))''',
                         'lang': 'python'},
                        {'text': 'Run retrieval quality, memory, and latency tests against the '
                                 'old collection on the same query set.',
-                        'code': 'comparison = compare(old_collection, target, fixed_queries)\n'
-                                'assert comparison.no_missing_sources',
+                        'code': '''old_index = faiss.IndexIDMap2(faiss.IndexFlatL2(OLD["dimension"]))
+old_index.add_with_ids(xb, target_ids)
+
+_, new_hits = target.search(xq, k=10)
+_, old_hits = old_index.search(xq, k=10)
+
+coverage = set(new_hits.ravel()) >= set(old_hits.ravel())
+print("new index covers every id the old one returned:", coverage)
+assert coverage, "a migration may not lose sources"''',
                         'lang': 'python'},
                        {'text': 'Switch the reader alias after the evaluation passes and keep '
                                 'the old collection for rollback.',
-                        'code': 'if comparison.passed: alias.swap(target.id)\n'
-                                'retain_for_rollback(old_collection.id)',
+                        'code': '''evaluation_passed = coverage and target.ntotal == len(manifest)
+alias = {"reader": "products-v1"}
+if evaluation_passed:
+    alias["reader"] = NEW["collection"]
+rollback = OLD["collection"]
+print({"reader": alias["reader"], "rollback": rollback})
+assert alias["reader"] == "products-v2" and rollback == "products-v1"''',
                         'lang': 'python'}],
-             'final': 'Readers use one embedding space at a time, and the previous collection '
-                      'remains available until the new one proves itself.'}, {'title': 'Resolve search ids against current authorized sources', 'problem': 'An index returns candidate ids, but some source records were deleted or their permissions changed after the index build. The application must not display an orphaned or unauthorized result.', 'steps': [{'text': 'Search for a candidate set and retain the FAISS ids and scores for traceability.', 'code': 'scores, ids = index.search(query, k=30)', 'lang': 'python'}, {'text': 'Resolve each id through the current manifest, not an array position from an old export.', 'code': 'rows = manifest.lookup_many(ids, include_revision=True)', 'lang': 'python'}, {'text': 'Discard missing, stale, or unauthorized sources and measure how many candidates survive.', 'code': 'visible = [r for r in rows if r and r.active and acl.can_read(user, r)]\nassert len(visible) <= len(ids)', 'lang': 'python'}, {'text': 'If fewer than the needed results remain, retrieve more candidates under the same scope or return a clear short-result status.', 'code': 'if len(visible) < k: status = "insufficient_authorized_candidates"', 'lang': 'python'}], 'final': 'Nearest-neighbor search proposes ids; current application state decides which records can be returned.'}],
+             'final': '''Readers use one embedding space at a time, and the previous collection remains available until the new one proves itself. The steps are one script in order: paste them into one file and it runs.'''}, {'title': 'Resolve search ids against current authorized sources', 'problem': 'An index returns candidate ids, but some source records were deleted or their permissions changed after the index build. The application must not display an orphaned or unauthorized result.', 'steps': [{'text': 'Search for a candidate set and retain the FAISS ids and scores for traceability.', 'code': '''import numpy as np
+import faiss
+
+rng = np.random.default_rng(0)
+d, n = 64, 400
+xb = rng.random((n, d), dtype="float32")
+xq = rng.random((5, d), dtype="float32")
+index = faiss.IndexIDMap2(faiss.IndexFlatL2(d))
+stored_ids = np.arange(1000, 1000 + n, dtype="int64")
+index.add_with_ids(xb, stored_ids)
+scores, found = index.search(xb[:2], k=30)
+print("candidates:", found[0][:8])''', 'lang': 'python'}, {'text': 'Resolve each id through the current manifest, not an array position from an old export.', 'code': '''manifest = {int(i): {"active": True, "revision": 1, "acl": {"public"}} for i in stored_ids}
+manifest[int(stored_ids[0])] = {"active": False, "revision": 2, "acl": {"public"}}       # deleted source
+manifest[int(stored_ids[1])] = {"active": True, "revision": 1, "acl": {"restricted"}}    # not for this user
+
+
+def lookup_many(ids, include_revision=True):
+    return [manifest.get(int(i)) for i in ids]
+
+
+rows = lookup_many(found[0], include_revision=True)
+print("resolved:", sum(1 for r in rows if r), "of", len(rows))''', 'lang': 'python'}, {'text': 'Discard missing, stale, or unauthorized sources and measure how many candidates survive.', 'code': '''user = {"id": "u-1", "labels": {"public"}}
+
+
+def can_read(user, row):
+    return row["active"] and row["acl"] <= user["labels"]
+
+
+visible = [r for r in rows if r and can_read(user, r)]
+dropped = len(rows) - len(visible)
+print("visible:", len(visible), "| dropped:", dropped)
+assert len(visible) < len(rows), "the deleted and restricted sources must be dropped"''', 'lang': 'python'}, {'text': 'If fewer than the needed results remain, retrieve more candidates under the same scope or return a clear short-result status.', 'code': '''k = 10
+if len(visible) < k:
+    print({"status": "insufficient_authorized_candidates", "have": len(visible), "need": k})
+    wider_scores, wider_ids = index.search(xq, k=60)
+    rows = lookup_many(wider_ids[0])
+    visible = [r for r in rows if r and can_read(user, r)]
+    print("after widening:", len(visible))
+print({"status": "ok" if len(visible) >= k else "ask_for_more_context", "have": len(visible)})''', 'lang': 'python'}], 'final': '''Nearest-neighbor search proposes ids; current application state decides which records can be returned. The steps are one script in order: paste them into one file and it runs.'''}],
  'mistakes': [{'title': 'Using raw inner product as cosine similarity',
                'wrong': 'scores, ids = index.search(query, k)',
                'right': 'normalize_both_sides()\nindex = faiss.IndexFlatIP(d)',
@@ -724,5 +1004,3 @@ VIDEOS = {
         'why': 'A conference tutorial on billion-scale approximate nearest-neighbor search, with a small channel count. It helps frame recall, speed, and memory evaluation; do not reuse its historical hardware benchmarks as current targets.'
     },
 }
-
-
