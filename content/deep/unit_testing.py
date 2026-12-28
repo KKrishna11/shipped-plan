@@ -541,7 +541,133 @@ class ReportGenerationTest {
 // tasks.test { useJUnitPlatform { excludeTags("slow") } }
 // tasks.register<Test>("integrationTest") { useJUnitPlatform { includeTags("slow") } }''',
    "lang": "java"},
-  ],
+  
+  {"name": "One behaviour per test, and the assertion that proves it",
+   "body": r"""A test should fail for one reason. That is not a rule about the number of assert statements, it is a rule about the reason: three assertions about one result are fine, and two unrelated behaviours in one test are not, because the first failure hides the second and the name has to lie about one of them. The practical check is the name. If it needs an and, it is two tests. The other check is the failure message: a reader who has never seen the code should be able to tell what broke from the assertion alone, which is why the assertion is on the observable result rather than on five internal fields that happen to be nearby.""",
+   "code": r'''import org.junit.jupiter.api.Test;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class PasswordResetTest {
+
+    @Test
+    void rejectsAnExpiredToken() {                       // one reason to fail
+        ResetTokens tokens = new ResetTokens();
+        String token = tokens.issue("u1", issuedAtSecondsAgo(7200));
+
+        assertThat(tokens.redeem(token)).isEmpty();      // the outcome, not the internals
+    }
+
+    @Test
+    void issuesATokenThatWorksOnce() {
+        ResetTokens tokens = new ResetTokens();
+        String token = tokens.issue("u1", issuedAtSecondsAgo(0));
+
+        assertThat(tokens.redeem(token)).contains("u1");
+        assertThat(tokens.redeem(token)).isEmpty();      // three assertions, one behaviour
+    }
+
+    private static long issuedAtSecondsAgo(int seconds) {
+        return System.currentTimeMillis() / 1000 - seconds;
+    }
+}''',
+   "lang": "java"},
+  {"name": "Snapshot tests: useful, and easy to trust too much",
+   "body": r"""A snapshot test records the output of something and fails when it changes, which is exactly right for a serialised payload, a rendered component tree or a generated file, where writing the expected value by hand would be worse than recording it. The danger is that the failure carries no reason: a snapshot diff says the output changed, not whether the change was the one you meant, so the reflex becomes to update the snapshot and move on, and the test stops testing anything. The habits that keep it honest are a small snapshot with a named purpose, a review of every diff as if it were code, and a comment next to the update command saying who may run it. For behaviour with a rule, an explicit assertion beats a snapshot every time.""",
+   "code": r'''import org.junit.jupiter.api.Test;
+import org.approvaltests.Approvals;
+
+class InvoicePdfTest {
+
+    @Test
+    void theRenderedTotalsBlockForATypicalInvoice() {
+        Invoice invoice = InvoiceFixture.standard();
+
+        // one small, named snapshot: the block whose formatting is the contract
+        String totals = invoice.renderTotalsBlock();
+
+        Approvals.verify(totals);
+        // a diff here is reviewed like code. If the change was intended, the
+        // snapshot is updated in the same commit as the reason for it.
+    }
+}''',
+   "lang": "java"},
+  {"name": "Pyramid or trophy: where the tests should sit",
+   "body": r"""The pyramid says many unit tests, fewer integration tests, very few end to end, and it is right about cost and speed. The trophy says the middle is where the value is for a typical web application, with integration tests over the API and the database carrying most of the confidence, because that is where the bugs people actually ship live. Both are heuristics about where a mistake is most likely and cheapest to catch. The useful answer in an interview is to name what your system's risk is: if the logic is in pure functions, the pyramid fits; if the logic is in SQL, queues and HTTP boundaries, the trophy fits, and the unit tests are for the parts with real branching.""",
+   "code": r'''import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class OrderFlowTest {
+
+    @Test                                  // unit: the pricing rule, no I/O
+    void appliesTheVolumeDiscount() {
+        assertThat(Pricing.rateFor(120)).isEqualTo(0.12);
+    }
+
+    @Test                                  // integration: the boundary where bugs ship
+    @Tag("integration")
+    void placingAnOrderWritesTheRowAndTheEvent() {
+        TestDb db = TestDb.withMigrations();
+        TestBroker broker = new TestBroker();
+
+        new PlaceOrder(db, broker).handle(new PlaceOrderCommand("ord_1", 120));
+
+        assertThat(db.count("orders")).isEqualTo(1);
+        assertThat(broker.published()).containsExactly("order.placed:ord_1");
+    }
+
+    @Test                                  // end to end: one path, not every path
+    @Tag("slow")
+    void aCustomerCanPlaceAndCancelAnOrder() {
+        assertThat(ApiClient.placeThenCancel("ord_2").status()).isEqualTo(200);
+    }
+}''',
+   "lang": "java"},
+  {"name": "Testing private methods, and the design question underneath",
+   "body": r"""When a private method is hard to test, the test is usually telling you something about the design rather than about the test framework. Three legitimate responses, in order. Test it through the public behaviour that depends on it, which is what the method exists for. If it has real branching and no public path reaches it, move it to a small collaborator with its own public surface and test that, which is the refactor the test was asking for. And if a framework makes private access easy, treat that as a last resort for legacy code you cannot move yet, because a test that reaches inside freezes the internals and the next refactor breaks it. What never helps is making a method public only for a test, which widens the API to solve a test problem.""",
+   "code": r'''import org.junit.jupiter.api.Test;
+import static org.assertj.core.api.Assertions.assertThat;
+
+// before: the branching lives in a private method nothing can reach
+class ReportWriterBefore {
+    public String write(String raw) {
+        return format(parse(raw));
+    }
+    private String format(java.util.List<String> rows) { /* branchy, untested */ return String.join("\n", rows); }
+}
+
+// after: the branchy part is a collaborator with a public surface and its own tests
+interface RowFormatter {
+    String format(java.util.List<String> rows);
+}
+
+class ReportWriter implements RowFormatter {
+    private final RowParser parser;
+
+    ReportWriter(RowParser parser) {
+        this.parser = parser;
+    }
+
+    public String write(String raw) {
+        return format(parser.parse(raw));
+    }
+
+    @Override
+    public String format(java.util.List<String> rows) {
+        return String.join("\n", rows);
+    }
+}
+
+class RowFormatterTest {
+
+    @Test
+    void putsOneRowPerLine() {
+        ReportWriter writer = new ReportWriter(new RowParser());
+
+        assertThat(writer.format(java.util.List.of("a", "b"))).isEqualTo("a\nb");
+    }
+}''',
+   "lang": "java"},],
   'worked': [
     {
       'title': 'Testing a price boundary with an explicit contract',
@@ -737,7 +863,15 @@ class ReportGenerationTest {
    "a": r"""A characterisation test: record what the code does now against a realistic fixture, commit the captured output, and treat a change in the capture as either a bug I introduced or a behaviour I meant to alter. It is a net rather than a specification, so I do not try to make it pretty. Once the change is in and the capture is explained, the tests I add after that are the specification."""},
   {"q": "Your test suite takes twenty-five minutes and people have stopped running it. What do you do?",
    "a": r"""Separate the fast path from the slow set by tag: containers, browsers and network calls leave the local loop and run in CI on every push. Then parallelise, which needs isolation first: unique databases, unique ports, no shared files. If CI is still slow, shard by test class across runners and merge the report. The measure is the time from push to a trustworthy red or green."""},
-  ],
+  
+  {"q": "Is it a problem to have three assertions in one test?",
+   "a": r"""No, if they are about one behaviour. The rule is one reason to fail, not one line. Three assertions on the same result document it well, while two unrelated behaviours in one test hide the second failure behind the first and force the name to lie about one of them. The practical check is whether the name needs an and."""},
+  {"q": "When is a snapshot test the right tool?",
+   "a": r"""When the expected value would be worse to write by hand than to record: a serialised payload, a rendered tree, a generated file. What makes it honest is a small snapshot with a named purpose, every diff reviewed like code, and an update that happens in the same commit as the reason. For a behaviour with a rule, an explicit assertion is better, because a snapshot says something changed without saying whether that change was meant."""},
+  {"q": "Pyramid or testing trophy?",
+   "a": r"""It depends where the risk is. If the logic is in pure functions, the pyramid fits: many cheap unit tests, fewer integration, a couple end to end. If the logic is in SQL, queues and HTTP boundaries, the trophy fits: integration tests carry the confidence, and unit tests cover the parts with real branching. Both are heuristics about where mistakes are likely and cheap to catch, so I name the risk rather than the shape."""},
+  {"q": "How do you test a private method?",
+   "a": r"""Through the public behaviour that depends on it, which is why it exists. If it has real branching and no public path reaches it, that is a design signal: move it into a small collaborator with a public surface and test that. Reaching in with reflection is a last resort for legacy code I cannot move yet, because it freezes the internals. Making it public for the test only widens the API to solve a test problem."""},],
   'practice': [
     {
       'task': 'Write table-driven tests for a fee rule with below, equal, and above-boundary inputs.',
@@ -965,7 +1099,7 @@ PROJECTS = [
   },
 ]
 
-INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'practical', 'debugging', 'system design', 'practical', 'reliability', 'practical', 'debugging', 'system design', 'practical', 'fundamentals', 'system design', 'debugging', 'practical', 'practical', 'practical', 'practical']
+INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'practical', 'debugging', 'system design', 'practical', 'reliability', 'practical', 'debugging', 'system design', 'practical', 'fundamentals', 'system design', 'debugging', 'practical', 'practical', 'practical', 'practical', 'fundamentals', 'practical', 'system design', 'system design']
 
 DIAGRAMS = {
   "concept": {
