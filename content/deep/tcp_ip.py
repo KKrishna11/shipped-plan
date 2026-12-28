@@ -18,7 +18,7 @@ PAGE = {
  },
  "concepts": [
   {"name": "Packets, segments and what each header carries",
-   "body": "An IP packet carries addresses, a TTL that decrements at every hop, a protocol number and a checksum. A TCP segment sits inside it and carries ports, a sequence number for the first byte, an acknowledgement for the last byte received, flags, a window size and a checksum. The sequence number is what makes the stream reliable: the receiver acknowledges a number, and anything after it that arrived early waits in a buffer. The window size is flow control, the receiver telling the sender how much it can take, and it is separate from congestion control, which is the sender guessing what the network can take. Both limits exist at once, and the smaller one wins.",
+   "body": "An IP packet carries addresses, a TTL that decrements at every hop, a protocol number and a header checksum. A TCP segment sits inside it and carries ports, a sequence number for the first byte in the segment, an acknowledgement for the next byte expected, flags, a window size and its own checksum. Two things about those numbers are worth holding on to. The sequence number counts bytes, not packets, which is why a 1,460-byte segment moves the number by 1,460 and why a retransmission can carry a different amount of data than the segment it replaces. And the window is the receiver's flow control limit, advertised in every acknowledgement, separate from the sender's congestion window, which is a guess about the network held in the kernel and never appears on the wire. Both limits apply at once and the smaller one wins, which is why a fast network with a slow reader is limited by the reader and a fast reader on a lossy path is limited by congestion control. The header also carries options, and those cost space: timestamps and window scaling occupy part of the 40-byte maximum, so a capture that shows 52-byte acknowledgements is normal rather than broken.",
    "code": r"""# what the headers actually hold, in the order you read them in a capture
 # IP:   src 10.0.1.4  dst 10.0.2.7  ttl 63  proto 6 (tcp)  len 1500
 # TCP:  sport 51234  dport 443  seq 1:1461  ack 1  win 64240  flags PSH,ACK
@@ -33,7 +33,7 @@ ss -tin state established '( dport = :443 )'
 # cubic wscale:7,7 rto:204 rtt:0.412/0.09 cwnd:10 bytes_sent:1841""",
    "lang": "bash"},
   {"name": "The handshake, and what it costs",
-   "body": "TCP establishes a connection with three packets: the client sends SYN with its initial sequence number, the server replies SYN-ACK, and the client sends ACK. That is one round trip before any data can be sent, and with TLS on top there are more: a TLS 1.2 handshake adds two round trips, and TLS 1.3 adds one. On a 40ms path, a cold HTTPS request spends 120ms before the first byte, which is more than most services' entire budget. The fix is reuse: keep the connection alive, use HTTP/2 or HTTP/3 so many requests share it, and resume TLS sessions instead of doing a full handshake. The failure mode of reuse is a stale connection that the peer has already closed, which shows up as a request that fails once and succeeds on retry.",
+   "body": "TCP establishes a connection with three packets: the client sends SYN with its initial sequence number, the server replies SYN-ACK with its own, and the client sends ACK. That is one round trip before any data moves, and TLS adds more: TLS 1.3 costs one round trip, TLS 1.2 two, and a resumed session can cost none. On a 40ms path a cold HTTPS request spends about 120ms before the first byte of the response, which is more than most services allow for the whole request. The server side has its own queue: the SYN queue holds half-open connections, the accept queue holds established ones the application has not accepted yet, and both are bounded by the listen backlog, so a burst beyond it produces dropped SYNs and retries that look like packet loss. The fixes are reuse and fewer round trips: keep-alive with a pool, HTTP/2 or HTTP/3 so many requests share one connection, and session resumption so a new connection does not pay for a full handshake. The failure mode of reuse is a stale connection the peer has already closed, which shows up as one failed request followed by a success on retry, and is fixed by making the client's idle timeout shorter than the load balancer's.",
    "code": r"""# the cost of a cold connection, on a 40ms path
 # DNS            1 RTT (if not cached)      40ms
 # TCP handshake  1 RTT                      40ms
@@ -49,7 +49,7 @@ idle_conn_timeout: 90s
 # than the load balancer's, so the client closes first""",
    "lang": "bash"},
   {"name": "Congestion control, and why one loss is not one retry",
-   "body": "TCP does not know how fast the path can go, so it starts slow and increases until something goes wrong. Slow start doubles the congestion window every round trip, so a new connection takes several round trips to reach full speed. When a packet is lost, the sender treats it as a signal that the path is congested: it halves the window and retransmits, which means one lost packet costs both a round trip and a large reduction in throughput. That is why a small amount of loss is so damaging on a high latency path, and why a service with a 1 percent loss rate and a 60ms RTT can be far slower than its bandwidth suggests. Modern algorithms differ in how they react, but all of them treat loss or delay as information about the path.",
+   "body": "TCP does not know how fast the path can go, so it starts conservatively and increases until something goes wrong. Slow start doubles the congestion window every round trip until it reaches the slow-start threshold, then congestion avoidance grows it by about one segment per round trip. A loss is treated as a signal that the path is congested: the window halves, the threshold drops, and recovery takes several round trips. That is why a small loss rate is so expensive on a high-latency path, and why a service with 1 percent loss and a 60ms round trip can be far slower than its bandwidth suggests. The algorithms differ in what they treat as the signal: CUBIC, the Linux default for years, reacts to loss, while BBR models the bottleneck bandwidth and the round-trip time and reacts to changes in those, which behaves much better on paths with bufferbloat or random loss. Two practical consequences. Retransmits are the number to read in a capture or in ss, not average latency, because latency hides the tail. And receive-buffer tuning does not fix loss; it only helps when the window is the limit, which you can tell because the connection is not retransmitting.",
    "code": r"""# the shape of it, in round trips
 # rtt 1  cwnd 10   -> 14,600 bytes
 # rtt 2  cwnd 20
@@ -61,7 +61,7 @@ ss -tin state established '( dport = :443 )' | head -3
 # 14 retransmits is the number that matters, not the average latency""",
    "lang": "bash"},
   {"name": "TCP and UDP: what you actually give up",
-   "body": "TCP gives order, reliability and flow control, and it pays for them with head-of-line blocking: if one segment is lost, everything after it waits, even if it has already arrived. UDP gives none of that, so the application decides what to do about loss, which is the right choice for anything where a late packet is worse than a missing one, such as voice, video and games. QUIC, which HTTP/3 runs on, takes the middle path: reliability and ordering per stream over UDP, so one lost packet blocks one stream instead of all of them. The practical rule is that TCP is right for anything where every byte matters and order matters, and UDP is right when the application can do better than a generic retry.",
+   "body": "TCP gives order, reliability and flow control, and it pays for them with head-of-line blocking: if one segment is lost, everything after it waits in the receive buffer even if it has already arrived. UDP gives none of that, so the application decides what to do about loss, which is right for anything where a late packet is worse than a missing one, such as voice, video and games. QUIC, which HTTP/3 runs on, takes the middle path: reliability and ordering per stream over UDP, so one lost packet blocks one stream instead of all of them, plus encryption in the handshake and connection migration when the client's address changes. The practical rule is that TCP is right when every byte matters and order matters, and UDP is right when the application can do better than a generic retry. Two caveats: UDP does not mean unconstrained, since an application sending at a fixed rate into a congested path is a congestion problem regardless of protocol, and UDP is often blocked or throttled on corporate and mobile networks, which is why most things that could use it still fall back to TCP.",
    "code": r"""# head-of-line blocking, drawn
 # tcp stream:  [1][2][X][4][5]   packet 3 lost -> 4 and 5 wait in the buffer
 # quic stream: [1][2][X][4][5]   per stream, so other streams continue
@@ -76,7 +76,7 @@ ss -tin state established '( dport = :443 )' | head -3
 
 PAGE["concepts"].extend([
  {"name": "TIME_WAIT, port exhaustion and connection reuse",
-   "body": "When a connection closes, the side that closes first waits in TIME_WAIT for twice the maximum segment lifetime, usually 60 seconds, so that late packets from the old connection cannot be mistaken for a new one. That is correct and it is also why a service that opens a new connection per request runs out of ephemeral ports: the client's local ports, usually about 28,000 of them, are held for a minute after each connection closes. The symptom is connect failures with cannot assign requested address, and it looks like a network outage. The fix is to reuse connections, and if a service genuinely cannot, to make sure it is the server that closes, so TIME_WAIT lands on the server side where the port range is not the constraint.",
+   "body": "When a connection closes, the side that closes first waits in TIME_WAIT for twice the maximum segment lifetime, usually 60 seconds, so late packets from the old connection cannot be mistaken for a new one. That is correct behaviour and it is also why a service that opens a new connection per request runs out of ephemeral ports: the client's local ports, about 28,000 by default, stay held for a minute after each close. The symptom is connect failures with cannot assign requested address, and it looks like a network outage rather than a design problem. The fix is to reuse connections. If a service genuinely cannot, the second-best is to make the server close first, so TIME_WAIT lands on the side with 65,535 ports per address and no shortage. Lowering tcp_fin_timeout or enabling tcp_tw_reuse looks like a fix and is a trade: reuse helps outbound connections to a server that is not yours, and it can let a delayed duplicate through in rare cases, so it is a deliberate choice rather than a default. The number to watch is the ratio of TIME_WAIT to established sockets, not the absolute count.",
    "code": r"""# the two numbers that predict this
 ss -s | grep -E 'timewait|estab'
 # TCP:   18421 (estab 2, timewait 18419)      <- the pool of ports is nearly gone
@@ -90,7 +90,7 @@ cat /proc/sys/net/ipv4/ip_local_port_range
 # 3. widen the port range, and add more source addresses""",
    "lang": "bash"},
  {"name": "MTU, fragmentation and the black hole",
-   "body": "Every link has a maximum transmission unit, usually 1500 bytes, and any packet larger than a link's MTU must be fragmented or refused. IPv4 allows a router to fragment, and a middlebox that drops the ICMP message saying packet too big creates a black hole: small requests work, large ones hang. That is the classic signature, a GET that succeeds and a POST with a large body that times out, and it is why path MTU discovery exists and why firewalls that block ICMP break it. The practical fix is to clamp the MSS at the edge so no packet is larger than the smallest MTU on the path, and to allow the ICMP messages that make discovery work.",
+   "body": "Every link has a maximum transmission unit, 1,500 bytes on Ethernet and often less on tunnels, and a packet larger than a link's MTU must be fragmented or refused. IPv4 lets a router fragment, and a middlebox that drops the ICMP message saying packet too big creates a black hole: small requests work and large ones hang. That is the classic signature, a health check that succeeds and an upload that times out, and it is why path MTU discovery exists and why firewalls that block all ICMP break it. Tunnels make it worse, because each encapsulation layer takes bytes from the budget: a VXLAN or GRE tunnel can leave an effective MTU of 1,400 or less, and a VPN client often 1,380. The fixes are to clamp the MSS at the edge so no packet exceeds the smallest MTU on the path, and to allow ICMP type 3 code 4 through. IPv6 removes router fragmentation entirely and requires every link to carry at least 1,280 bytes, so the same problem appears as a silently dropped packet with an ICMPv6 packet-too-big message that also must not be blocked.",
    "code": r"""# the signature: small works, large hangs, and only for some paths
 curl -s -o /dev/null -w '%{time_total}\n' https://api/health        # 0.04
 curl -s -o /dev/null -w '%{time_total}\n' -d @5mb.json https://api   # hangs
@@ -104,7 +104,7 @@ ping -M do -s 1472 -c 2 10.0.2.7     # 1472 + 28 = 1500
 # and do not drop ICMP type 3 code 4""",
    "lang": "bash"},
  {"name": "NAT, and why the internet needed it",
-   "body": "IPv4 ran out of addresses, so most of the internet sits behind network address translation, where many private addresses share one public address and the router rewrites ports to keep the mappings straight. That solved the address shortage and created three lasting problems: inbound connections need an explicit mapping, the router holds state that expires, and an idle connection can be silently dropped when that state is cleaned up. The last one is why long-lived connections need keepalives shorter than a typical NAT timeout, which is often 300 seconds but sometimes 30. It is also why a connection that has been idle for ten minutes fails once and succeeds on retry.",
+   "body": "IPv4 ran out of addresses, so most of the internet sits behind network address translation, where many private addresses share one public address and the router rewrites ports to keep the mappings straight. That solved the address shortage and created three lasting problems. Inbound connections need an explicit mapping, which is why a service behind NAT needs a port forward or a relay. The router holds state for each mapping, and that state expires, which is why an idle connection can be dropped silently after five minutes on one network and thirty seconds on another. And the mapping is not stable, so anything that assumes the same source port for a long-lived session, such as some UDP protocols, needs its own keepalive or a traversal mechanism. The practical rules are to keep TCP keepalives shorter than the shortest timeout on the path, to treat an idle-timeout failure as normal and retryable, and to remember that carrier-grade NAT puts thousands of subscribers behind one address, which is why an IP address is not a user identifier.",
    "code": r"""# the mapping, and the state that expires
 # inside:  10.0.1.20:51234  ->  outside: 203.0.113.7:41022  ->  server:443
 # the router keeps that pair for a timeout, often 300s, sometimes 30s
@@ -115,7 +115,7 @@ cat /proc/sys/net/ipv4/tcp_keepalive_time    # 7200 by default, far too long
 # set it to 120s on anything behind a NAT you do not control""",
    "lang": "bash"},
  {"name": "Diagnosing with the tools you already have",
-   "body": "Four tools cover almost everything: ss for the state of connections and their internal numbers, tcpdump for what is actually on the wire, mtr for where the path degrades, and curl's timing output for where the time goes in one request. The skill is knowing what to look for: retransmits and a shrinking congestion window for loss, a full receive window for an application that cannot keep up, a large number of TIME_WAIT for connection churn, and a TTFB that is large while connect is small for a slow handler. Each of those points at a different fix, and none of them appear in an application dashboard.",
+   "body": "Four tools cover almost everything, and the skill is knowing which number points at which fix. `ss -tin` shows the kernel's own view of each connection: round-trip time, retransmits, congestion window, and the receive buffer in use. `tcpdump` shows what is actually on the wire, which is the only way to tell a lost packet from a delayed one. `mtr` shows where on the path the latency or loss appears, hop by hop. And `curl -w` splits one request into phases, which tells you whether the time went to DNS, to the handshake, to the server, or to the transfer. The mapping is direct: retransmits and a shrinking congestion window mean loss, a full receive window means the application is not reading fast enough, a large number of TIME_WAIT means connection churn, and a large time-to-first-byte with a small connect time means a slow handler rather than a slow network. Change one thing at a time and re-measure, because TCP adapts to its conditions and two changes at once leave you unable to say which one worked.",
    "code": r"""# where the time goes in one request, split by phase
 curl -s -o /dev/null -w 'dns %{time_namelookup} connect %{time_connect} tls %{time_appconnect} ttfb %{time_starttransfer} total %{time_total}\n' https://api/healthz
 # dns 0.001 connect 0.041 tls 0.082 ttfb 0.090 total 0.091
@@ -172,7 +172,7 @@ PAGE["worked"] = [
 # 28,000 ports / 60s = 470 connections per second, which the service exceeded at peak""",
     "lang": "bash"},
    {"text": "Fix the real cause: a connection pool, sized to the database's budget rather than to the request rate.",
-    "code": r"""pool, _ := pgxpool.New(ctx, "postgres://...?pool_max_conns=40")
+    "code": r"""pool, _ := pgxpool.New(ctx, "postgres://app@db.internal:5432/app?pool_max_conns=40")
 # 8 instances x 40 = 320 connections, inside the database's 500 limit""",
     "lang": "go"},
    {"text": "Reduce the port pressure that remains, by letting the server close first.",
@@ -509,3 +509,84 @@ VIDEOS = {
   "channel": "BlueMonkey 4n6", "length": "16:53", "views": "33.8K",
   "why": "Seventeen minutes of actually running tcpdump: filters, reading flags, and finding the packet you care about in a noisy capture. It is the practical half of this page's last concept."},
 }
+
+PAGE["concepts"].extend([
+ {"name": "Layers and encapsulation: what each layer adds",
+  "body": "The four-layer model is a way of saying which problem each piece solves. The link layer moves a frame between two machines on the same network, with a hardware address. The internet layer moves a packet between any two addresses, with routing and a TTL, and knows nothing about connections. The transport layer adds ports and, for TCP, ordering, reliability and flow control, so two processes can have a conversation. The application layer is your protocol. Encapsulation means each layer wraps the one above: your HTTP bytes become a TCP segment, which becomes an IP packet, which becomes an Ethernet frame, and each layer adds its own header and its own checksum. The model is useful because it tells you where to look: a wrong port is a transport problem, an unreachable address is a routing problem, and a corrupted frame is a link problem. It leaks in one direction that matters operationally: middleboxes, firewalls, NATs and load balancers inspect and rewrite layers they are not supposed to understand, which is how a proxy breaks an upgrade header and how a firewall that drops ICMP breaks path MTU discovery three layers up.",
+  "code": r"""import socket
+
+# the sizes that follow from encapsulation, for a 1,500 byte Ethernet MTU
+MTU = 1500
+IP_HEADER, TCP_HEADER = 20, 20
+mss = MTU - IP_HEADER - TCP_HEADER
+print(mss)                                   # 1460 bytes of payload per segment
+print(MTU - 20 - 8)                          # 1472 for UDP: 8 byte header, no options
+
+# so a 1 MB response is about 719 segments, and a tunnel that takes 100 bytes
+# off the MTU raises that to 771: fewer bytes per packet, same bytes on the wire""",
+  "lang": "python"},
+ {"name": "IP addressing and CIDR",
+  "body": "An IPv4 address is 32 bits and a prefix length says how many of them identify the network. `10.0.1.0/24` means the first 24 bits are the network and the last 8 are hosts, so 256 addresses, of which the first is the network address and the last is the broadcast on a traditional subnet, leaving 254 usable. The arithmetic that matters in practice is sizing: a `/24` gives 254 hosts, a `/22` gives 1,022, and a `/28` gives 14, which is why a small VPC or a Kubernetes node pool runs out of addresses faster than anyone expects. Three ranges are private and never routed on the internet: 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16, and the most common operational mistake is to pick a range that overlaps something you will later need to connect to, which makes the peering impossible without renumbering. Allocate by purpose with room to grow, keep a register of which range belongs to which environment, and remember that a subnet's usable size is set by the provider or the cloud, not by the RFC: some reserve five addresses per subnet rather than two.",
+  "code": r"""import ipaddress
+
+net = ipaddress.ip_network("10.0.1.0/24")
+print(net.num_addresses, net.network_address, net.broadcast_address)   # 256 10.0.1.0 10.0.1.255
+print(len(list(net.hosts())))                                          # 254 usable
+
+for prefix in (22, 24, 28):
+    n = ipaddress.ip_network(f"10.0.0.0/{prefix}")
+    print(f"/{prefix}", n.num_addresses, "addresses,", len(list(n.hosts())), "hosts")
+# /22 1024 addresses, 1022 hosts
+# /24 256 addresses, 254 hosts
+# /28 16 addresses, 14 hosts
+
+# the overlap check that belongs in a review
+used = [ipaddress.ip_network(x) for x in ("10.0.0.0/16", "10.1.0.0/16")]
+candidate = ipaddress.ip_network("10.1.4.0/24")
+print(any(candidate.overlaps(u) for u in used))    # True: this range is already taken""",
+  "lang": "python"},
+ {"name": "SO_REUSEADDR, SO_REUSEPORT and the options that matter",
+  "body": "A handful of socket options explain most of the surprises in a server. `SO_REUSEADDR` lets a process bind a port that is still in TIME_WAIT from a previous run, which is why a restart does not fail with address already in use; it does not let two live listeners share the port. `SO_REUSEPORT` does, and it is how several worker processes accept on the same port with the kernel distributing connections, which spreads load without a master process. `TCP_NODELAY` disables Nagle's algorithm, which batches small writes and can add up to 40ms of delay to an interactive request that writes headers and body separately; it is the right default for request-response protocols and the wrong one for bulk transfer. `SO_KEEPALIVE` enables TCP keepalive probes, whose default idle time is two hours, which is far too long to keep a NAT mapping alive, so set the idle time as well as the flag. `SO_RCVBUF` and `SO_SNDBUF` set buffer sizes, and setting them badly can disable the kernel's autotuning, which is usually better than your guess. `SO_LINGER` changes close behaviour and can turn a clean close into a reset, which is occasionally what you want and usually a mistake.",
+  "code": r"""import socket
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)   # restart over TIME_WAIT
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)   # no Nagle delay on small writes
+s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 120)    # Linux: seconds idle
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 30)    # then every 30s
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)       # give up after 3
+s.bind(("0.0.0.0", 0))            # 0 asks the kernel for a free port
+s.listen(512)                                              # the accept queue depth
+
+print(s.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))   # 1
+print(s.getsockname())                                        # ('0.0.0.0', 41234), for example
+s.close()
+
+# SO_REUSEPORT is what several worker processes set so the kernel spreads accepts
+# SO_LINGER with a zero timeout sends a reset instead of a graceful close: use sparingly""",
+  "lang": "python"},
+ {"name": "IPv6: what changes when the addresses are 128 bits",
+  "body": "IPv6 is not IPv4 with longer addresses, and the differences that bite are operational. There is no NAT in the protocol, so every device can have a globally routable address and the firewall, not the router, is what decides who can reach it; a host that is firewalled correctly is as private as one behind NAT, and a host that is not is exposed. Addresses are written in eight groups of four hex digits with `::` collapsing one run of zeros, and the ranges worth recognising are 2000::/3 for global, fe80::/10 for link-local, and fc00::/7 for private use. Hosts usually configure themselves with SLAAC from router advertisements, so there is no DHCP server to blame when an address is missing, and ICMPv6 is not optional: neighbour discovery and path MTU discovery both depend on it, so a firewall that drops all ICMPv6 breaks the network in ways that look random. Every link must carry 1,280 bytes, so the MTU floor is higher and fragmentation is the sender's job. And a server should listen on `::` with dual-stack enabled rather than on `0.0.0.0`, or IPv6 clients fall back to IPv4 after a failed attempt, which adds a round trip to every request from those clients.",
+  "code": r"""import ipaddress, socket
+
+print(ipaddress.ip_address("2001:db8::1").exploded)
+# 2001:0db8:0000:0000:0000:0000:0000:0001
+
+for net in ("2000::/3", "fe80::/10", "fc00::/7", "::1/128"):
+    print(net, ipaddress.ip_network(net).num_addresses)
+# 2000::/3  global unicast
+# fe80::/10 link-local, one per interface, never routed
+# fc00::/7  unique local, the private range
+
+# dual stack: bind one socket on ::, and the kernel accepts both families
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)   # accept IPv4 too
+s.bind(("::", 0))
+s.listen(128)
+print(s.getsockname())                                     # ('::', 41235, 0, 0)
+s.close()
+
+# and the MTU floor: 1280 bytes on every IPv6 link, so MSS is 1280 - 40 - 20 = 1220""",
+  "lang": "python"}
+])
