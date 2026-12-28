@@ -642,46 +642,21 @@ INTERVIEW_KINDS = [
  "debugging", "practical", "practical", "practical", "system design",
 ]
 
-DIAGRAMS = {"concept": {
- "What Groovy is: a JVM language with optional types": {
-  "svg": chain([
-   {"t": ".groovy source", "s": "a script or a class, with or without types", "f": "fails here: a syntax Groovy 4 accepts is rejected by a Gradle that ships Groovy 3"},
-   {"t": "Groovy compiler", "s": "parses, optionally type checks, generates bytecode", "f": "fails here: a typo survives because nothing asked the compiler to check it"},
-   {"t": "Bytecode", "s": "classes that extend Script, or plain classes like Java", "f": "fails here: a class file version newer than the JVM on the build agent"},
-   {"t": "JVM", "s": "loads and runs it beside Java classes with no bridge", "f": "fails here: a Java dependency version clash, the same as any JVM project"},
-   {"t": "Runtime dispatch", "s": "method calls go through the metaclass unless statically compiled", "f": "fails here: MissingMethodException on a path no test reached"},
-   {"t": "The result", "s": "a build, a pipeline, or a service response", "f": "fails here: a GString key that silently returns null instead of throwing"},
-  ]),
-  "caption": "From source to a running call, and where optional typing leaves the door open.",
-  "steps": steps(
-   (".groovy source", "holds a script with top level statements or a class with typed members", "text handed to the compiler", "a construct from a newer Groovy version parses on your machine and fails on an agent running an older one, which is why the wrapper matters"),
-   ("Groovy compiler", "parses, applies AST transforms, and checks types only when asked", "bytecode, plus errors if @TypeChecked is on", "without an annotation a misspelled method compiles cleanly and fails at run time on the one branch nobody tested"),
-   ("Bytecode", "is the same class file format Java produces, so the JVM cannot tell them apart", "classes ready to load", "a class file version newer than the JVM on the agent produces UnsupportedClassVersionError before anything runs"),
-   ("JVM", "loads Groovy and Java classes in one process, sharing types and libraries", "a running application or build", "a conflicting Java library version behaves exactly as it would in a Java project, which is why dependency insight is still your tool"),
-   ("Runtime dispatch", "resolves each call through the metaclass, which is what metaprogramming hooks into", "a method invocation, possibly to a method added at run time", "a call to a method that does not exist throws MissingMethodException at the moment it runs, not when the file is compiled"),
-   ("The result", "is a build, a deployed pipeline, or a response", "whatever the caller sees", "a GString used as an identity returns null from a map with no exception, which is the quietest failure in the language"),
-  ),
+DIAGRAMS = {
+ "concept": {
+  'What Groovy is: a JVM language with optional types': {
+   "svg": chain([{'t': '.groovy source', 's': 'a script or a class, with or without types', 'f': 'fails here: a syntax Groovy 4 accepts is rejected by a Gradle that ships Groovy 3'}, {'t': 'Groovy compiler', 's': 'parses, optionally type checks, generates bytecode', 'f': 'fails here: a typo survives because nothing asked the compiler to check it'}, {'t': 'Bytecode', 's': 'classes that extend Script, or plain classes like Java', 'f': 'fails here: a class file version newer than the JVM on the build agent'}, {'t': 'JVM', 's': 'loads and runs it beside Java classes with no bridge', 'f': 'fails here: a Java dependency version clash, the same as any JVM project'}, {'t': 'Runtime dispatch', 's': 'method calls go through the metaclass unless statically compiled', 'f': 'fails here: MissingMethodException on a path no test reached'}, {'t': 'The result', 's': 'a build, a pipeline, or a service response', 'f': 'fails here: a GString key that silently returns null instead of throwing'}]),
+   "caption": 'From source to a running call, and where optional typing leaves the door open.',
+   "steps": steps(('.groovy source', 'holds a script with top level statements or a class with typed members', 'text handed to the compiler', 'a construct from a newer Groovy version parses on your machine and fails on an agent running an older one, which is why the wrapper matters'), ('Groovy compiler', 'parses, applies AST transforms, and checks types only when asked', 'bytecode, plus errors if @TypeChecked is on', 'without an annotation a misspelled method compiles cleanly and fails at run time on the one branch nobody tested'), ('Bytecode', 'is the same class file format Java produces, so the JVM cannot tell them apart', 'classes ready to load', 'a class file version newer than the JVM on the agent produces UnsupportedClassVersionError before anything runs'), ('JVM', 'loads Groovy and Java classes in one process, sharing types and libraries', 'a running application or build', 'a conflicting Java library version behaves exactly as it would in a Java project, which is why dependency insight is still your tool'), ('Runtime dispatch', 'resolves each call through the metaclass, which is what metaprogramming hooks into', 'a method invocation, possibly to a method added at run time', 'a call to a method that does not exist throws MissingMethodException at the moment it runs, not when the file is compiled'), ('The result', 'is a build, a deployed pipeline, or a response', 'whatever the caller sees', 'a GString used as an identity returns null from a map with no exception, which is the quietest failure in the language')),
+  },
+  'Jenkins pipelines are Groovy, with rules of their own': {
+   "svg": chain([{'t': 'Jenkinsfile', 's': 'declarative or scripted Groovy, stored with the code', 'f': 'fails here: a sandbox rejection for a method nobody approved'}, {'t': 'CPS transform', 's': 'rewrites the script so it can pause and resume', 'f': 'fails here: a closure or stream in scope cannot be serialized'}, {'t': 'Steps', 's': 'sh, docker, checkout, each a call into the controller', 'f': 'fails here: a step inside a @NonCPS method is not allowed'}, {'t': 'Agents', 's': 'run the actual work in a workspace', 'f': 'fails here: work runs on the controller and slows every build'}, {'t': 'Restart', 's': 'the controller resumes a pipeline from the last savepoint', 'f': 'fails here: a variable that changed between savepoints is lost or duplicated'}, {'t': 'Result', 's': 'a build status, artifacts and a deploy', 'f': 'fails here: a failure on retry 3 that passes on a rerun, which hides the bug'}]),
+   "caption": 'Six stages of a pipeline execution, and the rule each one enforces.',
+   "steps": steps(('Jenkinsfile', 'declares the pipeline, in the repo, next to the code it builds', 'a script the controller compiles', 'a method outside the sandbox is rejected at run time with Scripts not permitted, which a personal Jenkins may never show you'), ('CPS transform', 'rewrites the script so execution can be suspended at a step and resumed after a restart', 'a state machine the controller can serialise', 'anything non serializable in scope at a savepoint throws NotSerializableException, usually on a retry rather than the first run'), ('Steps', 'call back into the controller to run a command, allocate an agent or archive output', 'side effects on an agent, and state on the controller', 'a step called from inside @NonCPS fails, because the annotation turns off the transformation the step needs'), ('Agents', 'provide the workspace, the tools and the isolation for the build', 'build output and a workspace on the agent', 'work on the controller consumes its executors and memory, and every pipeline queues behind it'), ('Restart', 'resumes from the last savepoint, which is why pipelines survive a controller upgrade', 'a resumed execution with the serialised variables', 'a variable mutated between two savepoints can come back with a value you did not expect, which is why pipelines should be idempotent'), ('Result', 'records success or failure, publishes artifacts, and triggers what comes next', 'a build record', 'a failure that only appears on retries is a serialization or idempotency bug, and rerunning until green hides it')),
+  },
  },
- "Jenkins pipelines are Groovy, with rules of their own": {
-  "svg": chain([
-   {"t": "Jenkinsfile", "s": "declarative or scripted Groovy, stored with the code", "f": "fails here: a sandbox rejection for a method nobody approved"},
-   {"t": "CPS transform", "s": "rewrites the script so it can pause and resume", "f": "fails here: a closure or stream in scope cannot be serialized"},
-   {"t": "Steps", "s": "sh, docker, checkout, each a call into the controller", "f": "fails here: a step inside a @NonCPS method is not allowed"},
-   {"t": "Agents", "s": "run the actual work in a workspace", "f": "fails here: work runs on the controller and slows every build"},
-   {"t": "Restart", "s": "the controller resumes a pipeline from the last savepoint", "f": "fails here: a variable that changed between savepoints is lost or duplicated"},
-   {"t": "Result", "s": "a build status, artifacts and a deploy", "f": "fails here: a failure on retry 3 that passes on a rerun, which hides the bug"},
-  ]),
-  "caption": "Six stages of a pipeline execution, and the rule each one enforces.",
-  "steps": steps(
-   ("Jenkinsfile", "declares the pipeline, in the repo, next to the code it builds", "a script the controller compiles", "a method outside the sandbox is rejected at run time with Scripts not permitted, which a personal Jenkins may never show you"),
-   ("CPS transform", "rewrites the script so execution can be suspended at a step and resumed after a restart", "a state machine the controller can serialise", "anything non serializable in scope at a savepoint throws NotSerializableException, usually on a retry rather than the first run"),
-   ("Steps", "call back into the controller to run a command, allocate an agent or archive output", "side effects on an agent, and state on the controller", "a step called from inside @NonCPS fails, because the annotation turns off the transformation the step needs"),
-   ("Agents", "provide the workspace, the tools and the isolation for the build", "build output and a workspace on the agent", "work on the controller consumes its executors and memory, and every pipeline queues behind it"),
-   ("Restart", "resumes from the last savepoint, which is why pipelines survive a controller upgrade", "a resumed execution with the serialised variables", "a variable mutated between two savepoints can come back with a value you did not expect, which is why pipelines should be idempotent"),
-   ("Result", "records success or failure, publishes artifacts, and triggers what comes next", "a build record", "a failure that only appears on retries is a serialization or idempotency bug, and rerunning until green hides it"),
-  ),
- },
-}}
+ "company": {},
+}
 
 VIDEOS = {
  "What Groovy is: a JVM language with optional types": {
