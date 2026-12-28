@@ -1,0 +1,730 @@
+/* Shipped — the whole sheet, in the order that gets you hired.
+   Plain JS, hash routing, no build step.
+   Coverage comes from one fetch: a published tab of the sheet as CSV.
+   The page copy for each skill comes from data/skills.js (generated from content/). */
+
+var CONFIG = {
+  // The sheet's own CSV export. Works while the sheet is shared as "anyone with the link can view";
+  // no publishing needed. Change the gid if the tab changes.
+  SHEET_CSV_URL: "https://docs.google.com/spreadsheets/d/1FJjH0niWtZz5KO19Unowjd-U4kVKjZDL1uDJmkS4D_4/gviz/tq?tqx=out:csv&gid=0"
+};
+
+var STORE_KEY = "shipped.progress.v2";
+var main = document.getElementById("main");
+var store = { shipped: {} };
+
+/* ---------- helpers ---------- */
+function esc(s) {
+  return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+    return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+  });
+}
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+function slugify(name) {
+  var k = String(name).trim().toLowerCase();
+  var over = { "c#": "c-sharp", ".net": "dot-net", "google pub/sub": "google-pubsub" };
+  if (over[k]) return over[k];
+  return k.replace(/&/g, " and ").replace(/\./g, "").replace(/\//g, " ")
+    .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+function save() { try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch (e) {} }
+function load() {
+  try { var raw = localStorage.getItem(STORE_KEY); if (raw) store = Object.assign(store, JSON.parse(raw)); } catch (e) {}
+}
+
+function parseCSV(text) {
+  var rows = [], row = [], cell = "", i = 0, inQ = false, c;
+  text = text.replace(/^\uFEFF/, "");
+  while (i < text.length) {
+    c = text[i];
+    if (inQ) {
+      if (c === '"') { if (text[i + 1] === '"') { cell += '"'; i += 2; continue; } inQ = false; i++; continue; }
+      cell += c; i++; continue;
+    }
+    if (c === '"') { inQ = true; i++; continue; }
+    if (c === ",") { row.push(cell); cell = ""; i++; continue; }
+    if (c === "\n") { row.push(cell); rows.push(row); row = []; cell = ""; i++; continue; }
+    if (c === "\r") { i++; continue; }
+    cell += c; i++;
+  }
+  if (cell.length || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+/* ---------- data ---------- */
+var cache = null;
+
+function indexContent(data) {
+  var bySlug = {};
+  data.categories.forEach(function (c) {
+    c.entries.forEach(function (e) {
+      if (e.content) bySlug[e.slug] = { content: e.content, category: c.name, name: e.name };
+    });
+  });
+  return bySlug;
+}
+
+function fromSheet(rows, bundled) {
+  if (!rows.length) return null;
+  var head = rows[0].map(function (h) { return String(h).trim(); });
+  var bySlug = indexContent(bundled);
+  var cats = head.map(function (h) { return { name: h || "Untitled column", entries: [] }; });
+  rows.slice(1).forEach(function (r) {
+    for (var i = 0; i < head.length; i++) {
+      var v = (r[i] || "").trim();
+      if (!v) continue;
+      var s = slugify(v);
+      cats[i].entries.push({ name: v, slug: s, hasPage: !!bySlug[s], content: bySlug[s] ? bySlug[s].content : null });
+    }
+  });
+  return cats.filter(function (c) { return c.name || c.entries.length; });
+}
+
+function counts(cats) {
+  var seen = {}, entries = 0, pages = 0;
+  cats.forEach(function (c) {
+    c.entries.forEach(function (e) {
+      entries++;
+      if (!seen[e.slug]) { seen[e.slug] = 1; if (e.hasPage) pages++; }
+    });
+  });
+  return { entries: entries, distinct: Object.keys(seen).length, pages: pages };
+}
+
+function readCSV(url, bundled) {
+  // a cache buster keeps a cell he just edited from being served from Google's cache
+  var bust = url.indexOf("docs.google.com") > -1 ? (url + "&_=" + Date.now()) : url;
+  var work = fetch(bust, { cache: "no-store" })
+    .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.text(); })
+    .then(function (txt) {
+      if (!txt || txt.indexOf(",") === -1) throw new Error("not csv");
+      var cats = fromSheet(parseCSV(txt), bundled);
+      if (!cats || !cats.length) throw new Error("empty");
+      return cats;
+    });
+  // a hung request must not hold the page: fail after 3s so the fallback runs
+  return Promise.race([work, new Promise(function (_, reject) {
+    setTimeout(function () { reject(new Error("timeout")); }, 3000);
+  })]);
+}
+
+function getData() {
+  if (cache) return Promise.resolve(cache);
+  var bundled = window.SKILLS_DATA;
+  var base = { categories: bundled.categories, stages: bundled.stages };
+  // 1. the sheet itself, 2. the copy CI pulled on the last run, 3. the copy built with the site
+  var chain = readCSV(CONFIG.SHEET_CSV_URL, bundled)
+    .catch(function () { return readCSV("data/sheet.csv", bundled); })
+    .catch(function () { return base.categories; });
+  return chain.then(function (cats) {
+    var d = { categories: cats, stages: base.stages };
+    d.counts = counts(cats);
+    d.source = cats === base.categories ? "built in" : "sheet";
+    cache = d;
+    return d;
+  });
+}
+
+function findSkill(data, slug) {
+  for (var i = 0; i < data.categories.length; i++) {
+    var c = data.categories[i];
+    for (var j = 0; j < c.entries.length; j++) {
+      if (c.entries[j].slug === slug) return { entry: c.entries[j], category: c.name };
+    }
+  }
+  return null;
+}
+
+/* ---------- views ---------- */
+function coverageLine(c) {
+  return '<p class="coverage"><b>' + c.entries + '</b> entries in the sheet · <b>' + c.distinct +
+    '</b> distinct skills · <b>' + c.pages + '</b> with a page' +
+    (c.pages < c.distinct ? ' · <span class="gap">' + (c.distinct - c.pages) + ' still to write</span>' : '') + "</p>";
+}
+
+function viewHome(data) {
+  var stages = data.stages.map(function (s) {
+    return '' +
+      '<li class="stage-row">' +
+        '<a class="stage-link" href="#/stage/' + s.n + '">' +
+          '<span class="stage-no">' + pad(s.n) + "</span>" +
+          "<span>" +
+            '<span class="stage-name">' + esc(s.name) + "</span>" +
+            '<span class="stage-why">' + esc(s.why) + "</span>" +
+          "</span>" +
+          '<span class="stage-meta">weeks ' + esc(s.weeks) + "<br>" + s.skills.length + " skills</span>" +
+        "</a>" +
+      "</li>";
+  }).join("");
+
+  main.innerHTML = '' +
+    '<section class="hero">' +
+      '<p class="eyebrow">The six-month path</p>' +
+      '<h1 class="display">Every skill on the sheet,<br><em>in the order</em> that gets you hired.</h1>' +
+      '<p class="lede">' + data.counts.entries + " entries across " + data.categories.length +
+        " areas, " + data.counts.distinct + " distinct skills, each with its own page. The order below is the site's own argument: " +
+        "where to start, what depends on what, and what you build to prove each one.</p>" +
+      coverageLine(data.counts) +
+      '<div class="hero-actions"><a class="btn" href="#/contents">See every skill</a>' +
+        '<a class="btn ghost" href="#/portfolio">Your portfolio</a></div>' +
+    "</section>" +
+    '<h2 class="section">The path</h2>' +
+    '<ol class="stages">' + stages + "</ol>" +
+    '<p class="small">The sheet decides what is covered. This order, and the writing on each page, is the site&rsquo;s own.</p>';
+  document.title = "Shipped — every skill on the sheet, in the order that gets you hired";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=data.counts.distinct + " skills";})();
+}
+
+
+function deepStrip() {
+  if (!window.DEEP) return "";
+  var order = ["javascript", "kafka", "system-design"];
+  var keys = order.filter(function (k) { return window.DEEP[k]; });
+  if (!keys.length) return "";
+  var cards = keys.map(function (k) {
+    var d = window.DEEP[k];
+    return '<a class="deep-card" href="#/skill/' + k + '"><span class="deep-name">' + esc(d.title) + "</span>" +
+      '<span class="deep-note">' + esc((d.standfirst || "").slice(0, 120)) + "…</span></a>";
+  }).join("");
+  return '<section class="deep-strip"><p class="label">Written in full so far</p><div class="deep-cards">' + cards + "</div></section>";
+}
+
+function viewContents(data) {
+  var ALIAS = {
+    js: ["javascript", "nextjs", "nodejs", "expressjs"],
+    ts: ["typescript"],
+    py: ["python", "pandas", "pytorch"],
+    k8s: ["kubernetes"],
+    db: ["sql", "nosql", "postgres", "mysql", "mongodb"],
+    "react": ["reactjs", "react native"],
+    "node": ["nodejs", "nextjs"],
+    "ai": ["ai agents", "llm applications", "machine learning"],
+    "ml": ["machine learning", "pytorch", "tensorflow"],
+    "ci": ["cicd", "ci/cd", "github actions"],
+    "api": ["rest apis", "graphql", "grpc", "api design"],
+  };
+  var rows = [];
+  data.categories.forEach(function (c) {
+    c.entries.forEach(function (e) {
+      var deep = window.DEEP && window.DEEP[e.slug];
+      rows.push({
+        name: e.name, slug: e.slug, cat: c.name, hasPage: !!e.hasPage,
+        deep: !!deep, interview: !!(deep && deep.interview && deep.interview.length),
+        key: (e.name + " " + e.slug.replace(/-/g, " ") + " " + c.name).toLowerCase(),
+      });
+    });
+  });
+  var interviewCount = rows.filter(function (r) { return r.interview; }).length;
+
+  var state = { q: "", cat: "all", interview: false, page: "all" };
+
+  function matches(r) {
+    if (state.cat !== "all" && r.cat !== state.cat) return false;
+    if (state.interview && !r.interview) return false;
+    if (state.page === "full" && !r.deep) return false;
+    if (state.page === "none" && r.hasPage) return false;
+    var q = state.q.trim().toLowerCase();
+    if (!q) return true;
+    if (q === "interview") return r.interview;
+    if (r.key.indexOf(q) > -1) return true;
+    var al = ALIAS[q];
+    if (al) {
+      for (var i = 0; i < al.length; i++) if (r.key.indexOf(al[i]) > -1) return true;
+    }
+    return false;
+  }
+
+  function entryEl(r) {
+    var cls = "entry" + (r.hasPage ? "" : " missing");
+    var mark = r.interview ? '<span class="entry-interview" title="Carries interview questions">interview</span>' : "";
+    if (!r.hasPage) return '<span class="' + cls + '">' + esc(r.name) + mark + '<span class="entry-note">no page yet</span></span>';
+    return '<a class="' + cls + '" href="#/skill/' + r.slug + '">' + esc(r.name) + mark + "</a>";
+  }
+
+  function render() {
+    var shown = rows.filter(matches);
+    var byCat = {};
+    shown.forEach(function (r) { (byCat[r.cat] = byCat[r.cat] || []).push(r); });
+    var sections = Object.keys(byCat).map(function (name) {
+      return '<section class="cat"><div class="cat-head"><h3 class="cat-name">' + esc(name) + "</h3>" +
+        '<span class="cat-count">' + byCat[name].length + "</span></div>" +
+        '<ul class="entries">' + byCat[name].map(function (r) { return "<li>" + entryEl(r) + "</li>"; }).join("") + "</ul></section>";
+    }).join("");
+    document.getElementById("skill-list").innerHTML = sections ||
+      '<p class="lede">Nothing matches that. Try a shorter word, or clear the filters.</p>';
+    document.getElementById("shown-count").textContent = shown.length + " of " + rows.length + " skills";
+  }
+
+  var cats = ["all"].concat(data.categories.map(function (c) { return c.name; }));
+  main.innerHTML = "" +
+    '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Every skill</span></div>' +
+    '<h1 class="plan-title">The sheet, column by column</h1>' +
+    '<p class="lede">Same order as your sheet, so you can open them side by side and check every column lines up.</p>' +
+    coverageLine(data.counts) +
+    '<p class="interview-line"><span class="itag">' + interviewCount + ' carry interview questions</span>' +
+    "Start with those if a placement season is close.</p>" +
+    deepStrip() +
+    '<div class="finder">' +
+    '<input id="q" class="finder-q" type="search" placeholder="Search a skill, or try js, k8s, interview" aria-label="Search skills" autocomplete="off">' +
+    '<select id="cat" class="finder-cat" aria-label="Filter by column">' +
+    cats.map(function (c) { return '<option value="' + esc(c) + '">' + (c === "all" ? "Every column" : esc(c)) + "</option>"; }).join("") +
+    "</select>" +
+    '<div class="finder-chips">' +
+    '<button type="button" class="chip" data-f="interview">Interview ready</button>' +
+    '<button type="button" class="chip" data-f="full">Full page</button>' +
+    '<button type="button" class="chip" data-f="none">No page yet</button>' +
+    '<span id="shown-count" class="finder-count"></span>' +
+    "</div></div>" +
+    '<div class="cats" id="skill-list"></div>';
+
+  var q = document.getElementById("q");
+  q.addEventListener("input", function () { state.q = q.value; render(); });
+  document.getElementById("cat").addEventListener("change", function (e) { state.cat = e.target.value; render(); });
+  [].forEach.call(document.querySelectorAll(".chip"), function (b) {
+    b.addEventListener("click", function () {
+      var f = b.getAttribute("data-f");
+      if (f === "interview") { state.interview = !state.interview; b.classList.toggle("on", state.interview); }
+      if (f === "full") { state.page = state.page === "full" ? "all" : "full"; b.classList.toggle("on", state.page === "full"); }
+      if (f === "none") { state.page = state.page === "none" ? "all" : "none"; b.classList.toggle("on", state.page === "none"); }
+      render();
+    });
+  });
+  render();
+  document.title = "Every skill on the sheet — Shipped";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=data.counts.entries + " entries";})();
+}
+
+function viewStage(data, n) {
+  var st = data.stages.filter(function (s) { return String(s.n) === String(n); })[0];
+  if (!st) return viewHome(data);
+  var list = st.skills.map(function (s) {
+    return '<li><a class="' + (s.hasPage ? "entry" : "entry missing") + '" href="' + (s.hasPage ? "#/skill/" + s.slug : "#/contents") + '">' + esc(s.name) + "</a></li>";
+  }).join("");
+  main.innerHTML = '' +
+    '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Stage ' + st.n + "</span></div>" +
+    '<p class="eyebrow">Stage ' + st.n + " · weeks " + esc(st.weeks) + "</p>" +
+    '<h1 class="plan-title">' + esc(st.name) + "</h1>" +
+    '<p class="lede">' + esc(st.why) + "</p>" +
+    '<h2 class="section">' + st.skills.length + " skills in this stage</h2>" +
+    '<ul class="entries wide">' + list + "</ul>" +
+    '<div class="pager"><a href="#/">The path</a><span class="spacer"></span>' +
+      (st.n > 1 ? '<a href="#/stage/' + (st.n - 1) + '">← Stage ' + (st.n - 1) + "</a>" : "") +
+      (st.n < data.stages.length ? '<a href="#/stage/' + (st.n + 1) + '">Stage ' + (st.n + 1) + " →</a>" : "") +
+    "</div>";
+  document.title = st.name + " — Shipped";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent="Stage " + st.n;})();
+}
+
+function part(no, label, body) {
+  return '<li class="part"><p class="part-label"><span class="part-no">' + no + "</span>" + esc(label) + "</p>" + body + "</li>";
+}
+
+function viewSkill(data, slug) {
+  var found = findSkill(data, slug);
+  if (!found || !found.entry.hasPage) {
+    main.innerHTML = '<h1 class="plan-title">Not written yet</h1><p class="lede">This skill is on the sheet but its page is still being written.</p>' +
+      '<p><a class="btn" href="#/contents">Back to the list</a></p>';
+    return;
+  }
+  var e = found.entry, c = e.content;
+  var shipped = !!store.shipped[slug];
+  var parts = "";
+  if (c.matters) parts += part("01", "Why it still matters", '<p class="part-text lead">' + esc(c.matters) + "</p>");
+  if (c.edge) parts += part("02", "What a prompt cannot do for you", '<p class="part-text">' + esc(c.edge) + "</p>");
+  if (c.learn) parts += part("03", "What to learn", '<p class="part-text">' + esc(c.learn) + "</p>");
+  if (c.reads && c.reads.length) {
+    var reads = c.reads.map(function (r) {
+      var host = "";
+      try { host = new URL(r.url).hostname.replace(/^www\./, ""); } catch (err) {}
+      return '<li><a href="' + esc(r.url) + '" target="_blank" rel="noopener noreferrer">' + esc(r.title) + "</a>" +
+        '<span class="read-host">' + esc(host) + "</span></li>";
+    }).join("");
+    parts += part("04", "The blogs worth your time", '<ul class="reads">' + reads + "</ul>");
+  }
+  if (c.sd) parts += part("05", "The system design piece", '<p class="part-text">' + esc(c.sd) + "</p>");
+  if (c.build) parts += part(c.sd ? "06" : "05", "The smallest thing to build that proves it", '<p class="part-text">' + esc(c.build) + "</p>");
+
+  main.innerHTML = '' +
+    '<div class="crumbs"><a href="#/contents">Every skill</a><span class="sep">/</span><span>' + esc(found.category) + "</span></div>" +
+    '<section class="week-head">' +
+      '<p class="week-kicker">' + esc(found.category) + "</p>" +
+      '<h1 class="week-name">' + esc(e.name) + "</h1>" +
+      '<div class="week-meta">' + (shipped ? '<span style="color:var(--accent)">shipped</span>' : "<span>not shipped yet</span>") + "</div>" +
+    "</section>" +
+    '<ol class="parts">' + parts + "</ol>" +
+    '<div class="shipbar">' +
+      '<div class="shipbar-line"><span class="shipbar-count">' + (shipped ? "On your portfolio" : "Build it, then tick it") + "</span>" +
+        (shipped ? '<span class="stamp">Shipped</span>' : "") + "</div>" +
+      '<button type="button" class="btn" id="ship-skill" data-slug="' + esc(slug) + '">' + (shipped ? "Shipped — undo" : "I built it") + "</button>" +
+    "</div>" +
+    '<div class="pager"><a href="#/contents">Every skill</a><span class="spacer"></span><a href="#/portfolio">Portfolio →</a></div>';
+  document.title = e.name + " — what it is, what still matters, what to build";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=found.category;})();
+}
+
+function viewPortfolio(data) {
+  var items = [];
+  data.categories.forEach(function (c) {
+    c.entries.forEach(function (e) {
+      if (store.shipped[e.slug] && e.content && !items.some(function (x) { return x.slug === e.slug; })) {
+        items.push({ slug: e.slug, name: e.name, cat: c.name, build: e.content.build });
+      }
+    });
+  });
+  var list = items.map(function (it) {
+    return '<li class="work-item"><div class="work-top"><h3 class="work-title"><a href="#/skill/' + it.slug + '">' + esc(it.name) + "</a></h3>" +
+      '<span class="work-week">' + esc(it.cat) + "</span></div>" +
+      '<p class="work-what">' + esc(it.build) + "</p></li>";
+  }).join("");
+  var body = items.length
+    ? '<ol class="work">' + list + "</ol>"
+    : '<div class="empty"><p class="body" style="margin:0 0 4px">Nothing shipped yet.</p>' +
+      '<p class="small">Open any skill, build the smallest thing that proves it, and tick it. This page fills itself in.</p>' +
+      '<a class="btn" href="#/contents">Pick the first skill</a></div>';
+
+  main.innerHTML = '' +
+    '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Portfolio</span></div>' +
+    '<section class="portfolio-head">' +
+      '<p class="eyebrow">Proof of work</p>' +
+      '<h1 class="portfolio-name"><span class="name-field" id="student-name" contenteditable="true" spellcheck="false" role="textbox" aria-label="Your name" data-placeholder="Your name">' + esc(store.name || "") + "</span></h1>" +
+      '<div class="portfolio-count"><span><b>' + items.length + "</b> shipped</span><span><b>" + data.counts.distinct + "</b> skills on the sheet</span></div>" +
+    "</section>" + body +
+    '<div class="pager"><a href="#/contents">Every skill</a><span class="spacer"></span></div>';
+  document.title = "Portfolio — Shipped";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=items.length + " shipped";})();
+}
+
+
+/* ---------- deep learning pages ---------- */
+var KEYWORDS = {
+  js: "const let var function return if else for while of in new class extends async await try catch finally throw typeof instanceof this null undefined true false import export from default switch case break continue delete do yield",
+  py: "def class return if elif else for while in not and or import from as with try except finally raise lambda None True False yield async await pass global",
+  sql: "SELECT FROM WHERE JOIN LEFT RIGHT INNER OUTER ON GROUP BY ORDER LIMIT INSERT INTO VALUES UPDATE SET DELETE CREATE INDEX TABLE BEGIN COMMIT ROLLBACK ALTER ADD CONSTRAINT PRIMARY KEY FOREIGN RETURNS AS AND OR NOT NULL",
+  bash: "curl docker run build if then fi for do done echo export cd git npm node python3 tools sh",
+  yaml: "true false"
+};
+
+function hl(code, lang) {
+  var kw = (KEYWORDS[lang] || "").split(" ").filter(Boolean);
+  var pattern = /(\/\/[^\n]*|#[^\n]*|--[^\n]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`|\b\d+(?:\.\d+)?\b)/g;
+  var parts = String(code).split(pattern);
+  var out = "";
+  for (var i = 0; i < parts.length; i++) {
+    var t = parts[i];
+    if (t === undefined || t === "") continue;
+    if (/^\/\//.test(t) || /^#/.test(t) || /^--/.test(t)) { out += '<span class="c-com">' + esc(t) + "</span>"; continue; }
+    if (/^["'`]/.test(t)) { out += '<span class="c-str">' + esc(t) + "</span>"; continue; }
+    if (/^\d/.test(t)) { out += '<span class="c-num">' + esc(t) + "</span>"; continue; }
+    if (kw.length) {
+      out += t.replace(/[A-Za-z_][A-Za-z0-9_]*/g, function (w) {
+        return kw.indexOf(w) > -1 || kw.indexOf(w.toUpperCase()) > -1
+          ? '<span class="c-kw">' + esc(w) + "</span>" : esc(w);
+      });
+    } else {
+      out += esc(t);
+    }
+  }
+  return out;
+}
+
+function codeLines(code, lang) {
+  var lines = String(code).replace(/\s+$/, "").split("\n");
+  return lines.map(function (line) { return '<span class="cl">' + hl(line, lang) + "</span>"; }).join("");
+}
+
+function figureBlock(d) {
+  if (!d || !d.svg) return "";
+  var walk = (d.steps || []).map(function (s, i) {
+    return '<li><p class="walk-box"><span class="walk-no">' + (i + 1) + "</span>" + esc(s.box) + "</p>" +
+      '<p class="walk-line"><span class="label">Responsible for</span>' + esc(s.does) + "</p>" +
+      '<p class="walk-line"><span class="label">What travels to the next box</span>' + esc(s.sends) + "</p>" +
+      '<p class="walk-line walk-break"><span class="label">Where it breaks, and what you see</span>' + esc(s.breaks) + "</p></li>";
+  }).join("");
+  return '<figure class="diagram"><div class="diagram-svg">' + d.svg + "</div>" +
+    '<figcaption>' + esc(d.caption) + "</figcaption></figure>" +
+    (walk ? '<p class="label-row">Reading the diagram</p><ol class="walk">' + walk + "</ol>" : "");
+}
+
+function itag(label, big) {
+  return '<span class="itag' + (big ? " itag-big" : "") + '">' +
+    '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M2.5 5.5h11v8h-11z" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M6 5.5V3.8h4v1.7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>' +
+    esc(label) + "</span>";
+}
+
+function videoCard(v) {
+  if (!v || !v.id) return "";
+  return '<figure class="video">' +
+    '<button class="video-play" type="button" data-embed="' + esc(v.id) + '" aria-label="Play video: ' + esc(v.title) + '">' +
+    '<img loading="lazy" decoding="async" src="https://i.ytimg.com/vi/' + esc(v.id) + '/hqdefault.jpg" alt="" width="480" height="360">' +
+    '<span class="video-btn" aria-hidden="true"></span></button>' +
+    '<figcaption><span class="video-title">' + esc(v.title) + "</span>" +
+    '<span class="video-meta">' + esc(v.channel) + " · " + esc(v.length) + " · " + esc(v.views) + " views on YouTube</span>" +
+    '<span class="video-why">Why this one: ' + esc(v.why) + "</span></figcaption></figure>";
+}
+
+function codeBlock(code, lang) {
+  var l = lang || "js";
+  return '<div class="code"><div class="code-bar"><span>' + esc(l) + '</span>' +
+    '<button type="button" class="copy" data-copy>Copy</button></div>' +
+    '<pre><code class="lang-' + l + '">' + codeLines(code, l) + "</code></pre></div>";
+}
+
+function wordsOf(x) {
+  if (typeof x === "string") return (x.match(/[A-Za-z0-9'’-]+/g) || []).length;
+  if (Array.isArray(x)) return x.reduce(function (n, v) { return n + wordsOf(v); }, 0);
+  if (x && typeof x === "object") return Object.keys(x).reduce(function (n, k) { return n + wordsOf(x[k]); }, 0);
+  return 0;
+}
+
+function deepOrder() {
+  return Object.keys(window.DEEP || {});
+}
+
+function viewDeep(slug) {
+  var p = window.DEEP[slug];
+  if (!p) return false;
+  var order = deepOrder();
+  var idx = order.indexOf(slug);
+  var prev = idx > 0 ? order[idx - 1] : null;
+  var next = idx > -1 && idx < order.length - 1 ? order[idx + 1] : null;
+  var words = wordsOf(p);
+  var minutes = Math.max(1, Math.round(words / 200));
+  var titleOf = function (s) { return (window.DEEP[s] && window.DEEP[s].title) || s; };
+
+  var secs = [
+    ["what", "What it is"],
+    ["why", "Why it exists"],
+    ["concepts", "Core concepts"],
+    ["worked", "Worked examples"],
+    ["mistakes", "The mistakes everyone makes"],
+  ];
+  if (p.company && p.company.length) secs.push(["company", "In a real product"]);
+  if (p.projects && p.projects.length) secs.push(["projects", "Projects to build"]);
+  secs.push(["interview", "Interview questions"]);
+  secs.push(["practice", "Practice"]);
+  secs.push(["next", "What to read next"]);
+  var NUM = {};
+  secs.forEach(function (x, i) { NUM[x[0]] = i + 1; });
+  var toc = secs.map(function (x) { return [x[0], NUM[x[0]] + ". " + x[1]]; });
+
+  var h = "";
+  h += '<div class="crumbs"><a href="#/contents">Every skill</a><span class="sep">/</span><span>' + esc(p.title) + "</span></div>";
+  h += '<header class="deep-head"><h1 class="week-name">' + esc(p.title) + "</h1>" +
+       '<p class="deep-standfirst">' + esc(p.standfirst || "") + "</p>" +
+       '<p class="deep-meta">' + words.toLocaleString() + " words · about " + minutes + " minutes · " + (toc.length) + " sections</p></header>";
+
+  h += '<details class="toc-mobile"><summary>Contents</summary><ol>' +
+       toc.map(function (t) { return '<li><a href="#' + t[0] + '">' + esc(t[1]) + "</a></li>"; }).join("") +
+       "</ol></details>";
+  h += '<nav class="toc" aria-label="Contents"><p class="toc-label">Contents</p><ol>' +
+       toc.map(function (t) { return '<li><a href="#' + t[0] + '">' + esc(t[1]) + "</a></li>"; }).join("") +
+       "</ol></nav>";
+
+  h += '<article class="deep">';
+  h += '<div class="ionly-bar"><button type="button" class="ionly-toggle" data-ionly>Show interview only</button>' +
+       '<button type="button" class="ionly-back" data-ionly>Back to the full page</button></div>';
+  h += '<section id="what"><h2>1. What it is</h2><p class="lead-p">' + esc(p.what.plain) + "</p>" +
+       '<p class="picture"><span class="label">Where you meet it</span>' + esc(p.what.picture) + "</p>" +
+       (p.what.aside ? '<p class="aside">' + esc(p.what.aside) + "</p>" : "") + "</section>";
+
+  h += '<section id="why"><h2>2. Why it exists</h2><p class="lead-p">' + esc(p.why.problem) + "</p>" +
+       '<p class="picture"><span class="label">What people did before</span>' + esc(p.why.before) + "</p>" +
+       (p.why.aside ? '<p class="aside">' + esc(p.why.aside) + "</p>" : "") + "</section>";
+
+  h += '<section id="concepts"><h2>3. Core concepts, in order</h2>' +
+       p.concepts.map(function (c, i) {
+         return '<div class="concept" id="c-' + slugify(c.name) + '">' +
+           '<h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.name) + "</h3>" +
+           '<p>' + esc(c.body) + "</p>" + codeBlock(c.code, c.lang || "js") +
+           videoCard(p.videos && p.videos[c.name]) +
+           figureBlock(p.diagrams && p.diagrams.concept && p.diagrams.concept[c.name]) + "</div>";
+       }).join("") + "</section>";
+
+  h += '<section id="worked"><h2>4. Worked examples</h2>' +
+       p.worked.map(function (w, i) {
+         var steps = w.steps.map(function (s, j) {
+           return '<li class="step"><p class="step-text">' + esc(s.text) + "</p>" + codeBlock(s.code, s.lang || "js") + "</li>";
+         }).join("");
+         return '<div class="worked"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(w.title) + "</h3>" +
+           '<p class="worked-problem"><span class="label">The problem</span>' + esc(w.problem) + "</p>" +
+           '<ol class="steps">' + steps + "</ol>" +
+           '<p class="worked-final"><span class="label">What you end up with</span>' + esc(w.final) + "</p></div>";
+       }).join("") + "</section>";
+
+  h += '<section id="mistakes"><h2>5. The mistakes everyone makes</h2>' +
+       p.mistakes.map(function (m) {
+         return '<div class="mistake"><h3>' + esc(m.title) + "</h3>" +
+           '<div class="wrong"><span class="tag">Wrong</span>' + codeBlock(m.wrong, "js") + "</div>" +
+           '<div class="right"><span class="tag">Right</span>' + codeBlock(m.right, "js") + "</div>" +
+           '<p class="why"><span class="label">Why</span>' + esc(m.why) + "</p></div>";
+       }).join("") + "</section>";
+
+  if (p.company && p.company.length) {
+    h += '<section id="company"><h2>' + NUM.company + '. In a real product</h2>' +
+         '<p class="section-intro">This is the layer a textbook skips: how the thing actually appears in a company that runs it, where it breaks, and the question that follows.</p>' +
+         p.company.map(function (c, i) {
+           var flow = c.flow.map(function (s, j) {
+             return '<li class="flow-step"><span class="flow-no">' + (j + 1) + "</span>" +
+               '<div><p class="flow-text">' + esc(s.step) + "</p>" + codeBlock(s.code, s.lang || "js") + "</div></li>";
+           }).join("");
+           var fails = c.failures.map(function (f) {
+             return '<li class="fail"><p class="fail-what">' + esc(f.what) + "</p>" +
+               '<p class="fail-line"><span class="label">Why it happens</span>' + esc(f.why) + "</p>" +
+               '<p class="fail-line"><span class="label">What fixes it</span>' + esc(f.fix) + "</p></li>";
+           }).join("");
+           return '<div class="company"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.title) + "</h3>" +
+             '<p class="company-context">' + esc(c.context) + "</p>" +
+             '<p class="label-row">The flow, in order</p><ol class="flow">' + flow + "</ol>" +
+             figureBlock(p.diagrams && p.diagrams.company && p.diagrams.company[c.title]) +
+             '<p class="label-row">What breaks in production</p>' +
+             '<ul class="fails-list">' + fails + "</ul>" +
+             '<p class="company-q"><span class="label">The question that follows</span>' + esc(c.question) + "</p></div>";
+         }).join("") + "</section>";
+  }
+
+  if (p.projects && p.projects.length) {
+    h += '<section id="projects"><h2>' + NUM.projects + '. Projects to build</h2>' +
+      '<p class="lead-p">Each one is sized to finish, and each one is something you can talk about in an interview without inventing anything. The code is a starting point, not the answer.</p>' +
+      p.projects.map(function (pr, i) {
+        var steps = pr.steps.map(function (st, j) {
+          return '<li class="flow-step"><span class="flow-no">' + (j + 1) + "</span>" +
+            '<div><p class="flow-text">' + esc(st.text) + "</p>" + (st.code ? codeBlock(st.code, st.lang || "js") : "") + "</div></li>";
+        }).join("");
+        var done = pr.done.map(function (d) { return "<li>" + esc(d) + "</li>"; }).join("");
+        return '<div class="proj"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(pr.title) + "</h3>" +
+          '<p class="proj-brief">' + esc(pr.brief) + "</p>" +
+          '<p class="proj-meta">' + esc(pr.time) + " · " + esc(pr.stack) + "</p>" +
+          '<p class="label-row">Steps, in order</p><ol class="flow">' + steps + "</ol>" +
+          '<p class="label-row">What finished looks like</p><ul class="proj-done">' + done + "</ul>" +
+          '<p class="proj-learn"><span class="label">What you learn</span>' + esc(pr.learn) + "</p></div>";
+      }).join("") + "</section>";
+  }
+
+  h += '<section id="interview"><h2>' + NUM.interview + ". Interview questions" +
+       itag("Interview", true) + "</h2>" +
+       '<p class="interview-note">' + p.interview.length + " questions, each tagged by the kind of answer it wants. Nothing here is a trick question.</p>" +
+       '<ol class="qa">' +
+       p.interview.map(function (q) {
+         return '<li><p class="q">' + itag(q.kind) + esc(q.q) + '</p><p class="a">' + esc(q.a) + "</p></li>";
+       }).join("") + "</ol></section>";
+
+  h += '<section id="practice"><h2>' + NUM.practice + ". Practice</h2>" +
+       p.practice.map(function (t, i) {
+         return '<div class="practice"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(t.task) + "</h3>" +
+           '<details><summary>What a good answer looks like</summary><p>' + esc(t.good) + "</p></details></div>";
+       }).join("") + "</section>";
+
+  h += '<section id="next"><h2>' + NUM.next + '. What to read next</h2><ul class="reads">' +
+       (p.next || []).map(function (n) {
+         var host = "";
+         try { host = new URL(n[1]).hostname.replace(/^www\./, ""); } catch (e) {}
+         return '<li><a href="' + esc(n[1]) + '" target="_blank" rel="noopener noreferrer">' + esc(n[0]) + "</a>" +
+           '<span class="read-host">' + esc(host) + "</span></li>";
+       }).join("") + "</ul></section>";
+  h += "</article>";
+
+  h += '<div class="pager deep-pager">' +
+    (prev ? '<a href="#/skill/' + prev + '">← ' + esc(titleOf(prev)) + "</a>" : "<span></span>") +
+    '<span class="spacer"></span>' +
+    (next ? '<a href="#/skill/' + next + '">' + esc(titleOf(next)) + " →</a>" : '<a href="#/contents">Every skill →</a>') +
+    "</div>";
+
+  main.innerHTML = h;
+  main.classList.add("deep-shell");
+  document.title = p.title + " — Shipped";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=minutes + " min read";})();
+  return true;
+}
+
+/* ---------- router ---------- */
+function route() {
+  main.classList.remove("deep-shell");
+  var seg = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+  function paint(data) {
+    if (document.body.dataset.skill) {
+      if (window.DEEP && window.DEEP[document.body.dataset.skill]) return viewDeep(document.body.dataset.skill);
+      return viewSkill(data, document.body.dataset.skill);
+    }
+    if (!seg.length) return viewHome(data);
+    if (seg[0] === "contents") return viewContents(data);
+    if (seg[0] === "stage") return viewStage(data, seg[1]);
+    if (seg[0] === "skill" && seg[1]) {
+      if (window.DEEP && window.DEEP[seg[1]]) return viewDeep(seg[1]);
+      return viewSkill(data, seg[1]);
+    }
+    if (seg[0] === "portfolio") return viewPortfolio(data);
+    return viewHome(data);
+  }
+  getData().then(paint).catch(function () {
+    // a slow or failed sheet fetch must never leave the page blank
+    var b = window.SKILLS_DATA || { categories: [], stages: [] };
+    var d = { categories: b.categories, stages: b.stages, source: "built in" };
+    try { d.counts = counts(d.categories); paint(d); }
+    catch (e) { main.innerHTML = '<p class="empty">This page did not load. Reload to try again.</p>'; }
+  });
+  window.scrollTo(0, 0);
+}
+
+document.addEventListener("click", function (e) {
+  var ionly = e.target.closest ? e.target.closest("[data-ionly]") : null;
+  if (ionly) {
+    document.body.classList.toggle("ionly");
+    if (document.body.classList.contains("ionly")) {
+      var iv = document.getElementById("interview");
+      if (iv) iv.scrollIntoView();
+    } else {
+      window.scrollTo(0, 0);
+    }
+    return;
+  }
+  var play = e.target.closest ? e.target.closest("[data-embed]") : null;
+  if (play) {
+    var vid = play.getAttribute("data-embed");
+    var frame = document.createElement("iframe");
+    frame.src = "https://www.youtube-nocookie.com/embed/" + vid + "?autoplay=1&rel=0&modestbranding=1";
+    frame.title = "YouTube video player";
+    frame.allow = "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share";
+    frame.setAttribute("allowfullscreen", "");
+    frame.className = "video-frame";
+    play.parentNode.replaceChild(frame, play);
+    return;
+  }
+  var copy = e.target.closest ? e.target.closest("[data-copy]") : null;
+  if (copy) {
+    var pre = copy.parentNode.querySelector("code");
+    var text = pre ? pre.textContent : "";
+    var done = function () { copy.textContent = "Copied"; setTimeout(function () { copy.textContent = "Copy"; }, 1400); };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(function () { selectCode(pre); done(); });
+    } else { selectCode(pre); done(); }
+    return;
+  }
+
+  var btn = e.target.closest ? e.target.closest("#ship-skill") : null;
+  if (btn) {
+    var slug = btn.getAttribute("data-slug");
+    if (store.shipped[slug]) delete store.shipped[slug]; else store.shipped[slug] = true;
+    save();
+    getData().then(function (d) { viewSkill(d, slug); });
+  }
+});
+
+function selectCode(node) {
+  if (!node || !window.getSelection) return;
+  var range = document.createRange();
+  range.selectNodeContents(node);
+  var sel = window.getSelection();
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+document.addEventListener("input", function (e) {
+  if (e.target && e.target.id === "student-name") {
+    store.name = e.target.textContent.trim().slice(0, 60);
+    save();
+  }
+});
+
+load();
+window.addEventListener("hashchange", route);
+route();
