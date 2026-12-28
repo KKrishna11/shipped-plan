@@ -45,7 +45,7 @@ public function register(): void
    "lang": "php"},
   {"name": "Eloquent, relationships, and the N+1 that hides in a Blade loop",
    "body": "An Eloquent model is a class per table with relationships declared as methods: hasMany, belongsTo, belongsToMany, hasOne. Reading a relationship property triggers a query the first time it is touched, which is convenient in a controller and fatal in a loop. That is the N+1: one query for the list, then one per row for the relation, so a page with 200 rows issues 201 queries and each one costs a network round trip. The fix is eager loading with with() on the query, or load() after the fact, which turns 201 queries into 2. Laravel gives you a way to make this a development error instead of a production surprise: Model::preventLazyLoading() in a service provider, so any lazy load throws while you are building the feature. Eloquent also hides memory: get() loads every row into models, which for a report over 200,000 rows exhausts memory, so use chunkById or cursor for anything unbounded. And every model is a query builder, so a where on a relationship is a join or a subquery you should read with toSql() before you trust it.",
-   "code": r"""// the N+1: 1 query for orders, then one per order for the customer
+      'code': r"""// the N+1: 1 query for orders, then one per order for the customer
 $orders = Order::where('status', 'paid')->get();          // 1
 foreach ($orders as $order) { echo $order->customer->name; } // 1,200 more
 
@@ -60,8 +60,9 @@ $orders = Order::withCount('lines')->with('customer')->paginate(50);
 Model::preventLazyLoading(! app()->isProduction());
 
 // unbounded reports: never get() 200k models
-Order::where('status', 'paid')->chunkById(500, function ($orders) {
-    foreach ($orders as $order) { /* ... */ }
+$handle = fopen('php://temp', 'w');
+Order::where('status', 'paid')->chunkById(500, function ($orders) use ($handle) {
+    foreach ($orders as $order) { fputcsv($handle, [$order->id, $order->total]); }
 });""",
    "lang": "php"},
   {"name": "Migrations, and the deploy that runs them",
@@ -91,7 +92,11 @@ php artisan migrate --pretend               # the SQL it will run
 php artisan migrate:status                  # what has and has not run""",
    "lang": "bash"},
   {"name": "Validation, Form Requests, and where it belongs",
-   "body": "Validation in Laravel is a set of rules applied to the request before your code sees it. The quick version is $request->validate([...]) in a controller, which returns the validated array and redirects back with errors on failure. The version that scales is a FormRequest: a class with rules(), authorize(), messages() and prepareForValidation(), which keeps a controller down to three lines and makes the rules testable on their own. Rules worth knowing by heart: required, nullable, string, max, email, exists and unique with the table and column named, confirmed for password fields, in for a fixed set, and Rule::enum for PHP enums. unique:users,email quietly ignores soft deleted rows unless you add the ignore clause, which is the classic duplicate email bug. prepareForValidation is where you normalise, lowercasing an email or trimming a phone number, before the rules run, which is better than validating something you then transform. And validation is not authorization: a valid payload from the wrong user is still the wrong payload, which is why authorize() exists on the same class.",
+   "body": r"""Validation in Laravel is a set of rules applied to the request before your code sees it. The quick version is a validate() call in the controller with an array of rules, which returns the validated data and redirects back with errors on failure. The version that scales is a FormRequest: a class with rules(), authorize(), messages() and prepareForValidation(), which keeps a controller down to three lines and makes the rules testable on their own.
+
+Rules worth knowing by heart: required, nullable, string, max, email, exists and unique with the table and column named, confirmed for password fields, in for a fixed set, and Rule::enum for PHP enums. unique:users,email quietly ignores soft deleted rows unless you add the ignore clause, which is the classic duplicate email bug. prepareForValidation is where you normalise, lowercasing an email or trimming a phone number, before the rules run, which is better than validating something you then transform.
+
+And validation is not authorization: a valid payload from the wrong user is still the wrong payload, which is why authorize() exists on the same class and why a FormRequest that returns true from authorize() by habit is a hole. The mistake this prevents: rules that live in a controller and are copied into the next controller, where one copy loses the unique constraint and the duplicate slips through.""",
    "code": r"""final class StoreOrderRequest extends FormRequest
 {
     public function authorize(): bool
@@ -231,6 +236,93 @@ it('dispatches the confirmation once', function () {
     Queue::assertPushed(SendOrderConfirmation::class, 1);
 });""",
    "lang": "php"},
+    {
+      'name': "Routing and route model binding",
+      'body': r"""A route maps a method and a URI to an action, and the two files that hold them are not interchangeable: routes/web.php gets the session, CSRF protection and cookie encryption, while routes/api.php is stateless and prefixed. A parameter in braces is passed to the action, and a type-hinted model with the same name as the parameter is resolved for you: {order} plus Order $order means Laravel queries the row and returns a 404 when it does not exist, before your code runs.
+
+That binding is where most of the value sits. The default key is the primary key, and getRouteKeyName() changes it to something like an order number without changing the URL shape. A nested resource adds scope: /orders/{order}/lines/{line} with ->scopeBindings() resolves the line through the order, so a line that belongs to a different order is a 404 rather than a row you now have to remember to check. Route caching is the production step, and it only works when every route is a controller action, because a closure cannot be serialised.
+
+A worked case: the nested route with scoped bindings, an order number as the key, and a constraint that keeps a non-numeric segment out of the controller. The mistake this prevents: binding the order and then querying the line by the id from the URL. The URL then accepts any line id in the database, which is an insecure direct object reference, and it is the kind of bug that survives review because the code looks like it is using the framework properly.""",
+      'code': r"""// routes/web.php
+use App\Models\Order;
+
+Route::get('/orders/{order}', [OrderController::class, 'show'])->name('orders.show');
+
+Route::get('/orders/{order}/lines/{line}', [LineController::class, 'show'])
+    ->scopeBindings();            // a line from another order is a 404, not a row
+
+// a different key without changing the URL
+class Order extends Model
+{
+    public function getRouteKeyName(): string { return 'number'; }   // /orders/ORD-1042
+}
+
+// constraints, a fallback, and the commands that prove the table
+Route::get('/orders/{number}', [OrderController::class, 'byNumber'])->whereNumber('number');
+Route::fallback(fn () => response()->view('errors.404', [], 404));
+
+// php artisan route:list --path=orders
+// php artisan route:cache          (fails if any route is a closure)""",
+      'lang': "php",
+    },
+    {
+      'name': "Scheduling",
+      'body': r"""Laravel's scheduler is one cron entry and a schedule defined in code: the cron line runs schedule:run every minute, and the schedule decides which tasks are due at that minute. In current versions the definition lives in routes/console.php with the Schedule facade; earlier versions put it in the console kernel's schedule() method. Tasks are closures or artisan commands, with frequency methods such as everyFifteenMinutes, hourlyAt and dailyAt, a timezone, and guards that matter more than the frequency.
+
+The guards are what keep a schedule from becoming an incident. withoutOverlapping() takes a lock so a run that is still going is not started again, onOneServer() ensures a single host runs the task when the app is deployed to several, and runInBackground() stops a long task from delaying the rest of the minute's work. Both locks need a shared cache store, so a schedule that behaves on one box can double-run on three. A worked case: a nightly invoice run at 02:00 in the business timezone, guarded by both locks, with its output appended to a log file, and a separate queue job for the part that takes forty minutes.
+
+The mistake this prevents: a task that takes forty minutes scheduled every fifteen. Nothing overlaps in testing because the task is fast there, and in production four copies run at once, each writing the same rows. The frequency was never the problem; the missing lock was.""",
+      'code': r"""// routes/console.php   (Laravel 11+; earlier: app/Console/Kernel.php -> schedule())
+use Illuminate\Support\Facades\Schedule;
+
+Schedule::command('invoices:generate --day=today')
+    ->dailyAt('02:00')
+    ->timezone('Asia/Kolkata')
+    ->withoutOverlapping(30)          // the lock expires after 30 minutes
+    ->onOneServer()                   // one host only; needs a shared cache store
+    ->appendOutputTo(storage_path('logs/invoices.log'));
+
+Schedule::command('reports:warm')
+    ->everyFifteenMinutes()
+    ->when(fn () => now()->hour < 6)
+    ->runInBackground();
+
+// the only cron entry, on every app host - the guards are in the schedule
+// * * * * * cd /var/www/app && php artisan schedule:run >> /dev/null 2>&1
+
+// php artisan schedule:list""",
+      'lang': "php",
+    },
+    {
+      'name': "Octane and performance",
+      'body': r"""Octane keeps the application booted in memory and serves requests from a pool of workers through Swoole or RoadRunner, so the framework bootstrap, the service providers and the container are built once per worker instead of once per request. On a small app that is the difference between tens of milliseconds and single digits, and it is the cheapest large win available without changing application code.
+
+The price is that everything you put in the container now lives longer than a request. A singleton that caches the current user's permissions, a static property that accumulates ids, a service that stores the request in a constructor: all of these are fine under the classic lifecycle and become cross-request state under Octane, which is how one user's data appears in another user's response. Configuration is read once at boot, so env() behaves as it does under config:cache, and a deploy needs octane:reload because the workers are still running the old code. Workers also need recycling: a max-requests limit caps the memory a slow leak can consume.
+
+A worked case: a permission cache bound as a singleton that memoises by user id, correct before Octane and a data leak after it, fixed by scoping the binding to the request or clearing it in a terminating callback. The mistake this prevents: turning on Octane to fix a slow page without auditing singletons and static state first, then chasing an intermittent bug that looks like a caching problem in the database.""",
+      'code': r"""# .env
+OCTANE_SERVER=roadrunner        # or swoole
+OCTANE_WORKERS=8
+OCTANE_MAX_REQUESTS=500         # recycle a worker after 500 requests
+
+# php artisan octane:start --workers=8 --max-requests=500
+# php artisan octane:reload        <- after every deploy, or the old code keeps serving
+
+// the bug Octane exposes: a singleton that remembers the first user it saw
+class PermissionCache
+{
+    private array $cache = [];                     // lives as long as the worker
+
+    public function for(User $user): array
+    {
+        return $this->cache[$user->id] ??= $user->load('roles')->roles->pluck('name')->all();
+    }
+}
+
+// the fix: bind it per request instead of as a singleton
+$this->app->scoped(PermissionCache::class);        // a fresh instance per request""",
+      'lang': "php",
+    },
  ],
  "worked": [
   {"title": "The dashboard that made 412 queries",
