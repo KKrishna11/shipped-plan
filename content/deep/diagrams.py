@@ -542,3 +542,43 @@ DIAGRAMS["supervised-and-unsupervised-learning"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["regression-classification-and-clustering"] = {"concept": {
+    "Calibration: making a probability mean something": {
+        "svg": chain([
+            {"t": "Raw scores", "s": "a model that ranks well", "f": "fails here: the score is treated as a probability because it is between 0 and 1"},
+            {"t": "Calibration curve", "s": "predicted versus observed, per bin", "f": "fails here: no held-out data, so the curve is optimistic"},
+            {"t": "Isotonic or Platt", "s": "a monotone map fitted on held-out data", "f": "fails here: fitted on the training set, which is how the miscalibration got there"},
+            {"t": "Calibrated probability", "s": "0.31 means about 31 in 100", "f": "fails here: base rate drifts and the map is stale"},
+            {"t": "Threshold from capacity", "s": "top 20 percent by risk", "f": "fails here: threshold kept at 0.5 because it is the default"},
+            {"t": "Campaign decision", "s": "who gets the email, and what it costs", "f": "fails here: nobody measures the outcome, so the threshold is never revised"},
+        ]),
+        "caption": "From a rank to a probability you can act on, and where it goes wrong.",
+        "steps": steps(
+            ("Raw scores", "rank customers by risk well enough to sort them", "a number between 0 and 1 that is not yet a probability", "the score is presented as '70 percent likely to churn' and the team plans around it: rank and probability are different products"),
+            ("Calibration curve", "shows the gap between predicted and observed rates per bin", "ten points on a chart, ideally near the diagonal", "the curve is computed on training data and looks perfect: use held-out data, or the check is theatre"),
+            ("Isotonic or Platt", "learns a monotone mapping from score to observed frequency", "a calibrated score, same ranking as before", "the mapping is fitted on the same rows that trained the model, so it corrects the wrong distortion: fit it on a held-out fold"),
+            ("Calibrated probability", "can be read as a frequency and used in expected-value arithmetic", "a number that means what it says", "the base rate shifts after a retention programme and the old mapping is now wrong: re-calibrate on recent data, monthly"),
+            ("Threshold from capacity", "turns the probability into a list the team can actually work", "a cutoff and the count of people above it", "the threshold stays at 0.5 because that is the default, and the campaign reaches 4 percent of the intended audience: choose it from capacity or cost"),
+            ("Campaign decision", "sends the email and measures what happened", "an outcome per cohort, which is the only real validation", "nobody measures the treated versus untreated group, so the threshold never improves: keep a holdout and revise the threshold from the result"),
+        ),
+    },
+    "Encoding categoricals without leaking": {
+        "svg": chain([
+            {"t": "Raw column", "s": "pincode, category, city", "f": "fails here: 4,000 distinct pincodes and no plan for unseen ones"},
+            {"t": "Choose an encoding", "s": "one-hot, frequency, target", "f": "fails here: one-hot on 4,000 levels makes a sparse, slow model"},
+            {"t": "Split first", "s": "train and test separated before encoding", "f": "fails here: encoding computed on the full table"},
+            {"t": "Fit inside the fold", "s": "target means learned from training rows only", "f": "fails here: the test rows' targets shaped the encoding"},
+            {"t": "Smooth and fallback", "s": "shrink rare levels, map unseen to the global mean", "f": "fails here: a pincode with one row gets its exact target"},
+            {"t": "Model and validate", "s": "held-out score that survives the encoding", "f": "fails here: the score collapses in production on new pincodes"},
+        ]),
+        "caption": "How a categorical column leaks the target, and the order that prevents it.",
+        "steps": steps(
+            ("Raw column", "is whatever the business stores: pincode, category, city, agent id", "a column of strings or ids", "the column has 4,000 levels and the plan is to one-hot it: the model becomes wide, slow and mostly empty"),
+            ("Choose an encoding", "picks a representation that suits the cardinality and the model", "a numeric column or a small set of columns", "target encoding is chosen because it is compact, without knowing that it leaks if it is fitted carelessly: decide the encoding and the leak guard together"),
+            ("Split first", "separates train and test before any transformation sees the target", "two disjoint sets", "the encoding is computed on the whole table and then split: every test row's encoding already contains its own target"),
+            ("Fit inside the fold", "learns the mapping from training rows only, and applies it to test", "an encoder object plus transformed matrices", "the encoder is fitted once on everything because it is convenient: offline scores jump and production does not move"),
+            ("Smooth and fallback", "shrinks rare levels toward the global mean and handles unseen values", "a mapping that degrades gracefully", "a pincode with one row gets that row's exact target, so the model memorises it: require a minimum count and shrink toward the mean"),
+            ("Model and validate", "shows whether the encoding helped on data it has not seen", "a held-out score you can compare", "the score is measured on data the encoder saw: validate on genuinely unseen rows, including new pincode values"),
+        ),
+    },
+}}
