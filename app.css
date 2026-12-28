@@ -681,3 +681,33 @@ body.ionly .deep > #interview{padding-top:6px}
 .ib-a{padding:0 0 12px;border-left:2px solid var(--accent);padding-left:12px;margin:0 0 8px}
 .ib-a p{margin:0 0 8px;font-size:15px;line-height:1.55;color:#3A322A}
 .ib-link{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);text-decoration:none;border-bottom:1px solid var(--accent)}
+
+/* ---------- role paths ---------- */
+.role-grid{display:grid;grid-template-columns:1fr;gap:12px;margin:20px 0 10px}
+.role-card{display:block;text-decoration:none;border:1px solid var(--ink);background:var(--paper-2);padding:14px 16px}
+.role-card:hover{background:var(--paper-3)}
+.role-name{display:block;font-family:var(--serif);font-size:23px;color:var(--ink);line-height:1.15}
+.role-blurb{display:block;margin-top:6px;font-size:14px;line-height:1.5;color:#4A4238}
+.role-meta{display:flex;gap:14px;flex-wrap:wrap;margin-top:10px;font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--soft)}
+.role-meta b{color:var(--ink)}
+.role-head{margin-bottom:8px}
+.role-stats{display:flex;gap:16px;flex-wrap:wrap;margin:10px 0 0;font-family:var(--mono);font-size:10px;letter-spacing:.09em;text-transform:uppercase;color:var(--soft)}
+.role-stats b{color:var(--ink);font-size:13px}
+.role-actions{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0 26px}
+.tier{border-top:2px solid var(--ink);padding-top:12px;margin:0 0 24px}
+.tier-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:8px}
+.tier-name{font-family:var(--serif);font-size:24px;font-weight:400;margin:0}
+.tier-core .tier-name{color:var(--accent)}
+.tier-meta{font-family:var(--mono);font-size:10px;letter-spacing:.09em;text-transform:uppercase;color:var(--soft)}
+.rc-list{list-style:none;margin:0;padding:0}
+.rc{border-top:1px solid var(--rule);padding:10px 0}
+.rc-head{display:flex;align-items:baseline;gap:10px}
+.rc-skill{font-size:16px;color:var(--ink);text-decoration:none;border-bottom:1px solid var(--rule-strong)}
+.rc-skill:hover{color:var(--accent);border-color:var(--accent)}
+.rc-hours{margin-left:auto;font-family:var(--mono);font-size:9.5px;letter-spacing:.09em;color:var(--soft)}
+.rc-concepts{display:flex;flex-wrap:wrap;gap:6px;margin-top:7px}
+.rc-link{font-size:12.5px;line-height:1.3;color:#3A322A;text-decoration:none;border:1px solid var(--rule);background:#FBF7EE;padding:3px 7px}
+.rc-link:hover{border-color:var(--accent);color:var(--accent)}
+@media (min-width:720px){
+  .role-grid{grid-template-columns:1fr 1fr}
+}
