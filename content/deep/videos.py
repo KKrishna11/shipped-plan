@@ -293,3 +293,53 @@ VIDEOS["python"] = {
         "why": "Writes the first test, then fixtures, then parametrisation, in the order you meet them in a real repo. The most-watched pytest walkthrough that is a tutorial rather than a conference talk.",
     },
 }
+VIDEOS["typescript"] = {
+    "Types are erased: what actually runs": {
+        "id": "SpwzRDUQ1GI",
+        "title": "Learn TypeScript - Full Course for Beginners",
+        "channel": "freeCodeCamp.org", "length": "2:06:13", "views": "361.4K",
+        "why": "The most-watched TypeScript course, and it starts where this page starts: you write a typed file, run tsc, and look at the JavaScript that comes out with the types gone. Watch the first half hour for that, then come back here for the parts a course skips.",
+    },
+    "Annotations, inference and when to write the type": {
+        "id": "QJLMZyZt89c",
+        "title": "TypeScript Type Inference: Ask in Interview Questions",
+        "channel": "Thapa Technical", "length": "9:22", "views": "21.5K",
+        "why": "Nine minutes on the difference between what the compiler works out and what you declare, framed as the interview question it is. Indian channel, plain English, and it shows the widened type you get when you annotate too eagerly.",
+    },
+    "Object shapes and structural typing": {
+        "id": "r0rWCrBWO2A",
+        "title": "TypeScript Types: Interfaces vs Aliases Comparison",
+        "channel": "tapaScript by Tapas Adhikary", "length": "27:18", "views": "2.5K",
+        "why": "Compares the two declaration forms on real shapes and covers the cases where only a type alias works, plus interface merging. Small channel, but it is the specific comparison rather than a general introduction.",
+    },
+    "Narrowing and discriminated unions": {
+        "id": "xsfdypZCLQ8",
+        "title": "This Is One Of My Favorite TypeScript Features",
+        "channel": "Web Dev Simplified", "length": "5:22", "views": "157.7K",
+        "why": "Five minutes that build a discriminated union and then break a switch to show the compile error, which is the whole argument for using one. The most-watched short treatment of the feature.",
+    },
+    "Generics: a type parameter, not any": {
+        "id": "EcCTIExsqmI",
+        "title": "Learn TypeScript Generics In 13 Minutes",
+        "channel": "Web Dev Simplified", "length": "12:52", "views": "441.7K",
+        "why": "Starts with the duplicated function that generics replace, then adds a constraint, so you see the relationship being kept rather than the syntax being listed. The clearest high-view explanation available.",
+    },
+    "null, undefined and strict mode": {
+        "id": "3_M6DB9tySQ",
+        "title": "TypeScript - Strict Null Checks",
+        "channel": "ProgramArtist", "length": "6:49", "views": "2.4K",
+        "why": "A small channel with the most direct treatment found: the same code with strictNullChecks off and on, and the errors that appear. Short, and it is exactly the setting this concept is about.",
+    },
+    "The boundary: unknown in, validated before it is typed": {
+        "id": "ZPa9I_pvRU0",
+        "title": "Stop Writing Types AND Validation (Use Zod)",
+        "channel": "Austin Davis", "length": "16:56", "views": "16K",
+        "why": "Shows the duplication that appears when you write an interface and a validator separately, then derives the type from the schema so they cannot drift. That is the boundary pattern this concept describes, in code.",
+    },
+    "Types that pay for themselves: utility types and CI": {
+        "id": "EU0TB_8KHpY",
+        "title": "TypeScript's Utility Types... Blazing fast",
+        "channel": "Matt Pocock", "length": "3:09", "views": "57.5K",
+        "why": "Three minutes through Partial, Pick, Omit, Record and ReturnType, from the person who wrote the book on TypeScript. Fast enough to watch twice before a review.",
+    },
+}

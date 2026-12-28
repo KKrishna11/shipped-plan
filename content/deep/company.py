@@ -289,3 +289,34 @@ COMPANY["python"] = [
  {"title": "The nightly job that silently loaded half the file", "context": "A Python job loaded a partner CSV into Postgres every night. One night the partner changed a column order and the job wrote 180,000 rows with amounts in the wrong column. Nobody noticed for two weeks because the job exited 0 and printed nothing.", "flow": [{"step": "The loader trusted the header order and used float() on the amount column, which happily parsed the wrong field.", "code": "amount = float(row[3])   # now a date string, or a different column"}, {"step": "A bare except around the row loop swallowed the parse errors, so bad rows were skipped without a count.", "code": "try: load_row(row)\nexcept: pass"}, {"step": "The fix validated the header names at the start and raised if they were not the expected set.", "code": "expected = {'order_id', 'amount', 'currency', 'created_at'}\nmissing = expected - set(reader.fieldnames)\nif missing: raise ValueError(f'missing columns: {missing}')"}, {"step": "Amounts went through a tested parser returning Decimal, and rejected rows were counted and reported.", "code": "# read 412,884  rejected 0  written 412,884"}, {"step": "The job now exits non-zero when the rejected count is above zero, so the scheduler alerts.", "code": "sys.exit(1 if rejected else 0)"}], "failures": ["The first fix added more logging, which nobody read, instead of making the failure loud.", "A sample of ten rows was checked by hand and passed, because the partner had only reordered two columns."]},
  {"title": "The report that took four minutes and one line to fix", "context": "A daily sales report ran in Python, looped over 300,000 orders, and looked up the customer and product for each row in lists. It took four minutes and held a database connection open the whole time, which blocked a migration on a Friday.", "flow": [{"step": "The lookups were linear scans inside a loop, so the cost grew with orders times customers.", "code": "if order['customer_id'] in customer_id_list:   # O(n) per row"}, {"step": "Replacing the lists with dicts keyed by id made each lookup constant time.", "code": "customers = {c['id']: c for c in customer_rows}"}, {"step": "The per-row queries became one query per table, and the connection was held for eleven seconds instead of four minutes.", "code": "# 4m10s -> 11s; connection held 11s"}, {"step": "A section-level timer stayed in the code, so the next regression would show up in the log rather than in a complaint.", "code": "with timer('lookups'): ..."}], "failures": ["The first attempt moved the loop into a list comprehension, which was faster to read and exactly as slow.", "The connection was opened before the loop and committed after, which is why the migration waited on it."]},
 ]
+
+COMPANY["typescript"] = [
+    {
+        "title": "The endpoint that was typed but never checked",
+        "context": "A payments dashboard showed a blank card instead of a refund total for about 2% of orders. The frontend called the refunds endpoint, cast the response to an interface, and read response.total. For orders with no refunds the API returned 204 with an empty body, so the cast produced undefined and the formatter threw. The type checker had been quiet for a year.",
+        "flow": [
+            {"step": "The client cast the parsed body, so the compiler believed the shape without any evidence for it.",
+             "code": "const data = (await res.json()) as RefundSummary\nreturn formatMoney(data.total)   // undefined for a 204"},
+            {"step": "The first fix handled the status code, because an empty body is a different case from a body of zero.",
+             "code": "if (res.status === 204) return null"},
+            {"step": "The durable fix validated the body with a schema and made the absence explicit in the return type, so every caller had to handle it.",
+             "code": "const RefundSchema = z.object({ total: z.number(), currency: z.enum([\"INR\", \"USD\"]) })\n\nasync function getRefunds(id: string): Promise<RefundSummary | null> {\n  const res = await fetch(`${BASE}/orders/${id}/refunds`)\n  if (res.status === 204) return null\n  return RefundSchema.parse(await res.json())\n}"},
+            {"step": "The lint rule that bans casts stopped the pattern coming back in the next pull request.",
+             "code": "\"@typescript-eslint/consistent-type-assertions\": [\"error\", { \"assertionStyle\": \"never\" }]"},
+        ],
+        "result": "The blank card became a compile error at the three call sites, each of which now renders an explicit no-refunds state. The lesson is the one this page keeps repeating: a cast is a promise, and the server never agreed to it.",
+    },
+    {
+        "title": "The rename that failed the build instead of the customer",
+        "context": "A backend team renamed order.total to order.totalAmount and added currency. On the old setup the frontend broke in production for six hours, because eleven components read the old field through hand-written interfaces that nobody updated. The next quarter the same rename took twenty minutes, because the types were generated from the OpenAPI contract and the diff ran in CI.",
+        "flow": [
+            {"step": "Types were generated from the contract rather than written by hand, so there was one description of the response.",
+             "code": "openapi-typescript https://api.example.com/openapi.json -o src/api/types.ts"},
+            {"step": "CI regenerated the types and failed when the file changed, so the contract move arrived as a red build on the pull request that made it.",
+             "code": "- run: npm run api:types\n- run: git diff --exit-code src/api/types.ts\n- run: npm run typecheck"},
+            {"step": "The typecheck pointed at the eleven components by name, and the fix was mechanical.",
+             "code": "// error: Property totalAmount does not exist on type ...\n// error: Property currency is missing in type ..."},
+        ],
+        "result": "Two rules made it hold: nobody edits the generated file, and the diff check is not optional. The cost was one afternoon of setup, and it converted a class of production incident into a class of build failure.",
+    },
+]

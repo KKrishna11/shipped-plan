@@ -975,3 +975,40 @@ DIAGRAMS["python"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["typescript"] = {"concept": {
+  "Types are erased: what actually runs": {
+    "svg": chain([
+      {"t": "You write the types", "s": "annotations, interfaces, generics", "f": "fails here: believing a type exists when the code runs"},
+      {"t": "The compiler checks them", "s": "in the editor and at build", "f": "fails here: a typecheck that never runs in CI, so the check is optional"},
+      {"t": "The compiler erases them", "s": "plain JavaScript is emitted", "f": "fails here: expecting a runtime error where there is only silence"},
+      {"t": "The value arrives", "s": "from a network, a file, a database", "f": "fails here: a cast that claims a shape nothing verified"},
+      {"t": "A runtime check is the only one left", "s": "typeof, in, or a schema parse", "f": "fails here: validating some fields and trusting the rest"},
+    ]),
+    "caption": "What a type is worth, and where the value it protects actually comes from.",
+    "steps": steps(
+      ("You write the types", "describes your own code", "annotations on contracts, inference elsewhere", "annotating everything widens types and loses literals: annotate contracts only"),
+      ("The compiler checks them", "catches mistakes before review", "a build that runs tsc --noEmit", "a typecheck that only runs in your editor protects nobody: put it in CI"),
+      ("The compiler erases them", "nothing of it ships", "JavaScript with no type information", "expecting a type error to throw at runtime: there is nothing left to throw"),
+      ("The value arrives", "is untyped whatever the annotation says", "unknown at the boundary", "casting parsed JSON: the type now describes a shape nothing checked"),
+      ("A runtime check is the only one left", "turns unknown into a known type", "a schema parse with a field path on failure", "checking two fields and trusting the rest: validate the whole shape or none of it"),
+    ),
+  },
+  "The boundary: unknown in, validated before it is typed": {
+    "svg": chain([
+      {"t": "Outside data arrives", "s": "fetch, webhook, file, database row", "f": "fails here: typing the response with an interface and moving on"},
+      {"t": "Hold it as unknown", "s": "no property access allowed", "f": "fails here: any instead of unknown, which disables checking downstream too"},
+      {"t": "Parse it once", "s": "a schema at the edge", "f": "fails here: validating in three handlers, slightly differently"},
+      {"t": "The type comes from the schema", "s": "z.infer, or generated from OpenAPI", "f": "fails here: a hand-written interface that drifts from the check"},
+      {"t": "Typed core from here on", "s": "the rest of the code trusts the type", "f": "fails here: a second boundary deeper in that nobody validated"},
+    ]),
+    "caption": "One validated boundary, and the type that comes out of it.",
+    "steps": steps(
+      ("Outside data arrives", "is the risk", "a network response, a webhook body", "annotating it as Order is a promise you cannot keep: that is the production bug"),
+      ("Hold it as unknown", "keeps the compiler honest", "a variable typed unknown", "any at the boundary untypes every function the value reaches"),
+      ("Parse it once", "is where the check happens", "one schema per endpoint", "validating in several handlers lets the checks drift apart until one is weaker"),
+      ("The type comes from the schema", "keeps check and type together", "z.infer, or a generated types file", "a hand-written interface next to a schema drifts the first time a field is renamed"),
+      ("Typed core from here on", "is the payoff", "plain typed functions with no casts", "a second unvalidated boundary deeper in: every entry point needs its own parse"),
+    ),
+  },
+}}

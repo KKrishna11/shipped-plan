@@ -56,3 +56,16 @@ KINDS["nodejs"] = ["fundamentals", "practical", "practical", "debugging", "debug
 KINDS["postgresql"] = ["fundamentals", "fundamentals", "debugging", "debugging", "system design", "practical", "practical", "system design", "debugging", "fundamentals"]
 
 KINDS["python"] = ["fundamentals", "fundamentals", "fundamentals", "debugging", "practical", "practical", "system design", "debugging", "debugging", "practical"]
+
+KINDS["typescript"] = [
+    "fundamentals",
+    "fundamentals",
+    "fundamentals",
+    "practical",
+    "fundamentals",
+    "practical",
+    "practical",
+    "practical",
+    "debugging",
+    "debugging",
+]

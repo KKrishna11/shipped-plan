@@ -249,3 +249,72 @@ PROJECTS["python"] = [
  {"title": "A retry that behaves during an incident", "brief": "Build a retry with exponential backoff and jitter for a flaky API, with explicit retryable errors, bounded attempts and tests for both paths.", "time": "An evening", "stack": "Python, httpx, pytest", "steps": [{"text": "Classify errors: timeouts and 5xx retry, 4xx do not.", "code": "def should_retry(exc): ..."}, {"text": "Implement backoff with jitter and a cap.", "code": "min(cap, base * 2 ** attempt) * (0.5 + random.random())"}, {"text": "Bound the attempts and log each one with the request id.", "code": "for i in range(attempts): ..."}, {"text": "Test with a fake that fails twice then succeeds, and one that 400s and must not retry.", "code": "def test_does_not_retry_400(): ..."}], "done": ["Two tests covering retry and no-retry.", "A log line per attempt with the delay used.", "A note on what happens when a hundred clients retry together."], "learn": "Retry logic is a policy, and a policy without jitter is a self-inflicted outage."},
  {"title": "A CLI a teammate would use", "brief": "Turn a script into a tool with argparse, a dry run, honest exit codes and a summary, then use it yourself against real data.", "time": "An evening", "stack": "Python, argparse", "steps": [{"text": "Define named arguments with types and help text.", "code": "p.add_argument('--batch-size', type=int, default=5000)"}, {"text": "Add --dry-run that does everything except write.", "code": "if not args.dry_run: commit()"}, {"text": "Return meaningful exit codes for a scheduler.", "code": "sys.exit(2) on bad input, 1 on partial failure"}, {"text": "Print one summary line and nothing else unless -v.", "code": "# read 412,884  written 412,884  in 96s"}], "done": ["-h output that explains every flag.", "A dry run that changes nothing.", "Exit codes documented in the README."], "learn": "The difference between a script and a tool is the interface and the exit code."},
 ]
+
+PROJECTS["typescript"] = [
+    {
+        "title": "A typed API client that cannot lie",
+        "brief": "Build a client for a real public API: generate the types from its OpenAPI document, validate every response with a schema at the edge, and expose discriminated results instead of throwing.",
+        "time": "A weekend",
+        "stack": "TypeScript, openapi-typescript, Zod, Vitest",
+        "steps": [
+            {"text": "Generate the types from the contract and commit the generated file with a header saying it is generated.",
+             "code": "openapi-typescript ./openapi.json -o src/api/types.ts"},
+            {"text": "Write one schema per endpoint you use, and derive the static type from the schema so the check and the type cannot drift.",
+             "code": "const OrderSchema = z.object({ id: z.string(), totalAmount: z.number(), currency: z.enum([\"INR\",\"USD\"]) })\ntype Order = z.infer<typeof OrderSchema>"},
+            {"text": "Return a discriminated result from every call, so the caller must handle not-found and failure.",
+             "code": "type Res<T> = { kind: \"ok\"; data: T } | { kind: \"not_found\" } | { kind: \"error\"; message: string }"},
+            {"text": "Test with a fixture of a malformed response, and assert that the parse fails rather than the formatter.",
+             "code": "expect(parseOrder({ total: 10 })).toEqual({ kind: \"error\", message: expect.any(String) })"},
+        ],
+        "done": [
+            "No `as` in the repository, enforced by a lint rule.",
+            "A malformed response produces a typed error with a field path, not a crash.",
+            "The generated types file is checked in and a CI diff fails when the API moves.",
+        ],
+        "learn": "The boundary is the only place a check can happen, and every later guarantee depends on it.",
+    },
+    {
+        "title": "A dashboard with no impossible states",
+        "brief": "Take a screen with loading, error and data as three separate variables, replace them with a discriminated union and a reducer, and prove the half-loaded state is now unrepresentable.",
+        "time": "An evening",
+        "stack": "TypeScript, React, useReducer",
+        "steps": [
+            {"text": "Write the union of states that actually exist, with the data inside the branch that has it.",
+             "code": "type State = { status: \"idle\" } | { status: \"loading\" } | { status: \"error\"; message: string } | { status: \"ready\"; rows: Row[] }"},
+            {"text": "Route every transition through one reducer so the only path to ready is a successful fetch.",
+             "code": "case \"ok\": return { status: \"ready\", rows: action.rows }"},
+            {"text": "Render with an exhaustive switch, and add a default that assigns to never so a missing branch fails the build.",
+             "code": "default: { const _exhaustive: never = state; return null }"},
+            {"text": "Add a fourth state and watch the compiler list every file that must change.",
+             "code": "type State = ... | { status: \"empty\" }"},
+        ],
+        "done": [
+            "A spinner cannot render while rows are on screen.",
+            "Adding a state produces compile errors, not a silent blank branch.",
+            "The reducer is the only place state is written, and it is one file.",
+        ],
+        "learn": "Types remove bugs by removing the states that cause them, not by checking the values afterwards.",
+    },
+    {
+        "title": "A repository where types are not optional",
+        "brief": "Set up a Node service where tsc --noEmit, an OpenAPI type diff and the two ban rules all run in CI, then break the contract on purpose and watch the pull request fail.",
+        "time": "A day",
+        "stack": "TypeScript, Express, GitHub Actions, typescript-eslint",
+        "steps": [
+            {"text": "Turn on strict and the indexed-access check, and fix what it finds in one pass.",
+             "code": "{ \"compilerOptions\": { \"strict\": true, \"noUncheckedIndexedAccess\": true } }"},
+            {"text": "Add the typecheck and the contract diff as separate CI steps, so the failure message names which one broke.",
+             "code": "- run: npm run typecheck\n- run: npm run api:types && git diff --exit-code src/api/types.ts"},
+            {"text": "Ban any and as, with a comment in the pull request template explaining the one allowed exception and who approves it.",
+             "code": "\"@typescript-eslint/no-explicit-any\": \"error\""},
+            {"text": "Break the contract deliberately, screenshot the red build, then fix it and screenshot the green one.",
+             "code": "git commit -m \"chore: simulate a contract change\""},
+        ],
+        "done": [
+            "A type error fails CI in under a minute.",
+            "A contract change fails CI with a diff, before review.",
+            "A new `as` is rejected by lint, not by a reviewer noticing it.",
+        ],
+        "learn": "A type system is only as good as the build that enforces it.",
+    },
+]
