@@ -532,7 +532,51 @@ const client = createClient({ socket: { connectTimeout: 2000 },
    "why": "The queue lived on the cache instance. During a traffic spike the cache filled, eviction ran, and the pending push keys were valid candidates. There was no record of the dropped jobs because a list has no history and nothing acknowledged them.",
    "fix": "Move the queue to an instance with noeviction, switch from a list to a stream with a consumer group so unacknowledged messages are visible in XPENDING, and alert on queue depth falling to zero while the producer is still sending."}],
  "question": "You have one Redis instance doing four jobs. Which of them can you move, which can you merge, and which one would you refuse to put on a shared instance at all?",
-}]
+},
+ {
+  "title": "A job platform on Redis Streams",
+  "context": "A logistics company runs 40 background job types, from label generation to delivery webhooks, on a queue that started as LPUSH and BRPOP in one worker and grew to nine worker pools. The queue is Redis, because it was already there for sessions. There is no broker, no dead letter queue, and no dashboard: the queue depth is whatever someone types into redis-cli when a customer complains. This block is about the upgrade path, the failures it fixes, and the new ones it introduces.",
+  "flow": [
+   {"step": "One stream per job class, so a slow job type cannot starve a fast one, and a length cap that is a decision rather than an accident",
+    "code": r'''XADD jobs:label * type label order 8812
+ XADD jobs:webhook * type webhook delivery 5521
+ XTRIM jobs:label MAXLEN ~ 100000      # approximate, so trimming is cheap
+ # without a cap, a stuck consumer turns the stream into an OutOfMemoryError'''},
+   {"step": "A consumer group per pool, with a stable consumer name per pod so a restart does not orphan its pending entries",
+    "code": r'''XGROUP CREATE jobs:label labels $ MKSTREAM
+ XREADGROUP GROUP labels worker-7f9d COUNT 20 BLOCK 5000 STREAMS jobs:label '>'
+ # the consumer name must survive a restart, or XPENDING fills with dead consumers'''},
+   {"step": "Acknowledge only after the side effect, and make the handler idempotent so a redelivery is harmless",
+    "code": r'''-- handler, in order: do the work, then ack
+ insert into labels (order_id) values (8812) on conflict do nothing;
+ XACK jobs:label labels 1766891000123-0''',
+    "lang": "sql"},
+   {"step": "A reaper on its own schedule, which claims entries that have been idle too long and counts the attempts",
+    "code": r'''XAUTOCLAIM jobs:label labels worker-reaper 300000 0-0 COUNT 100
+ # 300000 ms idle, so a 4 minute job is not stolen mid flight
+ HINCRBY job:8812 attempts 1        # and after 5, move it to jobs:dead'''},
+   {"step": "Memory and durability decided per stream: noeviction on the queue instance, a replica, and an alert on the lag rather than on the depth",
+    "code": r'''CONFIG SET maxmemory-policy noeviction
+ XINFO GROUPS jobs:label
+ # name labels  consumers 9  pending 412  last-delivered-id 1766891000999-0
+ # lag is what tells you the queue is falling behind; depth only tells you it is big'''},
+   {"step": "A dead letter stream and a small dashboard, because the failure that hurts is the one nobody counted",
+    "code": r'''XADD jobs:dead * type label order 8812 reason "attempts>5"
+ XLEN jobs:dead
+ # alert: XLEN jobs:dead > 0 for 10 minutes, and lag > 5000 for 5 minutes'''},
+  ],
+  "failures": [
+   {"what": "The pending entries list grew to 1.9 million and the queue slowed down without a single error",
+    "why": "One handler threw before its XACK on a code path nobody tested, so every message it touched stayed pending forever. The stream kept delivering new messages, so throughput looked normal while XPENDING grew, and the consumer group's bookkeeping became the biggest object in the instance.",
+    "fix": "Ack or explicitly move to the dead letter stream in a finally block, alert on the pending count and on the age of the oldest pending entry, and run XAUTOCLAIM on a schedule so a stuck entry is retried rather than forgotten."},
+   {"what": "Nine thousand label jobs vanished in one night, with no error in any worker log",
+    "why": "The stream was capped with XTRIM MAXLEN 10000 while a downstream printer was down for six hours. Producers kept adding, trimming kept removing the oldest entries, and the oldest entries were the unprocessed ones. The cap was chosen as a memory limit, not as a retention policy.",
+    "fix": "Cap by bytes with a number derived from the worst acceptable backlog, alert when the stream is close to the cap, and never trim a stream whose entries have not been acknowledged. For jobs that must not be dropped, do not cap at all; scale the instance instead."},
+   {"what": "A failover lost 40 seconds of jobs, and the producers had already returned 200 to their callers",
+    "why": "The replica was asynchronous and the queue instance had AOF on with appendfsync everysec. The primary died with the AOF buffer unsynced, the replica was promoted, and the last writes were gone. The API had acknowledged the enqueue, so nothing retried.",
+    "fix": "Treat the enqueue as a durable write: appendfsync always on the queue instance, WAIT for a replica acknowledgement before returning, or write the job row in Postgres first and let the stream be the delivery mechanism rather than the record."}],
+  "question": "Your queue is a Redis stream with a length cap and an asynchronous replica. Which of those two settings can lose a job, and what would you change before the next peak?",
+ },]
 
 PROJECTS = [
  {"title": "A cache with a hit rate you can prove",
