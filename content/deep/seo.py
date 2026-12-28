@@ -34,15 +34,17 @@ curl -s -A "Googlebot" https://shop.example.com/products/linen-shirt \\
   {'name': 'Crawl budget and robots',
    'body': 'Crawl budget is the number of URLs a search engine will fetch from your site in a period, and for most sites it is generous enough to ignore. For a large site it is not, and the way you lose it is by giving the crawler millions of URLs that do not deserve to exist: filter combinations, sort parameters, session ids, calendar pages with no content. The rule of thumb is that crawl budget is only a real constraint when your site has more than a few hundred thousand URLs or a large share of them are slow, and in both cases the fix is to reduce the number of URLs, not to ask for more crawling. robots.txt is the blunt instrument: a disallow stops the fetch entirely, which means the page cannot be indexed at all, which is exactly what you want for a cart or a search results page and exactly what you do not want for a product page. The mistake that costs the most is blocking CSS and JavaScript in robots.txt to save crawl budget, because the crawler then renders a page without styles or scripts and sees something close to nothing. The second is a stale sitemap: a sitemap that lists URLs which redirect, 404, or are blocked trains the crawler to distrust the file. Keep the sitemap generated from the same source of truth as the canonical tags, so the two cannot disagree, and keep its lastmod honest, because a lastmod that changes on every deploy teaches the crawler to ignore it.',
    'code': '''# robots.txt: allow the crawl, block the things that should never be indexed
-User-agent: *
+ROBOTS = """User-agent: *
 Disallow: /cart
 Disallow: /checkout
 Disallow: /account
 Disallow: /*?sort=
 Disallow: /*?filter=
 Allow: /products/
-Allow: /_next/static/          # never block assets: the render needs them
-Sitemap: https://shop.example.com/sitemap.xml
+Allow: /_next/static/
+Sitemap: https://shop.example.com/sitemap.xml"""
+
+# never block the asset paths: the render needs them, and a blocked script is an empty page
 
 # the sitemap is generated from the canonical set, not from the database
 def sitemap_urls(products):
@@ -109,10 +111,14 @@ function productJsonLd(p) {
    'lang': 'js'},
   {'name': 'Core Web Vitals as a ranking input',
    'body': 'The vitals are three numbers about how the page feels: Largest Contentful Paint, which is when the main content appears, Interaction to Next Paint, which is how long the page takes to respond when someone taps something, and Cumulative Layout Shift, which is how much the page moves while it loads. They are measured in the field, from real visitors, not in a lab, which is why a perfect Lighthouse score and a failing field report can both be true: Lighthouse runs on one fast machine with a warm cache, and your field data is the median of your customers on mid range phones on mobile networks. The engineering fixes are boring and effective: serve the hero image in the right size and format and preload it, stop loading fonts that block text, defer third party scripts, reserve space for anything that loads late so nothing jumps, and keep the main thread free during the first interaction. The measurement has to be your own, because the field data in Search Console lags by a month and gives you a distribution, not a diagnosis. Collect the three vitals from real sessions with the PerformanceObserver API, send them with the page type and the connection type, and read the seventy fifth percentile per template. Then fix the template with the worst number, not the page you happen to be looking at.',
-   'code': '''// field vitals from real sessions, attributed to a template
+   'code': '''// field vitals from real sessions, attributed to a page template
+const templateOf = (path) => path
+  .replace(/\/products\/[^/]+$/, "/products/:slug")
+  .replace(/\/blog\/[^/]+$/, "/blog/:slug");
+
 function reportVitals() {
-  const send = (name, value, extra = {}) =>
-    navigator.sendBeacon("/vitals", JSON.stringify({ name, value, path: templateOf(location.pathname), ...extra }));
+  const send = (name, value) =>
+    navigator.sendBeacon("/vitals", JSON.stringify({ name, value, path: templateOf(location.pathname) }));
   new PerformanceObserver((l) => { for (const e of l.getEntries()) send("LCP", e.startTime); })
     .observe({ type: "largest-contentful-paint", buffered: true });
   new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) send("CLS", e.value); })
@@ -120,15 +126,26 @@ function reportVitals() {
   new PerformanceObserver((l) => { for (const e of l.getEntries()) send("INP", e.duration); })
     .observe({ type: "event", buffered: true });
 }
-// read p75 per template, which is the number that decides
--- SELECT path, percentile_cont(0.75) WITHIN GROUP (ORDER BY value) AS p75
--- FROM vitals WHERE name = 'LCP' AND ts >= :from_ts GROUP BY path ORDER BY p75 DESC;''',
+
+// and the query that decides, run per template rather than per URL:
+// SELECT path, percentile_cont(0.75) WITHIN GROUP (ORDER BY value) AS p75
+// FROM vitals WHERE name = 'LCP' AND ts >= :from_ts GROUP BY path ORDER BY p75 DESC;''',
    'lang': 'js'},
   {'name': 'Internal linking and information architecture',
    'body': 'Internal links do three jobs: they let the crawler discover pages, they pass a signal about what a page is about through the anchor text, and they tell a person where they are. A site whose navigation is generated from the same component on every page has a link graph that is a star, with everything one click from the home page and nothing connected to anything else, and the pages that matter most for search are the ones nobody links to in prose. The practical work is to build the link graph from your own HTML and look at it: depth from the home page, inbound internal links per page, and orphan pages that no internal link points at. Orphans are the cheapest win available, because a page that only appears in the sitemap is a page the crawler treats as low priority. Anchor text should describe the destination, and it should vary naturally, because a thousand identical anchors reading click here is a signal that there is nothing to say about the page. Depth matters more than most people think: a product four clicks from the home page gets crawled less often and ranks worse than the same product at two clicks, and the fix is usually a category page that links its children properly rather than a new module. The other half is the shape: category pages that link their products, products that link back to the category and to related products, and a breadcrumb trail that matches the BreadcrumbList markup you emit.',
    'code': '''# crawl your own site and read the graph, rather than guessing at it
 import asyncio, re, aiohttp
 from collections import defaultdict, deque
+from urllib.parse import urljoin, urlparse
+
+HOST = "shop.example.com"
+
+def normalize(base, href):
+    url = urljoin(base, href).split("#")[0]
+    return url.rstrip("/") or url
+
+def same_host(url):
+    return urlparse(url).netloc == HOST
 
 async def crawl(start, limit=500):
     seen, edges = {start}, defaultdict(set)
@@ -170,11 +187,11 @@ for r in rows:
     page, query = r["keys"]
     print(page, query, r["impressions"], r["clicks"], round(r["ctr"], 3), round(r["position"], 1))
 
-# and the join that turns it into money
--- SELECT g.page, SUM(g.impressions) AS impressions, SUM(g.clicks) AS clicks,
---        SUM(o.revenue_paise) / 100.0 AS revenue
--- FROM gsc_rows g LEFT JOIN orders o ON o.landing_page = g.page
--- WHERE g.day >= :from_date GROUP BY g.page ORDER BY revenue DESC NULLS LAST;''',
+# and the join that turns it into money, run in the warehouse once the rows land:
+# SELECT g.page, SUM(g.impressions) AS impressions, SUM(g.clicks) AS clicks,
+#        SUM(o.revenue_paise) / 100.0 AS revenue
+# FROM gsc_rows g LEFT JOIN orders o ON o.landing_page = g.page
+# WHERE g.day >= :from_date GROUP BY g.page ORDER BY revenue DESC NULLS LAST;''',
    'lang': 'python'},
  ],
  'worked': [
@@ -208,7 +225,7 @@ export async function generateMetadata({ params }) {
      'lang': 'js'},
     {'text': 'Prove it before shipping: assert on the raw HTML in CI, so the next refactor cannot quietly undo it.',
      'code': '''# in the deploy pipeline, against a preview build
-assert_raw_html_has("/products/oak-desk", ["<h1>", "rel=\"canonical\"", "application/ld+json"])
+assert_raw_html_has("/products/oak-desk", ['<h1>', 'rel="canonical"', 'application/ld+json'])
 # and fail the build if the text word count of a product page drops below 150''',
      'lang': 'bash'},
    ],
@@ -227,10 +244,17 @@ FROM gsc_rows WHERE day >= :from_date GROUP BY 1 ORDER BY 1;
 -- 3+ filters: 640k pages, 4k impressions   <- almost all of the crawl, none of the value''',
      'lang': 'sql'},
     {'text': 'Allow one and two filter combinations that have demand, make everything deeper canonicalise to the nearest allowed combination, and keep the deep links out of the crawl with a nofollow on the filter controls.',
-     'code': '''function facetPolicy(params) {
+     'code': '''// the combinations that have search demand, measured from the query data
+const DEMANDED = new Set(["colour=black", "colour=black,size=m", "size=m"]);
+const baseCategory = (params) => `https://shop.example.com/c/${params.get("category")}`;
+
+function facetPolicy(req) {
+  const params = new URL(req.url, "https://shop.example.com").searchParams;
   const filters = params.getAll("filter");
-  if (filters.length <= 2 && DEMANDED.has(filters.join(","))) return { canonical: self, robots: "index,follow" };
-  if (filters.length <= 2) return { canonical: baseCategory(params), robots: "noindex,follow" };
+  const key = filters.join(",");
+  if (filters.length <= 2 && DEMANDED.has(key)) {
+    return { canonical: `https://shop.example.com${req.url}`, robots: "index,follow" };
+  }
   return { canonical: baseCategory(params), robots: "noindex,follow" };
 }
 // the filter UI links with rel="nofollow" so the crawler cannot walk the space''',
@@ -271,12 +295,32 @@ server {
 canonical = `https://shop.example.com${routePath}`;''',
      'lang': 'bash'},
     {'text': 'Add a check to the release pipeline that asserts, for a sample of 200 URLs, that the canonical is absolute, is not the current URL after a redirect, and returns 200 on a fetch.',
-     'code': '''for url in sample_urls(200):
-    html = fetch(url)
-    canon = parse_canonical(html)
-    assert canon.startswith("https://shop.example.com"), url
-    r = head(canon)
-    assert r.status == 200, f"{url} canonicals to {canon} which returns {r.status}"''',
+     'code': '''import re, urllib.request
+
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Googlebot"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read().decode("utf-8", "replace")
+
+def parse_canonical(html):
+    m = re.search(r'<link[^>]+rel="canonical"[^>]+href="([^"]+)"', html)
+    return m.group(1) if m else None
+
+def head_status(url):
+    req = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+SITEMAP = ["https://shop.example.com/products/tee",
+           "https://shop.example.com/products/linen-shirt"]
+
+for url in SITEMAP:                               # 200 URLs in a real run
+    canon = parse_canonical(fetch(url))
+    assert canon and canon.startswith("https://shop.example.com"), url
+    assert head_status(canon) == 200, f"{url} canonicals to {canon}, which does not return 200"''',
      'lang': 'python'},
    ],
    'final': 'One address per product returned 200 after the edge redirects, and the canonical stopped varying with the request. The duplicate cluster collapsed from 11,000 pages to 40 within three crawl cycles, and the category pages recovered their rankings in about six weeks. The lesson is that a canonical computed from the request is a canonical that disagrees with itself.'},
@@ -286,7 +330,7 @@ canonical = `https://shop.example.com${routePath}`;''',
     {'text': 'Reproduce the mismatch on one product during a sale and compare the three sources of truth: the rendered page, the JSON-LD, and the database.',
      'code': '''curl -s -A Googlebot https://shop.example.com/products/desk-lamp \\
   | grep -oE '(class="price">[^<]*|"price":"[0-9.]+")'
-# class="price">1,290   ...   "price":"1,690"     <- the markup is a snapshot''',
+# class="price">1,290"  and  "price":"1,690"   <- two snapshots, taken hours apart''',
      'lang': 'bash'},
     {'text': 'Generate the markup in the same render as the price, from the same object, and delete the cached copy that fed it.',
      'code': '''// one read, one object, both outputs
@@ -662,3 +706,171 @@ FROM perf_with_template GROUP BY template, period ORDER BY revenue DESC;''',
 INTERVIEW_KINDS = [
  "fundamentals", "debugging", "practical", "system design", "practical",
  "system design", "debugging", "debugging", "practical", "fundamentals"]
+
+PAGE["concepts"].extend([
+ {"name": "Hreflang and international targeting",
+  "body": "Hreflang tells a search engine which version of a page to serve to which language or country, and it only works as a set of mutual declarations. Every version lists every version, including itself, and each one carries the same set with the same codes. A page that points at its German sibling while the German page points at nothing is a broken annotation, and search engines ignore broken sets rather than guessing. Two rules cover most of the failures: the return links must exist, and one member of the set should be x-default, the version served when no language or country matches. Language and country are different axes: en, en-gb and en-in are three valid targets, and using en-gb for all English is a decision, not a default. Hreflang is not a ranking boost and does not replace canonical tags; the canonical of a language version is that version itself, never the English page. Annotate in the head or in the sitemap, pick one and stay consistent, and check the result in the international targeting report rather than assuming it took effect.",
+  "code": r"""<link rel="alternate" hreflang="en-in" href="https://shop.example.com/in/products/linen-shirt" />
+<link rel="alternate" hreflang="hi-in" href="https://shop.example.com/in/hi/products/linen-shirt" />
+<link rel="alternate" hreflang="en-gb" href="https://shop.example.com/uk/products/linen-shirt" />
+<link rel="alternate" hreflang="en" href="https://shop.example.com/products/linen-shirt" />
+<link rel="alternate" hreflang="x-default" href="https://shop.example.com/products/linen-shirt" />
+
+<!-- every page in the set carries all five lines, including itself -->
+<!-- and each page's canonical points at itself, not at the English version -->
+<link rel="canonical" href="https://shop.example.com/in/products/linen-shirt" />
+
+<!-- the check: fetch each URL and assert the set is identical and complete -->
+<!-- a set that is not mutual is treated as absent, not as partial -->""",
+  "lang": "html"},
+ {"name": "Hydration, streaming and what the crawler actually receives",
+  "body": "Server rendering puts the content in the first response; hydration is the client taking over that HTML and attaching behaviour. The crawler only ever sees the response, so the question that matters is what is in it. Three failures recur. Content that arrives after a client fetch, so the HTML is a shell with a spinner and the words appear a second later, if the crawler waits that long. Hydration mismatches, where the server rendered one thing and the client renders another, which React reports as an error and users see as a flicker; a mismatch usually means the server did not know something the client does, such as the cart count. And interaction-only content: text inside a canvas, a map or an infinite scroll that never appears in the DOM. The test is cheap: fetch the URL with no JavaScript and count the words, then fetch it with a rendering browser and compare. Streaming and partial prerendering change when the HTML arrives, not whether it contains the content, so they are safe for crawlers as long as the shell carries the main text.",
+  "code": r"""# what a crawler gets, without executing anything
+curl -s -A "Googlebot" https://shop.example.com/products/oak-desk \
+  | python3 -c "import sys,re; h=sys.stdin.read(); t=re.sub(r'<[^>]+>',' ',h); print('words', len(t.split())); print('has price', 'Add to cart' in h)"
+# words 412, has price True    <- the content is in the response: nothing to fix
+# words 9, has price False     <- a shell: the crawler renders a page the user never sees
+
+# the same check in CI, against a preview build
+# assert word_count("/products/oak-desk") > 150
+# assert "Add to cart" in raw_html("/products/oak-desk")
+
+# and the hydration warning that means the two sides disagree
+# Warning: Text content did not match. Server: "Cart (2)" Client: "Cart (3)"
+# fix: read the cart on the server too, or render the count only after mount""",
+  "lang": "bash"},
+ {"name": "Titles and meta descriptions",
+  "body": "The title is the one piece of on-page text that appears in every result, and it is both a ranking signal and the thing that decides whether a result is clicked. Three rules do most of the work: one unique title per page, built from the page's own subject rather than a site-wide template, and the distinguishing words first, because the tail is what gets truncated. Truncation is measured in pixels, not characters, and it changes with the query, so the practical budget is roughly 580 pixels, about 60 characters for Latin text and fewer for scripts with wider glyphs. Google rewrites titles it considers poor or mismatched, so a title that stuffs keywords gets replaced by a heading from the page. The meta description is not a ranking factor, but it is the sales copy for the click: write it per page from the same data, keep it around 150 to 160 characters, and accept that it may be replaced by a snippet from the page. Duplicates are the failure to watch: a category with 40 pages sharing one template title gives the crawler 40 pages it cannot tell apart, and the fix is the data, not the template.",
+  "code": r"""def title_for(p):
+    # the differentiator first: the tail is what gets cut
+    return f"{p['title']} - {p['colour']} - {p['brand']} | Shop"
+
+def description_for(p):
+    # one sentence with the thing a buyer is looking for, then the offer
+    return f"{p['title']} in {p['colour']}. {p['material']}. Free returns within 30 days."
+
+pages = [
+    {"title": "Linen shirt", "colour": "white", "brand": "Kora", "material": "Washed linen"},
+    {"title": "Linen shirt", "colour": "black", "brand": "Kora", "material": "Washed linen"},
+]
+titles = [title_for(p) for p in pages]
+print(titles)
+print(len(set(titles)) == len(titles))      # True: unique per variant, not one template
+print(max(len(t) for t in titles))          # 33 characters, inside the pixel budget""",
+  "lang": "python"},
+ {"name": "Backlinks and authority",
+  "body": "Links are still the closest thing search engines have to a vote, and the vote is weighted by the site that casts it: a link from a page that is itself linked to by many others counts for more, which is the idea PageRank formalises. Three properties decide a link's value: the authority of the referring page, the relevance of the topic, and the anchor text, which is the phrase the linker chose and the strongest hint about what the target is. Quantity without quality is noise, and bought links are a liability rather than an asset, because a paid link that is not marked is a violation and the usual outcome is a penalty on the buyer. What engineers can do is smaller and more durable: make the pages worth linking to, keep URLs stable so links do not rot, keep internal links pointing at the pages that matter, and make sure the content is crawlable in the first place. Audit on referring domains rather than raw link count, watch for lost links on the pages that earn traffic, and use rel=sponsored or rel=nofollow honestly on anything paid.",
+  "code": r"""# audit what you have: domains, not links
+referrals = [
+    {"domain": "designweek.example", "links": 3, "authority": 78, "lost": False},
+    {"domain": "forum.example", "links": 240, "authority": 12, "lost": False},
+    {"domain": "news.example", "links": 1, "authority": 91, "lost": True},
+]
+by_domain = {}
+for r in referrals:
+    by_domain.setdefault(r["domain"], {"links": 0, "authority": r["authority"], "lost": r["lost"]})
+    by_domain[r["domain"]]["links"] += r["links"]
+
+print("referring domains:", len(by_domain))
+print("links from weak domains:", sum(v["links"] for v in by_domain.values() if v["authority"] < 30))
+print("lost:", [d for d, v in by_domain.items() if v["lost"]])
+# 3 domains, 240 of the 244 links from one forum, one lost link from the strongest domain
+# the action is the lost link from the strong domain, not the 240 from the weak one""",
+  "lang": "python"},
+ {"name": "Content clusters and topical authority",
+  "body": "A cluster is one page that answers the head question and a set of pages that answer the questions under it, all linked to each other and to the head. The structure matters more than the word count: it tells a search engine which page is the authority for the topic and which pages support it, and it gives a reader a path. Three things go wrong. Cannibalisation, where two pages target the same query and neither ranks, which you find by grouping queries by the page that receives the impressions and looking for two pages competing for one query. Thin pages, created to fill a cluster and never earning a click, which dilute the site rather than strengthening it. And decay, where a page that used to rank loses impressions slowly and nobody notices, because nobody tracks the cluster over time. The work is measurement: impressions per cluster, pages with impressions but no clicks, and queries where the site ranks in the top 20 but has no page that owns the topic.",
+  "code": r"""from collections import defaultdict
+
+rows = [                                         # the shape the Search Console export has
+    {"page": "/blog/linen/care", "query": "how to wash linen", "impressions": "4100", "clicks": "260"},
+    {"page": "/blog/linen/wash-guide", "query": "how to wash linen", "impressions": "900", "clicks": "41"},
+    {"page": "/blog/linen/shrinkage", "query": "does linen shrink", "impressions": "2200", "clicks": "180"},
+]
+by_query = defaultdict(list)
+for r in rows:
+    by_query[r["query"]].append((r["page"], int(r["impressions"])))
+
+# cannibalisation: one query, several pages with real impressions
+for q, pages in by_query.items():
+    strong = [p for p, imp in pages if imp > 200]
+    if len(strong) > 1:
+        print("split:", q, strong)
+
+# cluster health: impressions against clicks, per cluster prefix
+cluster = defaultdict(lambda: [0, 0])
+for r in rows:
+    prefix = "/blog/linen" if r["page"].startswith("/blog/linen") else "/blog/other"
+    cluster[prefix][0] += int(r["impressions"])
+    cluster[prefix][1] += int(r["clicks"])
+for name, (imp, clk) in cluster.items():
+    print(name, imp, clk, round(100 * clk / imp, 1) if imp else 0)""",
+  "lang": "python"},
+ {"name": "SERP features and the zero-click result",
+  "body": "A result page is not ten blue links. Featured snippets, People Also Ask, image and video packs, the local pack, shopping units and AI summaries all take space above and around the organic results, and they change what a click is worth. Two consequences for measurement. A page that ranks third but sits under a snippet and a PAA block gets a fraction of the clicks its position suggests, so a CTR that looks broken by position is often a feature rather than a title problem. And a query answered in full on the results page produces impressions with almost no clicks, which is a real outcome, not a tracking bug: you cannot fix it with a better title, only by being the thing that is quoted. Targeting a feature is mostly structural: a direct answer in the first paragraph, a list or a table where the answer is a list, headings that match the question, and schema that the feature reads. Measure by segmenting queries by position and CTR, then looking at the outliers by hand, because no report tells you which feature appeared.",
+  "code": r"""from collections import defaultdict
+
+rows = [
+    {"query": "linen shirt", "position": "2.1", "impressions": "8200", "clicks": "96"},
+    {"query": "linen shirt price", "position": "1.4", "impressions": "1400", "clicks": "210"},
+    {"query": "best linen shirts india", "position": "7.8", "impressions": "3100", "clicks": "88"},
+]
+by_pos = defaultdict(lambda: [0, 0])
+for r in rows:
+    pos = int(float(r["position"]))
+    bucket = "1-3" if pos <= 3 else "4-10" if pos <= 10 else "11+"
+    by_pos[bucket][0] += int(r["impressions"])
+    by_pos[bucket][1] += int(r["clicks"])
+
+for bucket, (imp, clk) in sorted(by_pos.items()):
+    print(bucket, imp, clk, round(100 * clk / imp, 2))
+
+# a query in position 1-3 with CTR under 2% is the signal: a feature above it,
+# a rewritten title, or an intent mismatch. Pull those queries and look by hand.
+suspects = [r for r in rows if float(r["position"]) <= 3
+            and int(r["impressions"]) > 500 and int(r["clicks"]) / int(r["impressions"]) < 0.02]
+print(len(suspects), "queries to inspect")""",
+  "lang": "python"},
+ {"name": "E-E-A-T: experience, expertise, authority, trust",
+  "body": "E-E-A-T is not a score in an algorithm; it is the framework human raters use to judge quality, and the ranking systems are built to approximate it. For an engineer the useful reading is narrower: search engines look for evidence that a page was written by someone who knows the subject, that the site is who it says it is, and that the claims can be checked. That evidence is mostly structural. An author with a real page, a bio and a link to their other work. A published and updated date that means something. Sources linked, not paraphrased without attribution. Contact details, a physical address, a returns policy. Reviews that are real. The topics where it matters most are the ones where bad advice is dangerous, health, money, safety, legal, which is why a finance page needs more of this than a recipe. The failure to avoid is fake authority: an author page with no author, a medical disclaimer on an article that gives medical advice, dates that update on every deploy so every page looks fresh.",
+  "code": r"""// the page states who wrote it, when, and where the claims come from
+<article>
+  <h1>How linen shrinks, and what to do about it</h1>
+  <p class="byline">
+    By <a rel="author" href="/authors/meera-rao">Meera Rao</a>, textile technologist
+    <time datetime="2026-11-02">2 November 2026</time>
+  </p>
+  <p>Washed linen shrinks about 4% on the first wash at 40C, based on
+     <a href="https://example.org/linen-shrinkage-study">this 2019 study</a>.</p>
+</article>
+
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Article",
+ "author":{"@type":"Person","name":"Meera Rao","url":"https://shop.example.com/authors/meera-rao"},
+ "datePublished":"2026-11-02","dateModified":"2026-11-02"}
+</script>
+
+<!-- and the rules that keep it honest:
+     dateModified changes when the content changes, not on every deploy
+     the author page exists, lists their other work, and is linked from the article -->""",
+  "lang": "html"},
+ {"name": "Local SEO and the multi-location site",
+  "body": "Local search runs on a different surface: the map pack and the business profile, not only the organic list. Three inputs decide whether a location appears: relevance, which is the category and the content of the page; distance, which you cannot change; and prominence, which is reviews, links and citations. The engineering work is in the first and the third. One page per location, with the address, hours, phone and a map, generated from the same source of truth as the business profile so the two cannot disagree. Consistent name, address and phone across the site and the directories, because an inconsistency is a signal against you. LocalBusiness structured data on each location page, with the same address in the same format. Reviews that are collected and answered rather than bought. And a service-area decision: a business that serves a city without a storefront needs area pages that say something true, because twenty near-identical city pages with the name swapped is the classic doorway-page failure.",
+  "code": r"""<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"Store",
+ "name":"Kora Bandra",
+ "address":{"@type":"PostalAddress",
+   "streetAddress":"14 Waterfield Road","addressLocality":"Bandra West",
+   "addressRegion":"MH","postalCode":"400050","addressCountry":"IN"},
+ "telephone":"+91-22-4000-1234",
+ "openingHoursSpecification":[{"@type":"OpeningHoursSpecification",
+   "dayOfWeek":["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"],
+   "opens":"10:30","closes":"20:30"}],
+ "url":"https://shop.example.com/stores/bandra"}
+</script>
+
+<!-- the rules:
+     the address, phone and hours come from the same record as the business profile
+     one page per location, each with its own URL, never a query parameter
+     the same NAP string everywhere: no "Rd" on one page and "Road" on another -->""",
+  "lang": "html"}
+])
