@@ -110,6 +110,217 @@ Next check: inspect the failed-test trend during the next review
 """,
       'lang': 'text',
     },
+  {"name": "Estimation: points, capacity and a forecast with a range",
+   "body": "Story points are a relative size, useful because humans compare two things more reliably than they estimate hours. Velocity is the number of points a team finishes per Sprint, and it is a forecasting input for that team only: comparing velocity between teams measures how each team sizes, not how much they deliver. The honest forecast is arithmetic plus a range. Take the last few Sprints, take the average and the spread, add the team's known absences, and say what fits in the Sprint and what does not, with a range rather than a number. A forecast with no range is a promise somebody else will hold you to.",
+   "code": r'''VELOCITY = [21, 18, 24, 20]          # points finished, last four Sprints
+CAPACITY_DAYS = [40, 40, 38, 36]     # person-days available in those Sprints
+NEXT_SPRINT_DAYS = 32                # two people on leave
+
+avg_points = sum(VELOCITY) / len(VELOCITY)
+points_per_day = sum(VELOCITY) / sum(CAPACITY_DAYS)
+forecast = avg_points * (NEXT_SPRINT_DAYS / (sum(CAPACITY_DAYS) / len(CAPACITY_DAYS)))
+
+spread = max(VELOCITY) - min(VELOCITY)
+print("velocity %.1f points per Sprint" % avg_points)
+print("capacity %.2f points per person-day" % points_per_day)
+print("forecast %.1f points, range %.0f to %.0f" % (forecast, forecast - spread / 2, forecast + spread / 2))
+# velocity 20.8 points per Sprint
+# capacity 0.54 points per person-day
+# forecast 17.2 points, range 14 to 20''',
+   "lang": "python"},
+  {"name": "A user story, its examples and its slice",
+   "body": "A story is a placeholder for a conversation, and it earns its place when it names a user, an outcome and the evidence that the outcome happened. Write the acceptance examples first: concrete situations with inputs and expected results, in the user's language, including the awkward ones (empty, stale, unauthorised). Then slice vertically so each slice delivers something a user can do, rather than a layer of the system nobody can see. A story that cannot be demonstrated at the end of the Sprint is not a slice, it is a task list with a user's name on it.",
+   "code": r'''# Story: a returning shopper can see the current state of their latest order.
+# Acceptance examples, written before the design conversation:
+EXAMPLES = [
+    {"given": "an order in transit with a scan 3 hours ago",
+     "when": "the shopper opens the order page",
+     "then": "status is 'in transit' and the age of the last scan is shown"},
+    {"given": "an order with no scans for 5 days",
+     "when": "the shopper opens the order page",
+     "then": "status is 'in transit' and a 'no update for 5 days' note is shown"},
+    {"given": "an order belonging to another account",
+     "when": "the shopper opens its url",
+     "then": "a 404 page, and nothing about the order is revealed"},
+]
+
+for i, ex in enumerate(EXAMPLES, start=1):
+    print("E%d given %s" % (i, ex["given"]))
+    print("   when %s" % ex["when"])
+    print("   then %s" % ex["then"])
+# E1 given an order in transit with a scan 3 hours ago
+#    when the shopper opens the order page
+#    then status is 'in transit' and the age of the last scan is shown''',
+   "lang": "text"},
+  {"name": "Prioritisation you can defend: cost of delay and WSJF",
+   "body": "Ordering by who shouted loudest is not prioritisation. The cheapest defensible method is cost of delay divided by duration: write down what a month of delay costs (revenue, risk, a blocked team) and how long the item takes, and rank by the ratio. Weighted shortest job first is the same idea with the inputs made explicit (business value, time criticality, risk reduction, job size). The numbers are judgements, and that is fine, because the argument moves from opinion to the inputs. Re-score when the inputs change, and keep the scores visible so a reordering is explained rather than imposed.",
+   "code": r'''ITEMS = [
+    {"name": "order status page", "value": 8, "time_criticality": 5, "risk_reduction": 3, "size": 5},
+    {"name": "carrier retry queue", "value": 5, "time_criticality": 8, "risk_reduction": 8, "size": 3},
+    {"name": "reporting export", "value": 3, "time_criticality": 2, "risk_reduction": 1, "size": 8},
+]
+
+def wsjf(item):
+    return round((item["value"] + item["time_criticality"] + item["risk_reduction"]) / item["size"], 2)
+
+for item in sorted(ITEMS, key=wsjf, reverse=True):
+    print("%-20s wsjf %5.2f  (value %d, criticality %d, risk %d, size %d)"
+          % (item["name"], wsjf(item), item["value"], item["time_criticality"],
+             item["risk_reduction"], item["size"]))
+# carrier retry queue   wsjf  7.00  (value 5, criticality 8, risk 8, size 3)
+# order status page     wsjf  3.20  (value 8, criticality 5, risk 3, size 5)
+# reporting export      wsjf  0.75  (value 3, criticality 2, risk 1, size 8)''',
+   "lang": "python"},
+  {"name": "Flow metrics: lead time, cycle time, throughput",
+   "body": "Scrum teams forecast with velocity; flow teams forecast with Little's law, which is worth knowing because it turns three easy measurements into a prediction. Throughput is items finished per period, work in progress is items started and not finished, and cycle time is the average time an item spends from start to done. Little's law says average cycle time equals work in progress divided by throughput, so halving WIP halves the wait without anyone working faster. Lead time is the customer's version: from the request to the delivery, including the queue nobody counts. Report both, and report the age of the oldest item, because an average hides the one that is stuck.",
+   "code": r'''WIP = 12                  # items started and not finished right now
+THROUGHPUT_PER_WEEK = 6   # items finished per week, averaged over four weeks
+OLDEST_ITEM_DAYS = 21     # age of the oldest item in progress
+
+cycle_time_weeks = WIP / THROUGHPUT_PER_WEEK
+print("average cycle time %.1f weeks (%.0f working days)" % (cycle_time_weeks, cycle_time_weeks * 5))
+# average cycle time 2.0 weeks (10 working days)
+
+for new_wip in (12, 8, 6):
+    print("wip %2d -> %.1f weeks" % (new_wip, new_wip / THROUGHPUT_PER_WEEK))
+# wip 12 -> 2.0 weeks
+# wip  8 -> 1.3 weeks
+# wip  6 -> 1.0 weeks
+
+print("oldest item is %.1f times the average cycle time" % (OLDEST_ITEM_DAYS / (cycle_time_weeks * 5)))
+# oldest item is 2.1 times the average cycle time''',
+   "lang": "python"},
+  {"name": "Burn charts and what they hide",
+   "body": "A burndown plots work remaining against time, and a burnup plots work completed against a scope line. Both are honest only if the scope line moves when scope changes: a burndown that stays straight while the team absorbs three new items is a chart that rewards silence. Plot the actual remaining work each day, mark the days scope changed, and read the shape rather than the endpoint: a flat middle means blocked work, a cliff at the end means testing was compressed. A burnup with a rising scope line tells a stakeholder the truth without anyone having to say it in a meeting.",
+   "code": r'''DAYS = [0, 2, 4, 6, 8, 10]
+REMAINING = [40, 40, 34, 34, 20, 4]      # points left at the end of each day
+SCOPE = [40, 40, 46, 46, 46, 46]         # scope grew on day 4
+
+for day, left, scope in zip(DAYS, REMAINING, SCOPE):
+    done = scope - left
+    print("day %2d  scope %2d  remaining %2d  done %2d %s"
+          % (day, scope, left, done, "<- scope grew" if scope > 40 and day == 4 else ""))
+# day  0  scope 40  remaining 40  done  0
+# day  2  scope 40  remaining 40  done  0
+# day  4  scope 46  remaining 34  done 12 <- scope grew
+# day  6  scope 46  remaining 34  done 12
+# day  8  scope 46  remaining 20  done 26
+# day 10  scope 46  remaining  4  done 42
+
+flat_days = [DAYS[i] for i in range(1, len(DAYS)) if REMAINING[i] == REMAINING[i - 1]]
+print("no progress on days", flat_days, "- ask what is blocked")
+# no progress on days [2, 6] - ask what is blocked''',
+   "lang": "python"},
+  {"name": "Fixed date, fixed scope: the conversation to have",
+   "body": "When a stakeholder asks for a fixed date and a fixed scope, the only remaining variable is quality or hours, and the team pays both. Make the tradeoff explicit instead of absorbing it: hold the date and cut scope, or hold the scope and move the date, or add people and accept the ramp-up cost. Come with the numbers, which is what an estimate with a range gives you, and with the smallest slice that delivers the outcome on the date. A team that silently absorbs a fixed date and scope teaches the organisation that estimates are decorative.",
+   "code": r'''SCOPE = [("order status page", 8), ("carrier retry queue", 5), ("tracking events", 5),
+         ("reporting export", 8), ("address edit", 3)]
+SPRINT_CAPACITY = 18
+
+committed, deferred, total = [], [], 0
+for name, size in SCOPE:                  # already ordered by value
+    if total + size <= SPRINT_CAPACITY:
+        committed.append(name)
+        total += size
+    else:
+        deferred.append(name)
+
+print("committed %d of %d points: %s" % (total, sum(s for _, s in SCOPE), ", ".join(committed)))
+print("deferred: %s" % ", ".join(deferred))
+print("the date holds, the scope shrinks, and the stakeholder chooses what is deferred")
+# committed 18 of 29 points: order status page, carrier retry queue, tracking events
+# deferred: reporting export, address edit
+# the date holds, the scope shrinks, and the stakeholder chooses what is deferred''',
+   "lang": "python"},
+  {"name": "Definition of Ready is not a second Definition of Done",
+   "body": "The Definition of Done says what finished means. A Definition of Ready says what a story needs before a team can start it: an outcome, acceptance examples, a known dependency, a way to test it, and someone who can answer questions. Keep it short and treat it as a conversation aid rather than a gate, because a strict Ready column just moves the queue upstream and calls it refinement. The useful test is whether the team can name the first failing example: if nobody can, the item is not ready and starting it guarantees rework.",
+   "code": r'''READY_CHECKS = [
+    ("outcome", lambda s: bool(s.get("user")) and bool(s.get("outcome"))),
+    ("examples", lambda s: len(s.get("examples", [])) >= 2),
+    ("testable", lambda s: bool(s.get("how_we_check"))),
+    ("dependency named", lambda s: "dependency" in s),
+]
+
+def ready(story):
+    missing = [name for name, check in READY_CHECKS if not check(story)]
+    return {"ready": not missing, "missing": missing}
+
+draft = {"user": "returning shopper", "outcome": "see the latest order state", "examples": []}
+print(ready(draft))
+# {'ready': False, 'missing': ['examples', 'testable', 'dependency named']}
+
+finished = {"user": "returning shopper", "outcome": "see the latest order state",
+            "examples": ["in transit", "no scan for 5 days"],
+            "how_we_check": "acceptance examples in CI and one user test",
+            "dependency": "carrier event timestamps from the integration team"}
+print(ready(finished))
+# {'ready': True, 'missing': []}''',
+   "lang": "python"},
+  {"name": "Technical practices are part of agility",
+   "body": "Short Sprints do not produce quality on their own; they expose the lack of it faster. The practices that make small increments safe are unglamorous and non-negotiable: automated tests that run on every change, continuous integration so the main line stays releasable, refactoring as ordinary work rather than a quarterly project, small reviews, and a deploy you can reverse. A team that adopts the ceremonies and skips these ends up with a demo every two weeks and a release every quarter, which is waterfall with more meetings. Say that in an interview and you sound like someone who has shipped.",
+   "code": r'''CHECKS = [
+    ("tests run on every change", True),
+    ("main line is releasable now", False),
+    ("deploy is reversible in one step", True),
+    ("refactoring has a place in the backlog", False),
+]
+
+def health(checks):
+    passing = [name for name, ok in checks if ok]
+    failing = [name for name, ok in checks if not ok]
+    return {"passing": len(passing), "of": len(checks), "failing": failing}
+
+print(health(CHECKS))
+# {'passing': 2, 'of': 4, 'failing': ['main line is releasable now', 'refactoring has a place in the backlog']}
+
+# the two failures are the ones that make a two week Sprint undeliverable:
+# a main line that is not releasable turns every Sprint into a release project,
+# and refactoring with no backlog place becomes a rewrite nobody scheduled.''',
+   "lang": "python"},
+  {"name": "Scaling: dependencies, and why more process rarely fixes them",
+   "body": "Most scaling problems are dependency problems wearing a process costume. Before adopting a scaled framework, count the dependencies that cross team boundaries and make the interfaces explicit: who owns the contract, when it changes, and how a team can work without waiting. Where a dependency is unavoidable, agree the contract early, stub the other side, and test against the stub. Scrum of Scrums and similar forums help when they resolve a dependency in the meeting; they hurt when they become a second status report that no one acts on.",
+   "code": r'''DEPENDENCIES = [
+    {"from": "orders", "to": "carrier-integration", "contract": "event timestamp", "blocking": True},
+    {"from": "orders", "to": "billing", "contract": "order total event", "blocking": False},
+    {"from": "reporting", "to": "orders", "contract": "read model schema", "blocking": True},
+]
+
+def plan(deps):
+    blocking = [d for d in deps if d["blocking"]]
+    return {
+        "blocking": ["%s -> %s (%s)" % (d["from"], d["to"], d["contract"]) for d in blocking],
+        "agree_first": sorted({d["contract"] for d in blocking}),
+        "stub_available": ["%s stub" % d["to"] for d in blocking],
+    }
+
+for key, value in plan(DEPENDENCIES).items():
+    print(key, ":", value)
+# blocking : ['orders -> carrier-integration (event timestamp)', 'reporting -> orders (read model schema)']
+# agree_first : ['event timestamp', 'read model schema']
+# stub_available : ['carrier-integration stub', 'orders stub']''',
+   "lang": "python"},
+  {"name": "Retrospective actions that change something",
+   "body": "A retrospective that ends with a list of intentions changes nothing, because intentions have no owner and no check. End with one or two changes, each with a name against it, a date, and the evidence that would show it worked, and review those at the start of the next retrospective before generating new ones. Rotate the format when the team stops saying anything true. If the same item appears three retros in a row, it is not a team problem, it is an organisational one: escalate it with the evidence rather than writing it down a fourth time.",
+   "code": r'''ACTIONS = [
+    {"action": "cap WIP at 3 per person", "owner": "priya", "due": "2026-01-09",
+     "evidence": "cycle time under 10 working days for two Sprints", "status": "open"},
+    {"action": "add the carrier stub to CI", "owner": "sam", "due": "2026-01-06",
+     "evidence": "orders build no longer needs the integration environment", "status": "done"},
+]
+
+def review(actions):
+    done = [a for a in actions if a["status"] == "done"]
+    return {"open": len(actions) - len(done), "done": len(done),
+            "without_owner": [a["action"] for a in actions if not a["owner"]],
+            "without_evidence": [a["action"] for a in actions if not a["evidence"]]}
+
+print(review(ACTIONS))
+# {'open': 1, 'done': 1, 'without_owner': [], 'without_evidence': []}
+print(review(ACTIONS + [{"action": "communicate better", "owner": "", "due": "",
+                         "evidence": "", "status": "open"}]))
+# {'open': 2, 'done': 1, 'without_owner': ['communicate better'],
+#  'without_evidence': ['communicate better']}''',
+   "lang": "python"},
   ],
   'worked': [
     {
@@ -300,6 +511,18 @@ Which risk must be reduced first?
       'q': 'What do you do when urgent work arrives mid-Sprint?',
       'a': 'First clarify urgency and impact with the Product Owner. Protect the Sprint Goal, make the tradeoff visible, and adapt the Sprint Backlog with the Developers. If the goal becomes obsolete, the Product Owner can cancel the Sprint. Do not quietly add scope and hide the changed forecast.',
     },
+  {"q": "Why are story points relative, and why can you not compare velocity between two teams?",
+   "a": "Points compare size within one team's own scale, and velocity is the count that team finishes per Sprint. Two teams size differently, so their velocities measure their sizing habits, not their output. Forecast with the team's own history plus a range that reflects its spread."},
+  {"q": "How do you forecast a Sprint honestly?",
+   "a": "Take the last few Sprints' finished points, adjust for capacity (leave, support duty, holidays), and give a range rather than a single number. Say what does not fit. A forecast with no range becomes a promise the team did not make."},
+  {"q": "What do lead time and cycle time measure, and how does Little's law help?",
+   "a": "Lead time runs from the request to delivery and includes the queue; cycle time runs from start to done. Little's law says average cycle time equals work in progress divided by throughput, so limiting WIP shortens the wait without anyone working faster. Also report the age of the oldest item, because averages hide the stuck one."},
+  {"q": "A stakeholder wants a fixed date and a fixed scope. What do you say?",
+   "a": "That only quality and hours are left to move, and the team pays both. Offer the choice explicitly: hold the date and cut scope, or hold scope and move the date, or add people and accept ramp-up. Bring the range from the estimate and the smallest slice that delivers the outcome on the date."},
+  {"q": "What is the difference between Definition of Ready and Definition of Done?",
+   "a": "Done describes the quality state an increment must reach. Ready describes what a story needs before the team can start: an outcome, acceptance examples, a way to test it, and dependencies named. Keep Ready short and conversational, because a strict gate just moves the queue upstream."},
+  {"q": "How do you keep retrospective actions from evaporating?",
+   "a": "One or two changes with an owner, a date and the evidence that would show it worked, reviewed at the start of the next retrospective before new items are generated. An item that appears three times is organisational, so escalate it with the evidence instead of writing it down again."},
   ],
   'practice': [
     {
