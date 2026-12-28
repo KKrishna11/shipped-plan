@@ -1,568 +1,735 @@
 # -*- coding: utf-8 -*-
 """Deep page: Datadog."""
 
-from diagrams import chain, steps
-
 PAGE = {
- "title": "Datadog",
- "standfirst": "Datadog is an agent on your hosts, a set of products on top of the data it collects, and a bill that grows with the number of things you decide to send. Most of the engineering judgement is about that third part: what is worth paying to keep, and what is noise you will be charged for forever.",
- "what": {
-  "plain": "The Datadog agent runs on a host or as a DaemonSet, collects system metrics, and forwards logs and traces from the applications it is configured for. Everything lands in a hosted platform where metrics, logs, traces and real user data share a tagging scheme, so a service tag scopes a dashboard, a monitor and a trace search the same way. Monitors evaluate queries and route notifications. Dashboards are saved queries. The products are separate SKUs, which is why the design question is not only what to collect but what to keep at full resolution.",
-  "picture": "An incident starts on one endpoint. The on call engineer filters by service and version, sees the error rate rise on a dashboard, opens a trace from the slowest span, reads the log line attached to that span, and finds a null value from an upstream call. No SSH, no grep across hosts, no guessing which of forty servers it happened on. That path works because someone put the same tags on metrics, logs and traces, which is the single most valuable decision in a Datadog setup and the one most often left to default.",
-  "aside": "The mental model: Datadog is a tagging system with products on top. Tags are how you find things, how you scope alerts, and how the bill is calculated. Get the tag schema right and everything else is configuration. Get it wrong and you have expensive data you cannot slice.",
- },
- "why": {
-  "problem": "A team running a hosted platform has hosts, containers, a managed database, a CDN, and a browser client, and the numbers about all of them live in different places with different retention and different query languages. Answering one question used to mean correlating by hand. Datadog's proposition is one agent, one tag scheme, and one place to ask, with the correlation between a metric, a log line and a trace built in. It is bought rather than built because that correlation is a lot of work and nobody wants to own it.",
-  "before": "Before hosted observability, the same job was a metrics server someone maintained, a log cluster someone else maintained, and a trace system nobody had got round to. Each was individually reasonable and collectively unusable during an incident, because the identifiers did not match and the time ranges did not line up. The hosted version removes the maintenance and charges for the data, which moves the engineering problem from operating the systems to deciding what is worth sending.",
-  "aside": "In an interview, the questions are about cost and about tag design. Anyone can install the agent. The person who can explain why a request id tag is expensive, or how they cut a bill by forty percent without losing signal, has actually run it.",
- },
- "concepts": [
-  {"name": "What Datadog is: an agent, a platform, and a bill",
-   "body": "The agent is the part that runs in your infrastructure: it collects system metrics every fifteen seconds, can tail logs, and can receive traces and custom metrics from your application. The platform is the part that stores, indexes and correlates what the agent sends, and it is sold as separate products with separate meters: infrastructure hosts, custom metrics, log ingestion, log indexing, trace spans, real user sessions. That structure explains the behaviour that surprises people. Turning on a feature in the agent is free; sending more data is not. And the number that moves the invoice is usually not volume in gigabytes, it is cardinality: how many distinct combinations of tags you created.",
-   "code": r'''# datadog.yaml: the agent's own configuration
-api_key: ${DD_API_KEY}
-site: datadoghq.com
-logs_enabled: true
-apm_config:
-  enabled: true
-  env: production
+    'title': 'Datadog',
+    'standfirst': 'Datadog is an agent on your hosts, a set of products on top of the data it collects, and a bill that grows with the number of things you decide to send. Most of the engineering judgement is about that third part: what is worth paying to keep, and what is noise you will be charged for forever.',
+    'what': {
+     'plain': 'The Datadog agent runs on a host or as a DaemonSet, collects system metrics, and forwards logs and traces from the applications it is configured for. Everything lands in a hosted platform where metrics, logs, traces and real user data share a tagging scheme, so a service tag scopes a dashboard, a monitor and a trace search the same way. Monitors evaluate queries and route notifications. Dashboards are saved queries. The products are separate SKUs, which is why the design question is not only what to collect but what to keep at full resolution.',
+     'picture': 'An incident starts on one endpoint. The on call engineer filters by service and version, sees the error rate rise on a dashboard, opens a trace from the slowest span, reads the log line attached to that span, and finds a null value from an upstream call. No SSH, no grep across hosts, no guessing which of forty servers it happened on. That path works because someone put the same tags on metrics, logs and traces, which is the single most valuable decision in a Datadog setup and the one most often left to default.',
+     'aside': 'The mental model: Datadog is a tagging system with products on top. Tags are how you find things, how you scope alerts, and how the bill is calculated. Get the tag schema right and everything else is configuration. Get it wrong and you have expensive data you cannot slice.',
+    },
+    'why': {
+     'problem': "A team running a hosted platform has hosts, containers, a managed database, a CDN, and a browser client, and the numbers about all of them live in different places with different retention and different query languages. Answering one question used to mean correlating by hand. Datadog's proposition is one agent, one tag scheme, and one place to ask, with the correlation between a metric, a log line and a trace built in. It is bought rather than built because that correlation is a lot of work and nobody wants to own it.",
+     'before': 'Before hosted observability, the same job was a metrics server someone maintained, a log cluster someone else maintained, and a trace system nobody had got round to. Each was individually reasonable and collectively unusable during an incident, because the identifiers did not match and the time ranges did not line up. The hosted version removes the maintenance and charges for the data, which moves the engineering problem from operating the systems to deciding what is worth sending.',
+     'aside': 'In an interview, the questions are about cost and about tag design. Anyone can install the agent. The person who can explain why a request id tag is expensive, or how they cut a bill by forty percent without losing signal, has actually run it.',
+    },
+    'concepts': [
+     {
+      'name': 'What Datadog is: an agent, a platform, and a bill',
+      'body': 'Datadog is three things that fail in different ways. An agent runs on every host and container, collects metrics, tails logs and receives traces, and is the piece that is actually yours to operate. A platform of hosted services sits behind it: metrics, APM, logs, RUM, synthetics, security, each with its own ingestion path and its own price. And a bill that grows with three multipliers, hosts, custom metrics and log volume, which is why a tagging mistake can cost more than a feature. The consequence is that every question about Datadog is really two questions: what is the agent sending, and what is the platform charging for it. A metric you cannot tag is a metric you cannot filter, and an untagged custom metric with a request id in a tag is the single most expensive line item most teams create by accident. Start with the agent configuration and the tag schema, because everything downstream inherits both.',
+      'code': '''# datadog.yaml: the agent is the only part you run, so it is the part to review
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: datadog-agent
+data:
+  datadog.yaml: |
+    site: datadoghq.eu
+    tags:
+      - env:production
+      - team:platform
+    logs_enabled: true
+    apm_config:
+      enabled: true
+      max_traces_per_second: 50        # a cap, not a hope
+    dogstatsd_port: 8125
+    container_collect_all: true
+    process_config:
+      process_collection:
+        enabled: true
 
-# and the part that decides the bill: what gets sent, and with how many tags
-# every distinct tag combination on a custom metric is a billed custom metric''',
-   "lang": "yaml"},
-  {"name": "The agent and host metrics: what you get before writing code",
-   "body": "Installing the agent gives you the host metrics for free in engineering terms: CPU, memory, disk, network, load, plus process and container metrics if the checks are enabled. That covers the saturation questions and almost none of the business questions. The agent's integration list is the next layer: Postgres, Redis, Kafka, nginx and hundreds more, each with a check that reads the thing's own statistics and reports them with consistent names. The decision is which integrations to enable per host, because an enabled integration with a bad tag set is how a bill doubles without a change in traffic.",
-   "code": r'''# an integration check, with the tags that make the data findable later
+# what the agent is actually sending, and under which tags
+#   datadog-agent status
+#   datadog-agent configcheck
+#   datadog-agent tagger-list''',
+      'lang': 'yaml',
+     },
+     {
+      'name': 'The agent and host metrics: what you get before writing code',
+      'body': "Before a line of instrumentation, the agent gives you system metrics and, with the right integrations, the runtime metrics of everything it can see: CPU, memory, disk, network, container restarts, the Postgres connections, the JVM heap, the nginx upstream latency. That baseline answers a large share of production questions, and the reason teams miss it is that they go straight to custom metrics and then discover the host was out of disk. Two details decide whether the baseline is usable. The agent's own tags become the dimensions everything is filtered by, so `env`, `service` and `team` have to be applied consistently at the agent, the integration and the application, or the data cannot be joined. And the collection interval and history: a metric is aggregated at the agent, so a spike shorter than the interval is averaged away, which is why the same incident can look calm in Datadog and obvious in a local log. Check what the agent reports before adding a single custom metric.",
+      'code': '''# a Postgres integration check, with the tags that make the data findable later
 init_config:
 
 instances:
   - host: localhost
     port: 5432
     username: datadog
+    dbname: app
     tags:
       - env:production
       - service:checkout-db
       - team:payments
 
-# the tags above are the difference between a metric you can scope
-# and a metric you can only look at in aggregate''',
-   "lang": "yaml"},
-  {"name": "Monitors and alerts: the configuration is the product",
-   "body": "A monitor is a query, an evaluation window, a threshold and a notification target, and the useful ones are the ones written as code and reviewed. A metric monitor evaluates a query over a window; a log monitor counts or measures matching logs; an APM monitor watches error rates or latency for a service. The design rules are the same as any alerting system and matter more here because monitors are cheap to create and therefore accumulate: alert on the symptom a user experiences, use a window long enough to survive a blip, set the notification to include the runbook and the query, and delete a monitor that has never been acted on. A hundred monitors nobody trusts is a worse outcome than ten that page.",
-   "code": r'''resource "datadog_monitor" "checkout_errors" {
-  name    = "Checkout error ratio high"
-  type    = "metric alert"
-  query   = "sum(last_10m):sum:trace.http.request.errors{service:checkout,env:production}.as_count() / sum:trace.http.request.hits{service:checkout,env:production}.as_count() > 0.02"
-  message = <<EOT
-Error ratio above 2% for 10 minutes.
-Runbook: https://wiki.example.com/runbooks/checkout
-@slack-payments-oncall
-EOT
-  tags    = ["service:checkout", "team:payments"]
-}''',
-   "lang": "hcl"},
-  {"name": "APM: traces, spans, and sampling decisions",
-   "body": "APM instruments a request as a trace: a tree of spans, one per operation, with timing and metadata. The value is that a slow request becomes a picture of where the time went rather than a number, and the cost is that traces are the largest data volume in most accounts, so every APM setup makes a sampling decision. Head based sampling decides at the start of a trace and keeps a fixed percentage, which is cheap and can miss the rare slow request. Retention filters and ingestion controls decide what is kept after that. The practical configuration is a modest head sample for the general picture plus keeping all errors and all slow traces, which is what the platform's controls exist for.",
-   "code": r'''# a span, with the tags that make a trace findable
-from ddtrace import tracer
+# what the agent turns that into, before any application code exists:
+#   postgresql.connections{env:production,service:checkout-db}
+#   postgresql.max_connections{env:production,service:checkout-db}
+#   postgresql.percent_usage_connections{env:production,service:checkout-db}
+#   postgresql.replication_delay{env:production,service:checkout-db}
+#
+# and the host baseline it always reports:
+#   system.cpu.user, system.mem.used, system.disk.in_use, system.load.1
+#
+# the collection interval is what smooths a spike away: a 20-second CPU burst is
+# invisible in a 60-second aggregate, which is why the incident can look calm here.''',
+      'lang': 'yaml',
+     },
+     {
+      'name': 'Monitors and alerts: the configuration is the product',
+      'body': "A Datadog monitor is a query, a threshold, an evaluation window and a notification, and the last two decide whether anyone trusts it. The evaluation window is the anti-flap: a monitor that fires on a single 10-second spike is a monitor someone mutes within a week, so a metric monitor averages or sums over a window and requires the condition to hold. The notification is the routing: `{{#is_alert}}`, the priority, the tags that decide which team gets it, and a runbook link, because an alert without a next step is a page that ends in a search. Two more settings matter in practice. `require_full_window` and `no_data_timeframe` decide what happens when the data stops, which is often the incident. And the monitor's tags should mirror the service tags, so a monitor can be muted by service during a deploy rather than one by one. The test of a monitor is not that it fires; it is that the person who receives it knows what to do and that nothing else is firing at the same time.",
+      'code': r'''{
+  "name": "[checkout] error rate above 2% for 10m",
+  "type": "metric alert",
+  "query": "sum(last_10m):sum:http.requests{service:checkout,env:production,status:5xx}.as_count() / sum:http.requests{service:checkout,env:production}.as_count() > 0.02",
+  "message": "Checkout is failing more than 2% of requests.\n\nRunbook: https://runbooks.example.com/checkout-errors\nDashboard: https://app.datadoghq.eu/dashboard/abc-checkout\n@slack-checkout-alerts @pagerduty-checkout",
+  "tags": ["service:checkout", "env:production", "team:payments"],
+  "options": {
+    "thresholds": {"critical": 0.02, "warning": 0.01},
+    "notify_no_data": true,
+    "no_data_timeframe": 10,
+    "renotify_interval": 30,
+    "evaluation_delay": 60,
+    "include_tags": true
+  },
+  "priority": 1
+}
 
-with tracer.trace("checkout.charge", service="checkout", resource="POST /charge") as span:
-    span.set_tag("customer.tier", tier)        # bounded values only
-    span.set_tag("payment.method", method)
-    result = charge(card)
+# notify_no_data with a 10 minute window is the setting people forget: an exporter
+# that dies stops reporting, and a monitor that only fires on a value stays green.''',
+      'lang': 'json',
+     },
+     {
+      'name': 'APM: traces, spans, and sampling decisions',
+      'body': 'APM turns a request into a trace: a tree of spans, each with a service, a resource, a duration and a status, and the trace view is the fastest way to answer "where did the time go". The decisions that matter are made before you look at a single trace. What is a span: an HTTP handler, a database call, a cache call, an outbound request, and the useful granularity is the one that maps to something you would optimise. What is sampled: head-based sampling decides at the start of the trace, which is cheap and gives you a consistent picture but drops the rare slow trace; tail-based keeps the interesting ones and costs more to run. And what is tagged: `service`, `resource`, `env`, `version`, because without `version` you cannot answer "did the deploy cause this", which is the first question every time. The default agent sampling of a few traces per second per service is fine for a demo and useless for a p99 investigation, so the sampling policy is a deliberate setting, not a default.',
+      'code': '''# the SDK configuration that decides what a trace is worth
+import os
 
-# the sampling decision, made in the agent config
-# apm_config:
-#   env: production
-#   # and in the app: DD_TRACE_SAMPLE_RATE=0.1
-#   # plus retention filters that keep all errors and all slow traces''',
-   "lang": "python"},
-  {"name": "Logs: collection, parsing and the cost of everything",
-   "body": "The agent can tail files and containers and forward the lines, and the platform parses them into attributes so they can be searched and used in monitors. The bill has two meters that surprise people: ingestion, which is what arrives, and indexing, which is what is searchable at full fidelity. Everything ingested is billed, so the first decision is what not to send, and the second is what to index versus what to keep in a cheaper archive for compliance. Structured logs help more than any parser: a JSON line with a service, a level and a trace id is searchable immediately, while a free text line needs a parsing rule that will be wrong for the first three formats. And a log line containing a request body containing a card number is a compliance incident, which is why the exclusion filters are a security control and not a cost control.",
-   "code": r'''# a structured log line, which needs no parsing rule
-{"ts":"2026-12-20T09:12:04Z","level":"error","service":"checkout",
- "trace_id":"4bf92f3577b34da6","msg":"charge declined","code":"insufficient_funds"}
+os.environ["DD_SERVICE"] = "checkout"
+os.environ["DD_ENV"] = "production"
+os.environ["DD_VERSION"] = os.environ.get("GIT_SHA", "dev")
+os.environ["DD_TRACE_SAMPLE_RATE"] = "0.1"          # head-based: 10% of traces
+os.environ["DD_TRACE_ANALYTICS_ENABLED"] = "false"  # per-span, not globally
 
-# the agent's log collection, with a tag that makes it scopeable
+from ddtrace import tracer, patch_all
+patch_all()
+
+def reserve(order_id):
+    return {"order_id": order_id, "reserved": True}                                          # psycopg, redis, requests, flask
+
+with tracer.trace("checkout.reserve_stock", service="checkout") as span:
+    span.set_tag("order.id", 4471)
+    span.set_tag("warehouse", "wh-2")
+    stock = reserve(4471)                            # the span shows its duration
+
+# and the trace-level view: version is what makes "did the deploy do it" answerable
+#   service:checkout env:production version:8f2c1a9
+#
+# the agent's default of a few traces per second per service is a demo setting:
+# raise it for the services you page on, and keep the rest sampled low.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Logs: collection, parsing and the cost of everything',
+      'body': 'Logs are the most expensive signal per gigabyte and the easiest to send by accident, so the pipeline is a design decision. Collection happens at the agent, from files or from the container runtime, filtered by a rule that names the sources you actually want. Parsing turns a line into attributes, which is what makes it searchable: an unparsed log is a string you can grep, a parsed log is data you can facet, group and alert on. The cost levers are all before the platform: exclude health checks and debug lines at the agent, sample the high-volume info logs, keep the expensive attributes out of the index and in a lower-tier archive, and set retention per index rather than globally. The mistake that shows up on the invoice is a debug log line that prints a full request body, sent from every pod, indexed for thirty days. The other is the reverse: an error log nobody can find because it was never tagged with the service, so the first thing to fix is the tag, not the search.',
+      'code': r'''# the agent's log pipeline: collect only what you will use, then parse it
 logs:
   - type: file
-    path: /var/log/checkout/*.log
+    path: /var/log/app/*.log
     service: checkout
     source: python
     tags: [env:production, team:payments]
+    log_processing_rules:
+      - type: exclude_at_match
+        name: drop_health_checks
+        pattern: '"GET /healthz HTTP/1.1" 200'
+      - type: exclude_at_match
+        name: drop_debug
+        pattern: 'level=debug'
 
-# and the exclusion that keeps a bill and a compliance officer calm
-# (configured in the platform, not the agent)
-# exclude: @http.url_details.path:/health   and   *card_number*''',
-   "lang": "yaml"},
-  {"name": "Dashboards and the metric namespace: tags instead of labels",
-   "body": "Datadog has no label per series in the Prometheus sense; it has tags, and a metric is queried by aggregating across tags. That changes the design conversation. A metric with a bounded tag set is cheap and flexible, and a tag whose values are unbounded is both expensive and slow, exactly as with labels, except that the bill arrives as a line item called custom metrics. The tag schema is the thing to get right early: env, service, version, team, region, and nothing that identifies a user or a request. Dashboards then become saved queries over that schema, which is why a dashboard built on a good tag set survives a rewrite of the underlying metrics and one built on metric names does not.",
-   "code": r'''# a dashboard query: aggregate, then filter by tags
-avg:system.cpu.user{env:production,service:checkout} by {host}
-sum:checkout.orders{env:production} by {channel}.as_count()
+  - type: docker
+    source: nginx
+    service: edge
+    processing_rules:
+      - type: mask_sequences
+        name: hide_tokens
+        replace_placeholder: "[redacted]"
+        pattern: 'Authorization: Bearer \S+'
 
-# the tag schema, decided once and written down
-# env, service, version, team, region   <- bounded, useful, cheap
-# user_id, request_id, card_last4       <- never on a metric
+# then a pipeline in the platform turns the line into attributes, which is what
+# makes it facetable: a grok parser for timestamp, level, request_id, and the rest
+# left as a searchable message rather than as an indexed field.''',
+      'lang': 'yaml',
+     },
+     {
+      'name': 'Dashboards and the metric namespace: tags instead of labels',
+      'body': "Datadog's metric model is a name plus a set of tags, and the tag is the dimension: `service:checkout`, `env:production`, `pod:checkout-7f9c`. That is different from Prometheus labels in one important way, which is that cardinality is billed and controlled at ingestion rather than at query time. So the design rule is: tags describe the thing that owns the metric, not the request that produced it. A tag with a user id, a request id, a session or a full URL path turns one metric into a million, and the bill follows. What to do instead: keep high-cardinality values in traces or logs, where the cost model expects them, and keep metric tags to a bounded set you can enumerate: service, env, version, region, endpoint route template, status class. On the dashboard side, the same tags become template variables, so one dashboard serves every service, and the panels filter by tag rather than by a hand-built query per service.",
+      'code': '''# the metric, tagged the way the platform can afford
+from datadog import statsd
 
-# and the check on what you created
-# Metrics summary, grouped by metric name: distinct tag combinations per metric''',
-   "lang": "yaml"},
-  {"name": "RUM, synthetics and the rest of the platform",
-   "body": "The platform keeps expanding, and the parts that matter are the ones that close a loop metrics cannot. Real user monitoring reports what the browser actually experienced: load time, errors, and the API calls behind a slow page, tagged so a frontend problem can be traced to the service that caused it. Synthetic tests run a scripted journey from locations you choose, which catches the case where every service is healthy and the login page is broken. Both are billed separately and both produce data with a different cardinality profile, so they are enabled deliberately. The rest of the catalogue, from cloud security to cost management, follows the same pattern: useful if you have the problem, expensive if you turn it on to see what it does.",
-   "code": r'''# a synthetic test as code: a browser journey, from three locations
-resource "datadog_synthetics_test" "checkout_journey" {
-  name      = "checkout journey"
-  type      = "browser"
-  locations = ["aws:ap-south-1", "aws:eu-west-1", "aws:us-east-1"]
-  status    = "live"
-  message   = "Checkout journey failed from multiple locations. @slack-payments-oncall"
-  browser_step {
-    name = "add to cart and pay"
-    type = "assertElementContent"
-    params { element = "body"; value = "Order confirmed" }
+def record_request(route, status, seconds, service="checkout", env="production"):
+    tags = [
+        "service:%s" % service,
+        "env:%s" % env,
+        "route:%s" % route,          # a route template: /orders/{id}, never /orders/4471
+        "status_class:%dxx" % (status // 100),
+    ]
+    statsd.increment("http.requests", tags=tags)
+    statsd.histogram("http.request.duration", seconds, tags=tags)
+
+# the same data as a dashboard variable and a panel query
+#   $service = tag_values(service)      # bounded: a dozen values
+#   sum:http.requests{service:$service, env:$env, status_class:5xx}.as_count()
+#   sum:http.requests{service:$service, env:$env}.as_count()
+#
+# what not to do, and what it costs:
+#   tags=["request_id:%s" % req.id]     # one series per request, billed per series''',
+      'lang': 'python',
+     },
+     {
+      'name': 'RUM, synthetics and the rest of the platform',
+      'body': 'Beyond the server, the platform has three products that answer questions the agent cannot. Real user monitoring instruments the browser or the app: page load, route changes, fetch timings, JavaScript errors, tied to the same `service` and `env` tags as the back end, which is what lets you go from a slow API trace to the screen that felt slow. Synthetics runs your own scripted journeys from locations you choose, which is the only signal that catches a DNS or TLS problem that looks healthy from inside the VPC, and it doubles as an uptime check with an assertion rather than a ping. And the long tail, profiling, database monitoring, security, network monitoring, each of which is a separate product with a separate price. The discipline is the same for all of them: turn one on because it answers a question you already have, tag it consistently with the rest, and put its data on the same dashboard as the symptom, or it becomes another pane nobody opens.',
+      'code': '''// RUM in the browser, with the tags that join it to the back end
+import { datadogRum } from "@datadog/browser-rum";
+
+datadogRum.init({
+  applicationId: "8f2c1a9e-0000-0000-0000-000000000000",
+  clientToken: "pub0000000000000000000000000000",
+  site: "datadoghq.eu",
+  service: "checkout-web",
+  env: "production",
+  version: "8f2c1a9",
+  sessionSampleRate: 20,          // percent of sessions
+  sessionReplaySampleRate: 5,     // replay is the expensive part
+  trackResources: true,
+  trackUserInteractions: true,
+});
+
+// a synthetic that asserts, not just that the host answers
+//   type: browser
+//   request:
+//     method: GET
+//     url: https://shop.example.com/checkout
+//   assertions:
+//     - type: javascript
+//       operator: contains
+//       target: document.body.innerText
+//       value: "Place order"
+//   locations: ["eu-west-1", "ap-south-1"]
+//   tick_every: 300''',
+      'lang': 'js',
+     },
+     {
+      'name': 'Cost control: custom metrics, cardinality and the invoice',
+      'body': "Datadog bills on hosts, custom metrics and log volume, and the three have different failure modes. Hosts are mostly a matter of not monitoring what nobody looks at. Log volume is controlled at the agent, by exclusion rules and by sending verbose logs to an archive rather than an index. Custom metrics are the dangerous one, because the unit is the series, and a series is a metric name times the distinct combination of its tag values. One tag with an unbounded value multiplies a metric by the number of values it takes, and nothing warns you until the invoice. The controls that work: a naming and tag schema reviewed like an API, a check in CI that fails when a new tag key is introduced without being in the allow-list, `datadog-agent status` reviewed for metric counts, and the platform's own metric-volume page read monthly by the person who owns the bill. Also: metrics without limits and aggregation settings exist, but they are a cleanup, not a substitute for not sending the cardinality.",
+      'code': '''# CI check: a new tag key on a custom metric has to be deliberate
+ALLOWED_TAG_KEYS = {
+    "service", "env", "version", "region", "route", "status_class", "team",
+}
+
+def check_tags(tags):
+    problems = []
+    for tag in tags:
+        key = tag.split(":", 1)[0]
+        if key not in ALLOWED_TAG_KEYS:
+            problems.append("unexpected tag key: %s" % key)
+    return problems
+
+def emit(statsd, name, value, tags):
+    problems = check_tags(tags)
+    if problems:
+        raise ValueError("refusing to emit %s: %s" % (name, ", ".join(problems)))
+    statsd.gauge(name, value, tags=tags)
+
+# the three levers, in order of effect:
+#   1. do not emit a metric whose tags are unbounded (request id, user id, raw path)
+#   2. exclude health checks and debug logs at the agent, not in the platform
+#   3. set retention per index, and archive rather than index the long tail
+#
+# and read the metric volume page monthly: datadog-agent status shows the series
+# count per metric before the invoice does.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'Anomaly, outlier and forecast monitors',
+      'body': "A threshold monitor needs a number you can write down, which fails for anything with a daily or weekly shape: traffic at 3am is not traffic at 3pm, and a static threshold either pages every night or misses the real drop. Datadog's answer is three monitor types that learn the shape. An anomaly monitor fits a seasonal model to the metric's history and alerts when the current value falls outside the expected band, with a direction and a deviation width you choose. An outlier monitor compares each group, such as each pod or each region, against its peers at the same moment, which is how you catch one bad instance among twenty healthy ones. A forecast monitor projects the series forward and alerts when it will cross a threshold before it does, which is for capacity rather than for incidents. All three are harder to trust than a threshold: they need enough history, they need to be tuned against a known incident, and a wide band is a monitor that never fires. Use them where the shape is real, and keep a plain threshold for the things that genuinely have a fixed limit.",
+      'code': r'''{
+  "name": "[checkout] request volume anomaly",
+  "type": "query alert",
+  "query": "avg(last_4h):anomalies(sum:http.requests{service:checkout}.as_count(), 'basic', 3, direction='below', alert_window='last_15m', interval=60, count=3, seasonality='daily') >= 1",
+  "message": "Checkout traffic is below the expected band. Check the load balancer and DNS first.",
+  "tags": ["service:checkout", "env:production"],
+  "options": {
+    "thresholds": {"critical": 1},
+    "threshold_windows": {"trigger_window": "last_15m", "recovery_window": "last_15m"},
+    "notify_no_data": true,
+    "no_data_timeframe": 15
   }
-}''',
-   "lang": "hcl"},
-  {"name": "Cost control: custom metrics, cardinality and the invoice",
-   "body": "Three meters dominate most bills, and each has a different fix. Custom metrics are billed by the number of distinct metric and tag combinations, so the fix is fewer tags and fewer metrics, not less traffic. Logs are billed on ingestion and on indexing, so the fix is exclusion filters and a cheaper archive tier. APM is billed on indexed spans, so the fix is sampling and retention filters. None of those fixes loses signal if they are done with a question in mind: you keep every error and every slow trace, and drop the successful request that tells you nothing. The process that works is monthly: look at the top metrics by cardinality, the top log sources by volume, and delete what nobody queried.",
-   "code": r'''# the three queries that find the bill
-# 1. custom metrics by cardinality: the metric with 40k tag combinations
-#    Metrics summary, sort by distinct combinations
-# 2. log volume by service: the service logging every request body
-#    Logs, group by service, sum of bytes
-# 3. indexed spans by service and resource
-#    APM, retention filters, spans indexed per service
+}
 
-# the fix, in order of impact
-# drop a high cardinality tag      -> often 30-50 percent of custom metrics
-# exclude health check logs        -> often the largest single log source
-# sample successful traces at 10%  -> keeps the picture, drops the volume''',
-   "lang": "bash"},
- ],
- "worked": [
-  {"title": "The bill that doubled with no change in traffic",
-   "problem": "A company's Datadog bill goes from 9,000 to 17,500 dollars a month. Traffic is flat, hosts are flat, and nobody has enabled a new product. Finance asks for an explanation by Friday.",
-   "steps": [
-    {"text": "Break the invoice down by meter, because the total tells you nothing actionable.",
-     "code": r'''# invoice lines: infra hosts flat, log ingestion +8%, custom metrics +340%
+# direction='below' with a daily seasonality is the useful shape for a drop:
+# the same query with direction='above' fires on a traffic spike, which is usually
+# a marketing event rather than an incident.
+# outlier: "avg(last_5m):outliers(avg:system.cpu.user{service:checkout} by {pod}, 'dbscan', 3, 1) > 0"
+# forecast: "max(next_1w):forecast(sum:disk.used{service:db}, 'linear', 1) > 900000000000\"''',
+      'lang': 'json',
+     },
+     {
+      'name': 'Composite monitors and alert fatigue',
+      'body': 'One alert per condition is how a single outage becomes forty pages, and the fix is a composite: a monitor of monitors, where the alert fires only when several conditions are true at once. The pattern that pays for itself is the dependency guard, where a service alert only fires if its dependency is not already down, so the team that owns the database is paged once rather than every team above it. The other pattern is severity: one composite for a page and one for a ticket, from the same underlying monitors, with the difference being the window and the combination. Three rules keep composites usable. Keep the tree shallow, because a composite of composites is a debugging exercise during an incident. Name it after the symptom rather than the query, because it is what a human reads at 3am. And test it, by forcing one of the underlying monitors into alert and confirming the composite fires, because a composite with a wrong boolean is a silent hole in the coverage.',
+      'code': '''{
+  "name": "[checkout] failing while its dependencies are healthy",
+  "type": "composite",
+  "query": "60123456 && !60123457 && !60123458",
+  "message": "Checkout is failing and neither the database nor the payment provider is alerting, so this is ours. Runbook: https://runbooks.example.com/checkout-errors",
+  "tags": ["service:checkout", "env:production"],
+  "options": {"notify_no_data": false}
+}
+
+# 60123456 = checkout error rate above 2%
+# 60123457 = payments provider error rate above 5%   (the dependency)
+# 60123458 = primary database unavailable            (the dependency)
+#
+# the effect: during a database outage, one page goes to the database team instead
+# of one page to every team whose service sits above it.
+#
+# keep the tree one level deep, name it after the symptom, and test it by forcing
+# an underlying monitor into alert - a composite with a wrong boolean is a silent gap.''',
+      'lang': 'json',
+     },
+     {
+      'name': 'Downtime and on-call routing',
+      'body': "Alert routing has three layers in Datadog and they solve different problems. The monitor's message decides who is notified, through an `@handle` for a Slack channel, a PagerDuty service or a team. Downtimes suppress notifications for a scope and a window, which is the right tool for a planned deploy or a known maintenance, and the wrong tool for silencing a noisy monitor you should fix. And on-call schedules, if you use Datadog's own, decide who is actually paged, with escalation steps and a fallback. Two habits prevent most of the pain. Mute by tag rather than by monitor, so a deploy can silence everything for one service for ten minutes with one call, and schedule the downtime as part of the deploy rather than remembering it. And review the monitors that fired and were acknowledged without action, because those are the ones to delete or to make composite; an on-call rotation that learns to ignore its pager is worse than no pager.",
+      'code': r'''# a downtime around a deploy, scheduled by the pipeline rather than remembered
+curl -s -X POST "https://api.datadoghq.eu/api/v1/downtime" \
+  -H "DD-API-KEY: $DD_API_KEY" -H "DD-APPLICATION-KEY: $DD_APP_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "scope": ["service:checkout", "env:production"],
+    "message": "deploy 8f2c1a9",
+    "monitor_tags": ["service:checkout"],
+    "start": '"$(date +%s)"',
+    "end": '"$(( $(date +%s) + 900 ))"'
+  }'
+
+# and the routing itself lives in the monitor message, not in a separate config:
+#   @slack-checkout-alerts     a channel, for visibility
+#   @pagerduty-checkout        the on-call service, for the page
+#   @team-checkout             a Datadog team, for ownership and routing
+#
+# scope + monitor_tags means one call silences every monitor for that service:
+# muting monitor by monitor is how a deploy becomes a list someone forgets.''',
+      'lang': 'bash',
+     },
+     {
+      'name': 'Distributed tracing propagation: the header that makes a trace one trace',
+      'body': "A trace is only a trace if every service in the path agrees to carry the context, and that agreement is a header. Datadog's own format is `x-datadog-trace-id`, `x-datadog-parent-id` and `x-datadog-sampling-priority`, and the platform also accepts W3C `traceparent` and B3, which matters the moment a proxy, a gateway or a third-party service sits in the path. Two failures produce a broken trace. The context is not propagated: a service creates a new trace id on an outbound call because the HTTP client was not instrumented, so the trace ends at the boundary and the downstream appears as a separate, unrelated trace. Or the context is propagated but not adopted: the service receives the header and starts a new root anyway, which looks identical from the outside. The check is mechanical: send one request, then search for the trace id in the trace view and confirm the expected number of services. If it stops at a hop, that hop is missing the instrumentation or the header allow-list.",
+      'code': '''# the propagation styles the SDK accepts, and the header that has to survive the proxy
+import os
+
+os.environ["DD_TRACE_PROPAGATION_STYLE_EXTRACT"] = "datadog,tracecontext,b3multi"
+os.environ["DD_TRACE_PROPAGATION_STYLE_INJECT"] = "datadog,tracecontext"
+
+from ddtrace import tracer, patch_all
+patch_all()          # requests, httpx, grpcio, kafka: each injects on the outbound call
+
+# what travels on an outbound request:
+#   x-datadog-trace-id: 1234567890123456789
+#   x-datadog-parent-id: 9876543210987654321
+#   x-datadog-sampling-priority: 1
+#   traceparent: 00-<32 hex trace id>-<16 hex span id>-01
+
+# a proxy or gateway that drops unknown headers breaks the trace at that hop:
+#   nginx: proxy_pass_request_headers on;   (and no allow-list that omits them)
+#   envoy: the header allow-list must include x-datadog-* and traceparent
+#
+# and the check that proves it: one request, then search the trace id and count the
+# services in the flame graph. a missing hop is a missing instrumentation, not a bug.''',
+      'lang': 'python',
+     },
+     {
+      'name': 'The service map, and what it tells you that a dashboard cannot',
+      'body': 'The service map is built from traces, so it shows what actually called what, with request rate, error rate and latency on each edge, rather than what the architecture diagram claims. That is its value: the diagram is a plan, the map is the traffic, and the difference is usually a dependency nobody documented, a service calling a database directly that was supposed to go through an API, or an old version still receiving traffic. Two readings pay off. Upstream and downstream of a red node, because the node that turns red first is the cause and the ones above it are the symptom, which is the fastest way to avoid paging the wrong team. And the edge that appears only at certain times, such as a batch job that calls a service every hour, which is the sort of thing a static diagram never shows. The map is only as complete as the instrumentation, so a service with no APM is a gap in the map, and a gap looks like isolation rather than like missing data.',
+      'code': r'''# the map is derived from spans: a service with no instrumentation is a hole in it
+# so the first check is coverage, not the graph
+curl -s "https://api.datadoghq.eu/api/v1/services" \
+  -H "DD-API-KEY: $DD_API_KEY" -H "DD-APPLICATION-KEY: $DD_APP_KEY" | jq '.data[].attributes'
+
+# and the query that finds traffic the diagram does not show: an edge with a caller
+# that has no matching service definition
+#   service_map: env:production
+#   then filter the edge by peer.service:* where service:* is null
+
+# reading it during an incident, in this order:
+#   1. find the first node that went red, not the loudest one
+#   2. follow the edge upstream: the callers are symptoms, the callee is the cause
+#   3. check the edges that only appear at certain hours: batch jobs, cron, backfills
+#
+# a service missing from the map is not isolated; it is uninstrumented, and that
+# looks exactly the same until you check the coverage.''',
+      'lang': 'bash',
+     },
+     {
+      'name': 'Security monitoring and CSPM: the same tags, a different consumer',
+      'body': "Datadog's security products reuse the telemetry you already send, which is the reason they are worth considering and the reason they surprise people. Cloud security posture management reads your cloud account configuration and checks it against rules: a bucket that is public, a security group open to the world, a role with an inline wildcard policy. Cloud workload security watches runtime behaviour: a process spawned in a container that should not spawn processes, a shell opened in a web pod, a package that suddenly makes an outbound connection. Application security sits in the request path and looks for attack patterns. The practical points are the same as for the rest of the platform. The findings are only useful if they route to an owner, which means the same `service` and `team` tags have to be on the cloud resources as on the metrics. The signal-to-noise ratio depends on suppressing the rules that do not apply to you, which is configuration work, not a product feature. And the compliance frameworks are a mapping over findings, not a substitute for an audit.",
+      'code': '''# a CSPM rule that is worth keeping on, and the suppression that makes it usable
+# rule: S3 bucket allows public read
+# finding: aws.s3.bucket.public_read on arn:aws:s3:::example-assets
+#
+# the resource needs the same tags as everything else, or nobody owns the finding:
+#   tags:
+#     service: assets
+#     env: production
+#     team: platform
+#
+# suppression for the one bucket that is a public CDN origin, with a reason and an
+# expiry, rather than turning the rule off for the whole account:
+#   rule_id: s3-bucket-public-read
+#   resource: arn:aws:s3:::example-assets
+#   reason: "public CDN origin, fronted by CloudFront with an OAC"
+#   expires: 2027-03-01
+#
+# runtime workload security is the other half: a shell in a web container is a
+# finding even when the request that caused it looks legitimate.
+#   signal: process_exec { service:checkout } where process.name in ("sh", "bash", "curl")''',
+      'lang': 'yaml',
+     },
+     {
+      'name': 'Terraform provider and IaC: monitors as code, or they rot',
+      'body': 'A monitor created in the UI has no review, no history and no owner, and it drifts the first time someone edits it during an incident. The Terraform provider makes monitors, dashboards, downtimes, SLOs and synthetics resources: a plan shows what would change, a pull request shows who changed the threshold and why, and a revert is a commit rather than a memory. Three practices make it work rather than become a second source of drift. Import the existing resources first, so the state matches reality and the next plan is not a wall of surprises. Keep the notification targets in variables per environment, so the same monitor definition pages the right team in staging and production. And review the plan for deletions specifically, because a monitor removed by a refactor is an alert nobody notices is gone until the incident it would have caught. The exception is the throwaway monitor someone makes to debug at 3am, and that is fine as long as it is deleted or imported afterwards.',
+      'code': '''resource "datadog_monitor" "checkout_error_rate" {
+  name    = "[checkout] error rate above 2% for 10m"
+  type    = "metric alert"
+  message = <<-EOT
+    Checkout is failing more than 2% of requests.
+    Runbook: https://runbooks.example.com/checkout-errors
+    ${var.alert_channel}
+  EOT
+
+  query = "sum(last_10m):sum:http.requests{service:checkout,env:${var.env},status:5xx}.as_count() / sum:http.requests{service:checkout,env:${var.env}}.as_count() > 0.02"
+
+  monitor_thresholds {
+    critical = 0.02
+    warning  = 0.01
+  }
+
+  notify_no_data    = true
+  no_data_timeframe = 10
+  renotify_interval = 30
+  evaluation_delay  = 60
+
+  tags = ["service:checkout", "env:${var.env}", "team:payments"]
+}
+
+variable "alert_channel" {
+  type = string
+}
+
+variable "env" {
+  type = string
+}
+
+# import what already exists before the first plan, or the plan is a surprise:
+#   terraform import datadog_monitor.checkout_error_rate 60123456''',
+      'lang': 'hcl',
+     },
+    ],
+    'worked': [
+     {
+      'title': 'The bill that doubled with no change in traffic',
+      'problem': "A company's Datadog bill goes from 9,000 to 17,500 dollars a month. Traffic is flat, hosts are flat, and nobody has enabled a new product. Finance asks for an explanation by Friday.",
+      'steps': [
+       {
+        'text': 'Break the invoice down by meter, because the total tells you nothing actionable.',
+        'code': '''# invoice lines: infra hosts flat, log ingestion +8%, custom metrics +340%
 # so the growth is cardinality, not volume''',
-     "lang": "bash"},
-    {"text": "Find the metrics with the most distinct tag combinations.",
-     "code": r'''# Metrics summary, sorted by distinct tag combinations
+        'lang': 'bash',
+       },
+       {
+        'text': 'Find the metrics with the most distinct tag combinations.',
+        'code': '''# Metrics summary, sorted by distinct tag combinations
 # checkout.request.duration   41,000 combinations   (was 40)
 # orders.placed                9,200 combinations''',
-     "lang": "bash"},
-    {"text": "Look at the tag set on the offender, where one new tag is almost always the cause.",
-     "code": r'''# the tag set includes: customer_id, session_id, cart_id
+        'lang': 'bash',
+       },
+       {
+        'text': 'Look at the tag set on the offender, where one new tag is almost always the cause.',
+        'code': '''# the tag set includes: customer_id, session_id, cart_id
 # a deploy added customer_id to the metric three weeks ago
 # 12,000 customers x 3 channels x 4 regions = 144,000 combinations''',
-     "lang": "bash"},
-    {"text": "Remove the identifier from the metric, and put the per customer question where it belongs.",
-     "code": r'''# the metric keeps bounded tags only
+        'lang': 'bash',
+       },
+       {
+        'text': 'Remove the identifier from the metric, and put the per customer question where it belongs.',
+        'code': '''# the metric keeps bounded tags only
 statsd.histogram("checkout.request.duration", ms,
                  tags=["env:production", "service:checkout", "channel:web"])
 
 # the per customer question is a log or a trace attribute, not a metric tag
 # a metric answers "how are requests doing", not "how is customer 88213 doing"''',
-     "lang": "python"},
-    {"text": "Put a cardinality check in the monthly routine, so the next one is caught by a report rather than an invoice.",
-     "code": r'''# monthly: top 10 metrics by distinct tag combinations
+        'lang': 'python',
+       },
+       {
+        'text': 'Put a cardinality check in the monthly routine, so the next one is caught by a report rather than an invoice.',
+        'code': '''# monthly: top 10 metrics by distinct tag combinations
 # alert when a metric crosses 5,000 combinations without a change request''',
-     "lang": "bash"}],
-   "final": "The growth traced to one identifier tag on a custom metric, removed, and a monthly cardinality review that makes the next one visible before finance sees it."},
-  {"title": "The monitor that paged forty times for one incident",
-   "problem": "A database has a slow hour. The on call engineer receives forty pages in ten minutes, one per service that depends on it, and spends the first twenty minutes dismissing notifications instead of investigating.",
-   "steps": [
-    {"text": "Count what fired and group by service, which shows one cause with many symptoms.",
-     "code": r'''# 40 alerts in 10 minutes: 38 were latency monitors on services
+        'lang': 'bash',
+       },
+      ],
+      'final': 'The growth traced to one identifier tag on a custom metric, removed, and a monthly cardinality review that makes the next one visible before finance sees it.',
+     },
+     {
+      'title': 'The monitor that paged forty times for one incident',
+      'problem': 'A database has a slow hour. The on call engineer receives forty pages in ten minutes, one per service that depends on it, and spends the first twenty minutes dismissing notifications instead of investigating.',
+      'steps': [
+       {
+        'text': 'Count what fired and group by service, which shows one cause with many symptoms.',
+        'code': '''# 40 alerts in 10 minutes: 38 were latency monitors on services
 # 2 were the database's own monitors''',
-     "lang": "bash"},
-    {"text": "Group the notification by the thing that is broken rather than by the service that noticed.",
-     "code": r'''# monitor message with grouping, so one alert covers the affected services
+        'lang': 'bash',
+       },
+       {
+        'text': 'Group the notification by the thing that is broken rather than by the service that noticed.',
+        'code': '''# monitor message with grouping, so one alert covers the affected services
 {{#is_alert}}
 Latency above threshold for {{service.name}} in {{env.name}}.
 Impacted: {{group.name}}
 {{/is_alert}}''',
-     "lang": "bash"},
-    {"text": "Add a composite monitor, so a service alert that coincides with a dependency alert does not page separately.",
-     "code": r'''resource "datadog_monitor" "checkout_latency_own" {
+        'lang': 'bash',
+       },
+       {
+        'text': 'Add a composite monitor, so a service alert that coincides with a dependency alert does not page separately.',
+        'code': '''resource "datadog_monitor" "checkout_latency_own" {
   name  = "Checkout latency high (not explained by the database)"
   type  = "composite"
   query = "a && !b"
   # a: checkout latency high   b: database latency high
 }''',
-     "lang": "hcl"},
-    {"text": "Route by severity, so a page reaches a person and an informational alert reaches a channel.",
-     "code": r'''# @pagerduty for severity:page monitors
+        'lang': 'hcl',
+       },
+       {
+        'text': 'Route by severity, so a page reaches a person and an informational alert reaches a channel.',
+        'code': '''# @pagerduty for severity:page monitors
 # @slack-... for anything that can wait for the morning
 # and a maintenance window for the dependency while it is being fixed''',
-     "lang": "bash"},
-    {"text": "Check the next incident, because the number that matters is pages per incident, not monitors configured.",
-     "code": r'''# before: 40 pages for one database incident
+        'lang': 'bash',
+       },
+       {
+        'text': 'Check the next incident, because the number that matters is pages per incident, not monitors configured.',
+        'code': '''# before: 40 pages for one database incident
 # after: 1 page, 4 informational notifications in the channel''',
-     "lang": "bash"}],
-   "final": "A dependency alert distinguished from its symptoms by a composite monitor, notification grouping, and routing that separates a page from a channel message."},
-  {"title": "The slow request that was never traced",
-   "problem": "A customer reports a checkout that took eleven seconds. The team searches APM for the request and cannot find it, because the trace was not sampled. The support ticket has a timestamp and nothing else.",
-   "steps": [
-    {"text": "Confirm the sampling rate, which explains why most traces are absent.",
-     "code": r'''# DD_TRACE_SAMPLE_RATE=0.01
+        'lang': 'bash',
+       },
+      ],
+      'final': 'A dependency alert distinguished from its symptoms by a composite monitor, notification grouping, and routing that separates a page from a channel message.',
+     },
+     {
+      'title': 'The slow request that was never traced',
+      'problem': 'A customer reports a checkout that took eleven seconds. The team searches APM for the request and cannot find it, because the trace was not sampled. The support ticket has a timestamp and nothing else.',
+      'steps': [
+       {
+        'text': 'Confirm the sampling rate, which explains why most traces are absent.',
+        'code': '''# DD_TRACE_SAMPLE_RATE=0.01
 # at 1 percent, an eleven second request is almost certainly not in the sample''',
-     "lang": "bash"},
-    {"text": "Keep all errors and all slow traces with retention filters, which is what the controls exist for.",
-     "code": r'''# retention filter: keep 100 percent of traces with
+        'lang': 'bash',
+       },
+       {
+        'text': 'Keep all errors and all slow traces with retention filters, which is what the controls exist for.',
+        'code': '''# retention filter: keep 100 percent of traces with
 #   status:error            and     duration > 2000ms
 # plus a 10 percent sample of the rest, for the general picture''',
-     "lang": "bash"},
-    {"text": "Make the request findable from the other signals, since the trace may still not exist for a past request.",
-     "code": r'''# the log line for the same request carries the trace id
+        'lang': 'bash',
+       },
+       {
+        'text': 'Make the request findable from the other signals, since the trace may still not exist for a past request.',
+        'code': '''# the log line for the same request carries the trace id
 {"ts":"...","level":"warn","service":"checkout","trace_id":"4bf92f35","msg":"slow charge"}
 # and the support ticket's timestamp narrows the log search to one minute''',
-     "lang": "bash"},
-    {"text": "Put the identifiers in the ticket workflow, so support can hand over something searchable.",
-     "code": r'''# ticket template asks for: timestamp with timezone, customer id, endpoint
+        'lang': 'bash',
+       },
+       {
+        'text': 'Put the identifiers in the ticket workflow, so support can hand over something searchable.',
+        'code': '''# ticket template asks for: timestamp with timezone, customer id, endpoint
 # support tooling links to the log search for that minute and service''',
-     "lang": "bash"},
-    {"text": "Measure the coverage after the change, which is the number that says whether the next report is diagnosable.",
-     "code": r'''# traces kept: 100% of errors, 100% of >2s, 10% of the rest
+        'lang': 'bash',
+       },
+       {
+        'text': 'Measure the coverage after the change, which is the number that says whether the next report is diagnosable.',
+        'code': '''# traces kept: 100% of errors, 100% of >2s, 10% of the rest
 # coverage of reported slow requests: 100% (they are all over 2s)''',
-     "lang": "bash"}],
-   "final": "A one percent head sample replaced with retention filters that keep every error and every slow trace, and a support template that hands over something searchable."},
-  {"title": "The log line with a card number in it",
-   "problem": "A security review finds full card numbers in application logs, which are being forwarded to a third party observability platform. The finding is serious, and the fix has to be retroactive as well as forward looking.",
-   "steps": [
-    {"text": "Find the source, which is usually one logger writing a request body.",
-     "code": r'''# logs where a card-like pattern appears
+        'lang': 'bash',
+       },
+      ],
+      'final': 'A one percent head sample replaced with retention filters that keep every error and every slow trace, and a support template that hands over something searchable.',
+     },
+     {
+      'title': 'The log line with a card number in it',
+      'problem': 'A security review finds full card numbers in application logs, which are being forwarded to a third party observability platform. The finding is serious, and the fix has to be retroactive as well as forward looking.',
+      'steps': [
+       {
+        'text': 'Find the source, which is usually one logger writing a request body.',
+        'code': '''# logs where a card-like pattern appears
 service:checkout "card_number"     # 1.2M lines in 30 days''',
-     "lang": "bash"},
-    {"text": "Stop the ingestion first, because every minute adds more of the same data to a third party.",
-     "code": r'''# agent side: exclude the field before it leaves the host
+        'lang': 'bash',
+       },
+       {
+        'text': 'Stop the ingestion first, because every minute adds more of the same data to a third party.',
+        'code': """# agent side: exclude the field before it leaves the host
 logs:
   - type: file
     path: /var/log/checkout/*.log
     processing_rules:
       - type: exclude_at_match
         name: card_numbers
-        pattern: '"card_number":"[0-9]{12,19}"' ''',
-     "lang": "yaml"},
-    {"text": "Fix the logger, so the value never reaches a log file in the first place.",
-     "code": r'''# redact at the source, with a test that asserts it
+        pattern: '"card_number":"[0-9]{12,19}"' """,
+        'lang': 'yaml',
+       },
+       {
+        'text': 'Fix the logger, so the value never reaches a log file in the first place.',
+        'code': '''# redact at the source, with a test that asserts it
 SAFE_FIELDS = {"card_last4", "amount", "currency"}
 def safe(payload): return {k: v for k, v in payload.items() if k in SAFE_FIELDS}''',
-     "lang": "python"},
-    {"text": "Purge and confirm, because a forward looking fix does not remove what is already indexed.",
-     "code": r'''# request deletion of the affected index range from the vendor
+        'lang': 'python',
+       },
+       {
+        'text': 'Purge and confirm, because a forward looking fix does not remove what is already indexed.',
+        'code': '''# request deletion of the affected index range from the vendor
 # then verify with the same search that returned 1.2M lines: 0 results''',
-     "lang": "bash"},
-    {"text": "Add the check that catches the next one, in the pipeline rather than in a review.",
-     "code": r'''# a log monitor on a pattern for card-like numbers, alerting to security
+        'lang': 'bash',
+       },
+       {
+        'text': 'Add the check that catches the next one, in the pipeline rather than in a review.',
+        'code': '''# a log monitor on a pattern for card-like numbers, alerting to security
 # so a new logger shipping one is an alert within minutes''',
-     "lang": "bash"}],
-   "final": "Ingestion stopped at the agent, the logger redacted at the source, the indexed data purged and verified, and a pattern monitor that catches the next one in minutes."},
- ],
- "mistakes": [
-  {"title": "Putting an identifier in a custom metric tag",
-   "wrong": r'''statsd.increment("orders.placed", tags=["customer_id:" + cid])''',
-   "right": r'''statsd.increment("orders.placed", tags=["env:prod", "channel:web"])''',
-   "why": "Custom metrics are billed by distinct metric and tag combinations, so an identifier tag multiplies the cost by the number of values and grows forever. It is also useless as a metric: a query that groups by customer is a query about one customer, which belongs in a log or a trace. You find it as a custom metrics line on the invoice that grew without a traffic change. Keep metric tags bounded, and put identifiers where the storage is built for them."},
-  {"title": "Creating monitors in the UI and never reviewing them",
-   "wrong": r'''# a monitor created during an incident, with a threshold nobody remembers setting''',
-   "right": r'''# monitors as code, reviewed, with a runbook in the message''',
-   "why": "Monitors are cheap to create, so they accumulate: overlapping thresholds, duplicate coverage, and alerts nobody can explain. The one that fires at 03:00 has no runbook and no owner, and the team learns to ignore the channel. You find it as a firing count that dwarfs the number of incidents. Keep monitors in code with an owner, a runbook link and a message that says what to do, and delete the ones that have never been acted on."},
-  {"title": "Sending every log line because storage is cheap",
-   "wrong": r'''# the agent forwards every file it finds, including health checks and debug''',
-   "right": r'''# exclusion filters for health checks and debug, and indexing only what is queried''',
-   "why": "Log ingestion is billed per gigabyte and indexing is billed again, so the noisiest source is usually the largest line on the invoice: health check logs, debug lines in a hot loop, a request body logged in full. The data is also unusable, because searching it costs the same as storing it. You find it as a log volume chart dominated by one service. Exclude what nobody will query, structure what you keep, and index the fields you actually filter on."},
-  {"title": "Turning on APM at full sampling and never touching retention",
-   "wrong": r'''# 100 percent of spans kept, no retention filters''',
-   "right": r'''# head sample at 10 percent, retention filters keeping all errors and slow traces''',
-   "why": "Spans are the largest data volume in most accounts, and a hundred percent of them is a bill that grows with traffic for data almost nobody reads. But sampling everything at one percent loses exactly the traces people ask about, which are the errors and the slow ones. You find it as either a bill line or a support ticket you cannot answer. Sample the baseline low and keep the interesting traces at full fidelity."},
-  {"title": "Configuring the platform by clicking",
-   "wrong": r'''# dashboards, monitors and pipelines built in the UI, in one account''',
-   "right": r'''# monitors and dashboards in terraform, pipelines in code, reviewed''',
-   "why": "Anything configured by clicking exists in one account with no review and no way to recreate it, so a second environment is a copy that drifts and an accidental deletion is unrecoverable. The same argument as infrastructure as code, and the same failure: the configuration that pages someone at 03:00 has no history. You find it as a monitor nobody can explain and a rebuild that takes a week. Keep monitors and dashboards in terraform or the API, reviewed like code."},
- ],
- "interview": [
-  {"q": "What does the Datadog agent do, and what does it not do?",
-   "a": "It collects system metrics on an interval, runs integration checks against things like Postgres or Redis, and can tail logs and receive traces and custom metrics from the application. It does the collection and a first pass of processing, and it does not do the correlation: that happens in the platform, and it depends entirely on the tags the agent attaches. So the agent's configuration is where a setup is either findable or not, which is why the tags matter more than the list of enabled integrations."},
-  {"q": "How would you design the tag schema?",
-   "a": "Around the questions the dashboards and monitors will ask, with every value bounded. env, service, version, team and region cover most of it, and they are the dimensions a query groups by and a monitor scopes with. Nothing that identifies a user, a request or a session goes on a metric, because each distinct combination is billed and unbounded values grow forever. The test is whether a tag would ever appear in a group by. If it would not, it is probably a field for a log or a trace, not a tag on a metric."},
-  {"q": "A bill has doubled and traffic is flat. How do you find the cause?",
-   "a": "Break the invoice down by meter first, because the answer is in which meter moved. If it is custom metrics, the cause is cardinality: I look at the metrics with the most distinct tag combinations and find the tag that was added. If it is logs, it is ingestion and the cause is a noisy source, usually health checks or a request body. If it is APM, it is indexed spans and the cause is sampling that was never tuned. Then the fix is specific to the meter, and the follow up is a monthly review of the top metrics by cardinality and the top log sources by volume."},
-  {"q": "How do you decide what to sample in APM?",
-   "a": "Two decisions, not one. The head sample decides what is collected at all, and it should be low, because the volume is the cost. Then retention decides what is kept from that, and it should keep everything that a person will ask about: every error and every slow trace. With that split, a reported slow request is always available, and the successful request that took eighty milliseconds is not stored for a month. The mistake is treating sampling as one percentage, which either costs too much or loses the traces that matter."},
-  {"q": "How do you write a monitor people do not mute?",
-   "a": "As a symptom with a window long enough to survive a blip, a message that says what to do, a runbook link, and a routing rule that only pages for the things that need a person now. Then the harder part: keeping the set small. Monitors are cheap to create, so they accumulate, and a hundred monitors nobody trusts is worse than ten that page. I review the firing history and delete anything that fired and was not acted on, because an ignored alert teaches the team to ignore the channel."},
-  {"q": "How do you handle logs that contain sensitive data?",
-   "a": "Stop it at the source first, because a log line is a copy of production data that leaves your infrastructure and lands in a third party. That means redacting in the logger, with a test that asserts the redaction, and an exclusion at the agent so a regression does not leave the host. Then the retroactive part: purge what is indexed and verify with the same search that found it. And a pattern monitor so the next logger that ships a card number is an alert within minutes rather than a finding in a review."},
-  {"q": "What is the difference between a metric, a log and a trace in this platform, in terms of what each answers?",
-   "a": "Metrics answer whether something is wrong and since when, in aggregate, cheaply. Logs answer what exactly happened in one place, at a cost that scales with volume. Traces answer where the time went across services for one request. The design consequence is that you do not put identifiers on metrics, you do not try to aggregate logs for a dashboard, and you do not expect traces to give you a trend. The value of the platform is that the three share tags, so a metric spike leads to a log search and a trace without changing tools."},
-  {"q": "How do you keep observability configuration reviewable?",
-   "a": "The same way as infrastructure: monitors, dashboards and log pipelines live in code, in a repository, and a change is a pull request with a diff. The platform has an API and a terraform provider for most of it, which makes this practical rather than theoretical. The alternative is what most accounts look like after two years: a hundred monitors nobody can explain, dashboards that exist in one environment, and a rebuild that takes a week. Reviewed configuration also means the alert that pages at 03:00 has an author and a reason."},
-  {"q": "What would make you choose a hosted platform over self hosted Prometheus and Grafana?",
-   "a": "When the correlation between metrics, logs and traces is worth more than the bill, and when nobody wants to own three systems. Hosted wins on time to a working setup, on the integrations, and on the fact that the identifiers and the retention are managed for you. Self hosted wins on cost at scale, on data residency, and on control over cardinality and retention. The honest comparison is the maintenance and the monthly bill against the engineering time to build and run the equivalent, and that answer changes as the estate grows."},
-  {"q": "Design observability for a checkout path across six services, on a fixed budget.",
-   "a": "One tag schema across everything: env, service, version, team. Host metrics and integrations from the agent, which are cheap. APM with a ten percent head sample and retention filters keeping all errors and all slow traces. Logs structured as JSON with a trace id, excluding health checks, and indexed only for the fields the team filters on. Monitors as code, one page per customer facing symptom, everything else a channel notification. One dashboard for the checkout path, one per service, both built on the same tags. And a monthly review of custom metric cardinality, log volume by service and indexed spans, because on a fixed budget the discipline is what keeps the signal."},
- ],
- "practice": [
-  {"task": "Design and apply a tag schema across one service's metrics, logs and traces.",
-   "good": "A written list of tags with bounded values and the question each one answers. The same tags on the agent config, the log lines and the span attributes. A dashboard and a monitor scoped by them. And the evidence: one query that works identically against all three signals because the tags match."},
-  {"task": "Cut a Datadog bill by a quarter without losing a signal anyone uses.",
-   "good": "A breakdown by meter, the specific cause per meter, and the fix per cause: a high cardinality tag dropped, a noisy log source excluded, a trace sample lowered with retention filters keeping errors and slow traces. The list of what was queried before the change, and a check that every query still works after it."},
-  {"task": "Move a set of monitors into code and delete the ones that never fired usefully.",
-   "good": "Monitors defined in terraform with a name, an owner tag, a runbook link and a severity. The firing history for each, with the ones that were never acted on deleted rather than ported. And a pipeline that applies the changes on merge, so a monitor edited in the UI is reverted."},
- ],
- "next": [
-  ["Datadog documentation: the agent and its configuration", "https://docs.datadoghq.com/agent/configuration/agent-configuration-files/"],
-  ["Datadog documentation: tagging best practices", "https://docs.datadoghq.com/getting_started/tagging/"],
-  ["Datadog documentation: monitors, composite monitors and notification routing", "https://docs.datadoghq.com/monitors/types/"],
-  ["Datadog documentation: custom metrics and cardinality", "https://docs.datadoghq.com/account_management/billing/custom_metrics/"],
- ],
-}
-COMPANY = [{
- "title": "A platform team with a bill that grew faster than the estate",
- "context": "A company with 300 hosts and 80 services runs Datadog across infrastructure, logs, APM and synthetics. The annual bill grew 40 percent a year for two years while traffic grew 15 percent. Finance asked for a 25 percent cut without losing the ability to diagnose an incident, and the platform team owns the answer.",
- "flow": [
-  {"step": "Break the bill down by meter and by team, because the fix is per meter and the owner is per team",
-   "code": r'''# custom metrics 46% | log ingestion 24% | APM spans 21% | hosts 9%
-# 60% of custom metrics came from 4 services, all on one team''',
-     "lang": "bash"},
-  {"step": "Find the cardinality in custom metrics, which is almost always a tag with unbounded values",
-   "code": r'''# top metrics by distinct tag combinations
-# http.client.duration  38,000  tags include url with query strings
-# orders.placed          9,400  tags include customer_id''',
-     "lang": "bash"},
-  {"step": "Normalise the url tag and drop the identifiers, which is a change in the client library, not a bill negotiation",
-   "code": r'''# before: tags=["url:" + full_url]
-# after:  tags=["route:/orders/:id", "status_class:2xx"]
-# identifiers move to logs and trace attributes, where they belong''',
-     "lang": "python"},
-  {"step": "Cut log ingestion where nobody queries, and keep what an incident needs",
-   "code": r'''# excluded: health checks, debug level, static asset requests
-# kept and indexed: errors, warnings, and request logs for checkout
-# archived: everything else, for compliance, at the cheaper tier''',
-     "lang": "bash"},
-  {"step": "Keep every error and slow trace, sample the rest, and check that a reported slow request is still findable",
-     "code": r'''# head sample 10 percent
-# retention filter: 100 percent of error traces and 100 percent over 2s
-# verification: a support ticket's timestamp finds its trace''',
-     "lang": "bash"}],
- "failures": [
-  {"what": "The first cost cut removed the traces the on call team needed, and mean time to diagnose doubled",
-   "why": "Sampling was lowered to one percent across the board, which is a defensible number in a slide and a bad one in an incident: a reported slow request is a single trace, and at one percent it is almost certainly not there. The team lost the ability to answer the question they actually ask.",
-   "fix": "The head sample stayed low and retention filters were added for all errors and all traces over two seconds, which restored coverage of every diagnosable request while keeping the volume down."},
-  {"what": "The bill came back within a quarter because a new service shipped the same identifier tag",
-   "why": "The fix was a code change in four services and nothing else. There was no check on the schema, so the next service copied the pattern from the repository it was built from, and the cardinality returned.",
-   "fix": "A shared client library that only allows the agreed tag set, a monthly cardinality report reviewed by the platform team, and an alert when a metric crosses five thousand tag combinations."},
- ],
- "question": "If you had to cut another 25 percent next year, where would you take it from, and what would you refuse to cut?",
-}, {
- "title": "An incident review that could not find the request",
- "context": "A support team reports that some customers see a failed checkout. There is no stack trace, no error log, and the error rate dashboard shows nothing unusual because the failures are one in ten thousand. The company has metrics, logs and traces, and none of them can answer the question.",
- "flow": [
-  {"step": "Start from the only identifier the support ticket has: a timestamp and a customer",
-   "code": r'''# logs for the checkout service, one minute window, customer id
-service:checkout @customer.id:88213 2026-12-20T09:11:00Z TO 09:13:00Z''',
-     "lang": "bash"},
-  {"step": "Find the log line, then its trace id, which is the join between the signals",
-   "code": r'''{"ts":"2026-12-20T09:12:04Z","level":"error","service":"checkout",
- "trace_id":"4bf92f3577b34da6","msg":"payment authorisation failed","code":"gateway_timeout"}''',
-     "lang": "bash"},
-  {"step": "Open the trace, which shows the span that took the time and the upstream that timed out",
-   "code": r'''# trace 4bf92f35: checkout.charge 30,001ms
-#   -> payment-gateway POST /authorise 30,000ms  (timeout)
-#   -> retry disabled by circuit breaker state: half-open''',
-     "lang": "bash"},
-  {"step": "Turn the finding into a monitor, because a one in ten thousand failure is invisible to an error ratio",
-   "code": r'''# a log monitor on the specific error code, which is a count rather than a ratio
-logs("service:checkout @code:gateway_timeout").index("*").rollup("count").last("15m") > 5''',
-     "lang": "bash"},
-  {"step": "Make the next ticket diagnosable in seconds, by putting the identifiers in the ticket and the links in the tooling",
-     "code": r'''# support template: timestamp with timezone, customer id, endpoint
-# support tooling generates the log search link for that minute and service''',
-     "lang": "bash"}],
- "failures": [
-  {"what": "The error rate dashboard was flat throughout a two week period of customer failures",
-   "why": "The failures were one in ten thousand requests, which is invisible on a ratio chart and below every threshold anyone had set. The signal existed as a specific error code in the logs, and nobody had a monitor on a count of that code.",
-   "fix": "A log monitor on the count of that error code, which fires at five in fifteen minutes, and a review of the error codes in the service that have no monitor attached to them."},
-  {"what": "The trace for the reported request did not exist when the review started",
-   "why": "Sampling was at one percent with no retention filter, so a single failed request was very unlikely to have been kept, and the review was reconstructing from logs and guesswork.",
-   "fix": "Retention filters keeping all error traces at full fidelity, which made the next report a search rather than an investigation."},
- ],
- "question": "How would you find the failures that are too rare to show on a ratio but common enough to lose customers?",
-}]
-PROJECTS = [
- {"title": "A tag schema applied across three signals",
-  "brief": "Define a bounded tag set and apply it to one service's metrics, logs and traces, then prove a query works the same way on all three.",
-  "time": "An evening.",
-  "stack": "Datadog agent, the tracing and statsd libraries, a small service.",
-  "steps": [
-   {"text": "Write the schema with the question each tag answers, and the values it may take.",
-    "code": r'''# env: production|staging        service: <name>
-# version: git sha (short)       team: <owner>
-# route: /orders/:id (normalised, never a raw url)''',
-    "lang": "bash"},
-   {"text": "Apply it at the agent, in the log lines, and on the spans.",
-    "code": r'''statsd.increment("orders.placed", tags=["env:prod", "service:checkout", "route:/orders/:id"])
-logger.info("order placed", extra={"service": "checkout", "trace_id": span.trace_id})
-span.set_tag("route", "/orders/:id")''',
-    "lang": "python"},
-   {"text": "Check the cardinality of the result, because a schema is only good if it stays bounded.",
-    "code": r'''# Metrics summary: orders.placed -> 24 distinct combinations
-# and no tag whose value count grows with traffic''',
-    "lang": "bash"},
-   {"text": "Prove the join: from a metric spike to the logs to the trace, all with the same tags.",
-    "code": r'''# service:checkout env:prod   works on a dashboard, a log search and a trace search''',
-    "lang": "bash"},
-  ],
-  "done": ["A written schema with bounded values", "The tags applied on all three signals", "A cardinality check on the result",
-           "One query that works across the three", "A note of the tags deliberately not allowed"],
-  "learn": "That the tag schema is the architecture, and everything else in the platform is a view over it."},
- {"title": "Cut a bill by a quarter with the queries to prove nothing was lost",
-  "brief": "Find the three meters that dominate a bill, fix each, and prove that every dashboard and monitor still works.",
-  "time": "A weekend.",
-  "stack": "Datadog, the metrics summary, terraform for the monitors.",
-  "steps": [
-   {"text": "Record the baseline: bill by meter, top metrics by cardinality, top log sources by volume.",
-    "code": r'''# custom metrics 46%, logs 24%, APM 21%, hosts 9%
-# top metric: http.client.duration, 38,000 combinations''',
-    "lang": "bash"},
-   {"text": "Fix cardinality first, because it is the largest meter and the change is usually one tag.",
-    "code": r'''# url -> route:/orders/:id, and customer_id removed
-# 38,000 combinations -> 400''',
-    "lang": "python"},
-   {"text": "Exclude the log sources nobody queries, and index only what monitors and dashboards filter on.",
-    "code": r'''# excluded: /health, debug level, static assets
-# verified: every log monitor still matches''',
-    "lang": "bash"},
-   {"text": "Tune APM sampling with retention filters, and verify a reported slow request is findable.",
-    "code": r'''# 10% head sample, 100% of errors and >2s kept
-# verification: a support ticket timestamp finds its trace''',
-    "lang": "bash"},
-   {"text": "Compare the bill after a full month, and list every query that changed behaviour.",
-    "code": r'''# bill: -31% on custom metrics, -22% on logs, -18% on APM
-# changed queries: 2 dashboards that grouped by url, rewritten to group by route''',
-    "lang": "bash"},
-  ],
-  "done": ["A baseline by meter", "A cardinality fix with the numbers before and after", "Log exclusions with every monitor re-checked",
-           "APM sampling with a findability test", "A month-later bill comparison and a list of changed queries"],
-  "learn": "That cost work is query work, and the only safe cut is one where you can show every existing query still returns what it did."},
- {"title": "Monitors in code, and the ones that should not exist",
-  "brief": "Move a set of monitors into terraform, give each an owner and a runbook, and delete the ones that never earned their place.",
-  "time": "A weekend.",
-  "stack": "Datadog, terraform with the datadog provider, the monitor firing history.",
-  "steps": [
-   {"text": "Export the existing monitors and pull their firing history.",
-    "code": r'''# 92 monitors; 31 fired in 90 days; 14 of those were acted on''',
-    "lang": "bash"},
-   {"text": "Write the ones worth keeping as code, with an owner tag, a runbook and a severity.",
-    "code": r'''resource "datadog_monitor" "checkout_errors" {
-  name    = "Checkout error ratio high"
-  type    = "metric alert"
-  query   = "sum(last_10m):sum:trace.http.request.errors{service:checkout}.as_count() / sum(last_10m):sum:trace.http.request.hits{service:checkout}.as_count() > 0.02"
-  message = "Runbook: https://wiki.example.com/runbooks/checkout @slack-payments-oncall"
-  tags    = ["service:checkout", "team:payments", "severity:page"]
-}''',
-    "lang": "hcl"},
-   {"text": "Delete the ones that fired and were ignored, and the ones that never fired and would not have helped.",
-    "code": r'''# 92 -> 34 monitors
-# deleted: 41 never fired, 17 fired and were never acted on''',
-    "lang": "bash"},
-   {"text": "Apply on merge, and revert a UI edit, so the code is the only source of truth.",
-    "code": r'''# pipeline: terraform apply on merge to main
-# a monitor created in the UI is deleted by the next apply, which is the point''',
-    "lang": "bash"},
-  ],
-  "done": ["An export with firing history", "The keepers as code with owners and runbooks", "A documented deletion list",
-           "Apply on merge", "A month later: pages per incident, before and after"],
-  "learn": "That the number of monitors is not a measure of coverage, and deleting the ignored ones is what makes the rest trusted."},
-]
-INTERVIEW_KINDS = [
- "fundamentals", "fundamentals", "practical", "practical", "practical",
- "practical", "practical", "debugging", "practical", "system design",
-]
-
-DIAGRAMS = {"concept": {
- "What Datadog is: an agent, a platform, and a bill": {
-  "svg": chain([
-   {"t": "Agent", "s": "one process per host or pod, collecting on an interval", "f": "fails here: enabled integrations with a bad tag set multiply what you are billed for"},
-   {"t": "Tags", "s": "env, service, version attached to every metric, log and span", "f": "fails here: an identifier tag makes the data unqueryable and the bill unbounded"},
-   {"t": "Ingest", "s": "metrics, logs and spans arrive and are metered", "f": "fails here: every log line is billed on arrival, including the ones nobody will read"},
-   {"t": "Index", "s": "what is kept searchable at full fidelity", "f": "fails here: indexing everything makes a search cost the same as the storage"},
-   {"t": "Query", "s": "dashboards and monitors aggregate across tags", "f": "fails here: a query grouped by an unbounded tag is slow and expensive"},
-   {"t": "Notify", "s": "monitors route to a person or a channel", "f": "fails here: no grouping, so one cause pages forty times"},
-  ]),
-  "caption": "From the agent to a person, with the cost decision sitting at every step.",
-  "steps": steps(
-   ("Agent", "collects and forwards, and its configuration decides both the signal and the volume", "system metrics, integration checks, logs, spans", "enabling every integration on every host sends data nobody queries, and the invoice reflects it before anyone notices"),
-   ("Tags", "make the data findable and are the unit the bill is calculated on", "bounded key and value pairs on every signal", "a customer id or a raw url as a tag multiplies the distinct combinations without limit, and the cost grows with traffic forever"),
-   ("Ingest", "is the first meter: everything that arrives is billed, whether or not it is ever read", "gigabytes of logs, spans and custom metrics", "a health check log line every second from three hundred hosts is a large line item and zero information"),
-   ("Index", "is the second meter: what stays searchable at full fidelity", "indexed logs and retained spans", "indexing everything means paying twice for the data nobody filters on, when excluding it at ingest would have been free"),
-   ("Query", "is where the tag schema pays off or does not", "dashboards and monitor evaluations", "a group by on a tag with thousands of values is slow for the viewer and expensive to evaluate on every monitor run"),
-   ("Notify", "turns a condition into a page, and the routing is what makes it usable", "a notification with context and a runbook", "without grouping and severity routing, one database incident produces a page per dependent service and the rotation stops responding"),
-  ),
- },
- "APM: traces, spans, and sampling decisions": {
-  "svg": chain([
-   {"t": "Instrument", "s": "a span per operation, with bounded tags", "f": "fails here: a span tag carrying a request body, or an identifier, inflates everything downstream"},
-   {"t": "Trace", "s": "spans assembled into one tree by trace id", "f": "fails here: context lost across an async boundary, so the trace is a set of orphans"},
-   {"t": "Head sample", "s": "a percentage decided at the start of the trace", "f": "fails here: one percent everywhere, so a reported slow request was never collected"},
-   {"t": "Retain", "s": "filters that keep all errors and all slow traces", "f": "fails here: no retention filter, so the sample is the only copy and it is gone"},
-   {"t": "Search", "s": "find the trace from a service, a version or a trace id", "f": "fails here: the trace id is not in the logs, so a support ticket cannot reach the trace"},
-   {"t": "Diagnose", "s": "read the spans to see where the time went", "f": "fails here: a missing span for the downstream call hides the actual cause"},
-  ]),
-  "caption": "How a trace is collected, kept and found, and where a sampling decision costs an incident.",
-  "steps": steps(
-   ("Instrument", "creates a span per operation with the tags that will be searched later", "spans with timing, status and bounded attributes", "a span carrying a full request body sends production data to a third party and inflates the volume of the largest meter in the account"),
-   ("Trace", "assembles the spans into one tree by propagating a trace id across services", "one trace per request, with the parent child structure intact", "a context that is lost at a queue or a thread pool produces orphan spans, and the trace shows a fragment of the request with no explanation"),
-   ("Head sample", "decides what is collected at all, and is the cheapest lever on the bill", "a percentage of traces, decided at the start", "a flat one percent loses almost every individual request, so a customer's slow checkout has no trace and the report is unanswerable"),
-   ("Retain", "keeps the traces a person will ask about after the head sample has discarded most", "retention filters over errors and duration", "without a retention filter the head sample is the only copy, and the interesting traces are exactly the ones it dropped"),
-   ("Search", "is how a support ticket becomes a trace, and it needs the trace id in the logs", "a trace found by id, by service, or by version", "a trace id that never reaches the log line means the only entry point is a dashboard, which a support engineer does not have"),
-   ("Diagnose", "reads the spans to find where the time went, which is the whole point", "a waterfall with the slow span identified", "a missing span for the downstream call turns a five minute diagnosis into an afternoon of adding instrumentation"),
-  ),
- },
-}}
-
-VIDEOS = {
- "What Datadog is: an agent, a platform, and a bill": {
-  "id": "Js06FTU3nXo", "title": "Datadog 101 Course | Datadog Tutorial for Beginners | SRE | DevOps",
-  "channel": "Thetips4you", "length": "27:13", "views": "108,379",
-  "why": "An orientation that covers the agent and the products in the order you meet them, which is the right shape for understanding what you are buying. The most watched Datadog video here, and it does not assume the platform.",
- },
- "The agent and host metrics: what you get before writing code": {
-  "id": "1hp5ZH4dby8", "title": "Datadog Fundamental | Datadog Beginners Tutorial | Debug.School",
-  "channel": "MLOps School", "length": "1:41:44", "views": "73,516",
-  "why": "Goes deeper on the agent and the integrations than the short introductions, including the configuration, which is where the tag schema is actually applied. Long, so use it for the agent and integration sections.",
- },
- "Monitors and alerts: the configuration is the product": {
-  "id": "poDrBTCe44g", "title": "Datadog Complete Tutorial || Datadog Full Course In 3 Hours.",
-  "channel": "Rudragouda SM", "length": "3:09:04", "views": "44,855",
-  "why": "Three hours that cover monitors, dashboards and the event stream, which is the operational half of the platform. The monitor section is the reason it is here, and the rest is context you can skim.",
- },
- "APM: traces, spans, and sampling decisions": {
-  "id": "MLrhnRoqPcQ", "title": "A02 - Datadog APM Explained: Traces, Spans, and Metrics",
-  "channel": "Digitam", "length": "14:19", "views": "17,941",
-  "why": "Fourteen minutes on the trace and span model specifically, which is the concept that makes the sampling decision make sense. Short, focused, and part of a numbered series.",
- },
- "Logs: collection, parsing and the cost of everything": {
-  "id": "xkQDUKEQisE", "title": "Datadog Tutorial for Beginners - Full Course 2026",
-  "channel": "Thetips4you", "length": "33:20", "views": "13,050",
-  "why": "A full course that includes log collection and pipelines, which is the part of the platform that most affects the bill. Half an hour, and it shows the configuration rather than describing the features.",
- },
- "Dashboards and the metric namespace: tags instead of labels": {
-  "id": "x2tr41DII30", "title": "Learn Datadog in Just 1 Hour 2025",
-  "channel": "TheDevOpsSchool", "length": "59:10", "views": "14,748",
-  "why": "An hour that builds dashboards and queries with the tag scoping on screen, which is the practical version of the tag model this concept describes. A small channel, and the pacing suits following along.",
- },
- "RUM, synthetics and the rest of the platform": {
-  "id": "8BaZiM8RsOs", "title": "Datadog Explained | Monitoring, Logs & APM for DevOps & Cloud (Beginner to Pro)",
-  "channel": "PathNex - Shaping Careers", "length": "2:11:04", "views": "3,330",
-  "why": "Two hours that range across the products, which is the right frame for a concept about the rest of the platform. Three thousand views, so effectively unpublished, and the breadth is why it is here.",
- },
- "Cost control: custom metrics, cardinality and the invoice": {
-  "id": "mauNkO7mtyc", "title": "How To Govern Custom Metrics Volumes In Datadog [2026 Guide]",
-  "channel": "AJ Tech Tutorials", "length": "2:41", "views": "57",
-  "why": "Two and a half minutes on the exact control this concept is about: governing custom metric volume before it becomes an invoice. Fifty seven views, so it is effectively private, and it is the only video I found that treats cardinality as the subject.",
- },
+        'lang': 'bash',
+       },
+      ],
+      'final': 'Ingestion stopped at the agent, the logger redacted at the source, the indexed data purged and verified, and a pattern monitor that catches the next one in minutes.',
+     },
+    ],
+    'mistakes': [
+     {
+      'title': 'Putting an identifier in a custom metric tag',
+      'wrong': 'statsd.increment("orders.placed", tags=["customer_id:" + cid])',
+      'right': 'statsd.increment("orders.placed", tags=["env:prod", "channel:web"])',
+      'why': 'Custom metrics are billed by distinct metric and tag combinations, so an identifier tag multiplies the cost by the number of values and grows forever. It is also useless as a metric: a query that groups by customer is a query about one customer, which belongs in a log or a trace. You find it as a custom metrics line on the invoice that grew without a traffic change. Keep metric tags bounded, and put identifiers where the storage is built for them.',
+     },
+     {
+      'title': 'Creating monitors in the UI and never reviewing them',
+      'wrong': '# a monitor created during an incident, with a threshold nobody remembers setting',
+      'right': '# monitors as code, reviewed, with a runbook in the message',
+      'why': 'Monitors are cheap to create, so they accumulate: overlapping thresholds, duplicate coverage, and alerts nobody can explain. The one that fires at 03:00 has no runbook and no owner, and the team learns to ignore the channel. You find it as a firing count that dwarfs the number of incidents. Keep monitors in code with an owner, a runbook link and a message that says what to do, and delete the ones that have never been acted on.',
+     },
+     {
+      'title': 'Sending every log line because storage is cheap',
+      'wrong': '# the agent forwards every file it finds, including health checks and debug',
+      'right': '# exclusion filters for health checks and debug, and indexing only what is queried',
+      'why': 'Log ingestion is billed per gigabyte and indexing is billed again, so the noisiest source is usually the largest line on the invoice: health check logs, debug lines in a hot loop, a request body logged in full. The data is also unusable, because searching it costs the same as storing it. You find it as a log volume chart dominated by one service. Exclude what nobody will query, structure what you keep, and index the fields you actually filter on.',
+     },
+     {
+      'title': 'Turning on APM at full sampling and never touching retention',
+      'wrong': '# 100 percent of spans kept, no retention filters',
+      'right': '# head sample at 10 percent, retention filters keeping all errors and slow traces',
+      'why': 'Spans are the largest data volume in most accounts, and a hundred percent of them is a bill that grows with traffic for data almost nobody reads. But sampling everything at one percent loses exactly the traces people ask about, which are the errors and the slow ones. You find it as either a bill line or a support ticket you cannot answer. Sample the baseline low and keep the interesting traces at full fidelity.',
+     },
+     {
+      'title': 'Configuring the platform by clicking',
+      'wrong': '# dashboards, monitors and pipelines built in the UI, in one account',
+      'right': '# monitors and dashboards in terraform, pipelines in code, reviewed',
+      'why': 'Anything configured by clicking exists in one account with no review and no way to recreate it, so a second environment is a copy that drifts and an accidental deletion is unrecoverable. The same argument as infrastructure as code, and the same failure: the configuration that pages someone at 03:00 has no history. You find it as a monitor nobody can explain and a rebuild that takes a week. Keep monitors and dashboards in terraform or the API, reviewed like code.',
+     },
+    ],
+    'interview': [
+     {
+      'q': 'What are the three parts of Datadog, and which one do you operate?',
+      'a': 'The agent on each host or container, the hosted platform of services, and the bill. You operate the agent, and it decides what the platform receives and how it is tagged, which is why a tagging mistake is a cost and a query problem rather than a cosmetic one.',
+     },
+     {
+      'q': 'What do you get before writing any instrumentation?',
+      'a': 'Host metrics from the agent, plus whatever the integrations collect: Postgres connections, JVM heap, nginx upstream latency, container restarts. That baseline answers most production questions. The catch is the collection interval, which averages away a short spike, so the same incident can look calm here and obvious in a local log.',
+     },
+     {
+      'q': 'A monitor fires every night at 3am and nobody acts. What do you change?',
+      'a': 'Either the monitor or the rotation. If the condition is real but harmless, it should not page: make it a ticket, widen the window, or make it composite with a condition that means someone is affected. If it fires and is acknowledged without action, it is training the rotation to ignore the pager, which is worse than deleting it.',
+     },
+     {
+      'q': 'How do you stop one outage from producing forty pages?',
+      'a': 'Composites. A service monitor fires only when its dependency is not already alerting, so the database team is paged once instead of every team above it. Keep the tree one level deep, name it after the symptom, and test it by forcing an underlying monitor into alert.',
+     },
+     {
+      'q': 'How do you decide what a span is?',
+      'a': 'A span is a unit you would optimise: an HTTP handler, a database call, a cache call, an outbound request. Anything finer is noise, anything coarser hides where the time went. And every span carries service, resource, env and version, because version is what answers "did the deploy cause this".',
+     },
+     {
+      'q': 'Head-based or tail-based sampling?',
+      'a': 'Head-based is cheap and gives a consistent picture but drops the rare slow trace, because the decision is made before the request finishes. Tail-based keeps the interesting traces, including the errors and the slow ones, and costs more to run because the decision happens after all the spans are in.',
+     },
+     {
+      'q': 'A trace stops at one service. What is wrong?',
+      'a': 'Either the outbound client was not instrumented, so a new trace id was created, or the header was dropped by a proxy or a header allow-list, or the service received the context and started a new root anyway. The check is one request, then search the trace id and count the services in the flame graph.',
+     },
+     {
+      'q': 'How do you keep logs from becoming the biggest line on the invoice?',
+      'a': 'Filter at the agent: exclude health checks and debug lines, mask tokens, and send verbose logs to an archive rather than an index. Then set retention per index rather than globally. The classic mistake is a debug line that prints a request body from every pod and is indexed for thirty days.',
+     },
+     {
+      'q': 'Why is a request id in a metric tag a bug?',
+      'a': 'Because the billing unit is the series, which is the metric name times the distinct combination of tag values. A request id makes one series per request, and the invoice follows. High-cardinality values belong in traces and logs, where the cost model expects them; metric tags should be a bounded set you can enumerate.',
+     },
+     {
+      'q': 'When would you use an anomaly monitor instead of a threshold?',
+      'a': 'When the metric has a real daily or weekly shape, such as traffic or signups, so a static threshold either pages every night or misses the drop. Direction matters: below for a traffic drop, above for errors. It needs enough history and a band tuned against a known incident, and a threshold stays the right answer for anything with a genuine fixed limit.',
+     },
+     {
+      'q': 'What does an outlier monitor add over a group-by threshold?',
+      'a': 'It compares each group against its peers at the same moment, so one bad pod among twenty healthy ones shows up even though the aggregate looks fine. A threshold on the group-by average hides exactly that case.',
+     },
+     {
+      'q': 'How do you silence alerts during a deploy without muting them forever?',
+      'a': 'A downtime scoped by tag rather than by monitor, created by the pipeline for the deploy window, so one call covers every monitor for that service and the end time is automatic. Muting monitor by monitor is how a deploy becomes a list someone forgets to reverse.',
+     },
+     {
+      'q': 'What does the service map give you that a dashboard cannot?',
+      'a': 'What actually called what, from the traces, with rate, errors and latency per edge. So it shows the undocumented dependency, the service calling a database directly, and the old version still taking traffic. Read it upstream and downstream: the first node that goes red is the cause, the ones above it are symptoms.',
+     },
+     {
+      'q': 'What is the difference between CSPM and workload security?',
+      'a': 'CSPM reads your cloud configuration and checks it against rules, such as a public bucket or a security group open to the world, so it finds misconfiguration before it is exploited. Workload security watches runtime behaviour, such as a shell spawned in a web container, so it finds the exploitation. Both are only useful if the finding routes to an owner, which means the same tags on the cloud resources.',
+     },
+     {
+      'q': 'Why put monitors in Terraform?',
+      'a': 'So a threshold change is reviewable and revertible, and so a monitor deleted by a refactor is visible in the plan. Import the existing ones first, keep notification targets in per-environment variables, and read the plan for deletions specifically, because a missing alert is invisible until the incident it would have caught.',
+     },
+    ],
+    'practice': [
+     {
+      'task': "Design and apply a tag schema across one service's metrics, logs and traces.",
+      'good': 'A written list of tags with bounded values and the question each one answers. The same tags on the agent config, the log lines and the span attributes. A dashboard and a monitor scoped by them. And the evidence: one query that works identically against all three signals because the tags match.',
+     },
+     {
+      'task': 'Cut a Datadog bill by a quarter without losing a signal anyone uses.',
+      'good': 'A breakdown by meter, the specific cause per meter, and the fix per cause: a high cardinality tag dropped, a noisy log source excluded, a trace sample lowered with retention filters keeping errors and slow traces. The list of what was queried before the change, and a check that every query still works after it.',
+     },
+     {
+      'task': 'Move a set of monitors into code and delete the ones that never fired usefully.',
+      'good': 'Monitors defined in terraform with a name, an owner tag, a runbook link and a severity. The firing history for each, with the ones that were never acted on deleted rather than ported. And a pipeline that applies the changes on merge, so a monitor edited in the UI is reverted.',
+     },
+    ],
+    'next': [
+     [
+      'Datadog documentation: the agent and its configuration',
+      'https://docs.datadoghq.com/agent/configuration/agent-configuration-files/',
+     ],
+     [
+      'Datadog documentation: tagging best practices',
+      'https://docs.datadoghq.com/getting_started/tagging/',
+     ],
+     [
+      'Datadog documentation: monitors, composite monitors and notification routing',
+      'https://docs.datadoghq.com/monitors/types/',
+     ],
+     [
+      'Datadog documentation: custom metrics and cardinality',
+      'https://docs.datadoghq.com/account_management/billing/custom_metrics/',
+     ],
+    ],
 }
