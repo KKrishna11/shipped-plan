@@ -123,7 +123,7 @@ if (row.deviceId && row.deviceId !== req.deviceId) return res.status(400).json({
      'code': '''\\d refresh_tokens
  id | user_id | token_hash | created_at
 ----+---------+------------+------------
-  1 |    9182 | \\x9f...    | 2025-08-01        <- the only row, four months old''',
+  1 |    9182 | \\x9f2c41ab77e0 | 2025-08-01        <- the only row, four months old''',
      'lang': 'sql'},
     {'text': 'Add a family model, rotation, and an absolute cap, so a token has a life and a lineage.',
      'code': '''ALTER TABLE refresh_tokens
@@ -403,7 +403,9 @@ async function withAuth(req) {
    {'step': 'Two client classes with different lifetimes, because a CI runner and a laptop are not the same risk.',
     'code': '''# interactive (laptop, editor): 30 day idle, 90 day absolute, rotate on use
 # machine (CI): 7 day absolute, no rotation on use, one token per runner, labelled
-CREATE TABLE refresh_tokens (..., class TEXT NOT NULL CHECK (class IN ('interactive','machine')));''',
+ALTER TABLE refresh_tokens
+  ADD COLUMN class TEXT NOT NULL DEFAULT 'interactive'
+    CHECK (class IN ('interactive', 'machine'));''',
     'lang': 'sql'},
    {'step': 'Machine tokens are labelled with the repository and workflow that created them, so a leaked one is traceable and revocable in bulk.',
     'code': '''INSERT INTO refresh_tokens (token_hash, family_id, user_id, class, label)
@@ -448,7 +450,8 @@ CREATE TABLE refresh_tokens (token_hash BYTEA PRIMARY KEY, family_id UUID REFERE
   used_at TIMESTAMPTZ, replaced_by BYTEA, revoked_at TIMESTAMPTZ, expires_at TIMESTAMPTZ);''',
     'lang': 'sql'},
    {'text': 'Claim atomically, then branch on the three outcomes: fresh, grace, reuse.',
-    'code': '''const row = await claim(hash);            // UPDATE ... WHERE used_at IS NULL RETURNING family_id
+    'code': '''const row = await claim(hash);   // one atomic UPDATE: SET used_at = now() WHERE token_hash = $1
+                                 // AND used_at IS NULL RETURNING family_id
 if (row) return issuePair(row.family_id);
 const seen = await byHash(hash);
 if (seen?.usedAt && now() - seen.usedAt < 20_000) return pairFor(seen.replacedBy);
@@ -529,3 +532,334 @@ echo "access refused after $(( $(date +%s) - t0 ))s"''',
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "practical", "system design", "practical",
  "system design", "debugging", "practical", "system design", "practical"]
+C = []
+
+C.append({
+ "name": "Scopes and downscoping on refresh",
+ "lang": "python",
+ "body": "A refresh token carries the authority it was issued with, and the refresh grant lets the client ask for less, never more. That asymmetry is the point: a long lived credential should be able to shrink as the client needs less, and a client that asks for a wider scope on refresh must be refused or sent back through the interactive flow where the user can actually consent. Downscoping is how you give a background job a read only token from a session that also has write access, and how you reduce the blast radius of a token that lives in a device you no longer fully trust. Implement it as an intersection, not a replacement: the issued token gets the requested scopes if they are a subset of what the refresh token holds, and a request for anything outside that subset is an invalid scope error, not a silent widening. Then enforce the scope at the resource server per endpoint, because a scope the client holds but the API never checks is decoration. The mistake people make is treating scopes as labels that describe the client rather than as limits the token enforces, so a refresh quietly returns the original full scope and every downscope is theatre.",
+ "code": """# refresh can narrow the grant, never widen it
+class InvalidScope(Exception):
+    pass
+
+ISSUED = {"openid", "orders:read", "orders:write", "profile"}
+
+def refresh(requested, held=ISSUED):
+    asked = set(requested) if requested else set(held)
+    if not asked:
+        raise InvalidScope("no scopes requested")
+    if not asked.issubset(held):
+        raise InvalidScope("requested scope exceeds the refresh token: %s"
+                           % ", ".join(sorted(asked - held)))
+    return {"scope": " ".join(sorted(asked)), "downscoped": asked != set(held)}
+
+print(refresh(None))                                  # same authority back
+print(refresh(["orders:read"]))                       # a read only token for a job
+try:
+    print(refresh(["orders:read", "admin:all"]))      # wider than the grant
+except InvalidScope as exc:
+    print("refused:", exc)
+
+# the resource server still has to check the scope it received
+def require_scope(token, needed):
+    return needed in token["scope"].split()
+
+read_only = refresh(["orders:read"])
+print("can read:", require_scope(read_only, "orders:read"),
+      "can write:", require_scope(read_only, "orders:write"))""",
+})
+
+C.append({
+ "name": "Refresh endpoint security: CSRF, CORS and the cookie",
+ "lang": "js",
+ "body": "The refresh endpoint is the most valuable unauthenticated looking endpoint you have, because a successful call mints a fresh access token. If the refresh token lives in a cookie, the browser will attach it to a cross site request, which is a CSRF problem even though the attacker cannot read the response: they can still force a refresh, and in some designs force a new session. The defences are the usual cookie ones plus one more. Set the cookie HttpOnly so script cannot read it, Secure so it never travels in clear, SameSite=Strict or Lax so a cross site form post does not carry it, and scope the path to the refresh endpoint so it is not sent with every request. Require a CSRF token that the page holds in memory and the server can verify, and require POST, never GET, so the endpoint cannot be triggered by an image tag. CORS is not a defence here, it only controls whether script can read a response, so treat an absent CORS header as no protection at all and never add a wildcard origin with credentials. Rate limit by session and by IP, and log every refresh with the session id so a burst is visible. The mistake people make is putting the refresh token in local storage to avoid the CSRF work, which trades a cross site request forgery risk for a full token theft on any script injection.",
+ "code": """// the refresh endpoint, with the cookie and CSRF rules that matter
+const express = require("express");
+const crypto = require("crypto");
+const app = express();
+app.use(express.json());
+
+const csrf = new Map();   // session id -> token, in a real service this is the session store
+
+app.post("/auth/csrf", (req, res) => {
+  const sid = req.cookies ? req.cookies.sid : undefined;
+  if (!sid) return res.status(401).json({ error: "no_session" });
+  const token = crypto.randomBytes(32).toString("base64url");
+  csrf.set(sid, token);
+  res.json({ csrfToken: token });
+});
+
+app.post("/auth/refresh", (req, res) => {
+  const sid = req.cookies && req.cookies.sid;
+  const presented = req.get("x-csrf-token");
+  if (!sid || !presented || csrf.get(sid) !== presented) {
+    return res.status(403).json({ error: "csrf_failed" });
+  }
+  res.cookie("sid", sid, {
+    httpOnly: true,
+    secure: true,
+    sameSite: "strict",
+    path: "/auth/refresh",
+    maxAge: 30 * 24 * 60 * 60 * 1000,
+  });
+  return res.json({ accessToken: "minted-on-the-server", expiresIn: 900 });
+});
+
+// a GET refresh is a CSRF hole: an image tag can trigger it, so refuse it outright
+app.get("/auth/refresh", (req, res) => res.status(405).json({ error: "use_post" }));
+
+app.listen(8080, () => console.log("refresh endpoint on 8080"));""",
+})
+
+C.append({
+ "name": "Signing key rotation",
+ "lang": "python",
+ "body": "Access tokens are verified with a key, and that key cannot live forever: it is in configuration, in a vault, in more than one service, and eventually someone leaves or something leaks. Rotation is the process of changing it without a single failed request, and it depends on two things being true. First, every token names the key that signed it, in the kid header, and the verifier selects the key by that id rather than assuming there is one. Second, verifiers fetch a key set from a published endpoint and cache it with a bounded lifetime, so a new key appears without a redeploy. The safe sequence is: publish the new key alongside the old one, start signing with the new kid, keep verifying the old one until every token signed with it has expired, then remove the old key. If you are the verifier, a token with an unknown kid should trigger one refresh of the key set and then fail, not fail immediately and not retry on every request. Publish the rotation as a scheduled job with an overlap window longer than the longest token lifetime. The mistake people make is rotating the signing key and the verification configuration in one deploy, which invalidates every token in flight and signs every user out at once.",
+ "code": """# rotation with an overlap: publish both keys, sign with the new one, retire the old
+import base64, hashlib, json, time
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+def kid_of(pub):
+    nums = pub.public_numbers()
+    jwk = {"crv": "P-256", "kty": "EC",
+           "x": b64(nums.x.to_bytes(32, "big")), "y": b64(nums.y.to_bytes(32, "big"))}
+    canon = json.dumps(jwk, separators=(",", ":"), sort_keys=True)
+    return b64(hashlib.sha256(canon.encode()).digest())[:16]
+
+old_key = ec.generate_private_key(ec.SECP256R1())
+new_key = ec.generate_private_key(ec.SECP256R1())
+keys = {kid_of(old_key.public_key()): old_key, kid_of(new_key.public_key()): new_key}
+
+def sign(key, claims):
+    header = {"alg": "ES256", "kid": kid_of(key.public_key()), "typ": "JWT"}
+    body = dict(claims, iat=int(time.time()), exp=int(time.time()) + 900)
+    signing = b64(json.dumps(header, separators=(",", ":")).encode()) + "." + \
+              b64(json.dumps(body, separators=(",", ":")).encode())
+    return signing + "." + b64(key.sign(signing.encode(), ec.ECDSA(hashes.SHA256())))
+
+def verify(token, known):
+    header = json.loads(base64.urlsafe_b64decode(token.split(".")[0] + "=="))
+    kid = header.get("kid")
+    if kid not in known:
+        return "unknown kid, refresh the key set once and fail"
+    return "verified with " + kid
+
+old_token = sign(old_key, {"sub": "user-41"})
+new_token = sign(new_key, {"sub": "user-41"})
+
+print("step 1, both keys published:", len(keys), "keys")
+print("old token still valid:", verify(old_token, keys))
+print("new token valid:", verify(new_token, keys))
+
+del keys[kid_of(old_key.public_key())]        # after the overlap window, retire the old key
+print("old token after retirement:", verify(old_token, keys))
+print("new token after retirement:", verify(new_token, keys))""",
+})
+
+C.append({
+ "name": "Observability of refresh failures",
+ "lang": "python",
+ "body": "Refresh is where session problems surface first, so the metrics you keep decide how fast you find them. Count refresh attempts by outcome: success, invalid grant, reuse detected, expired, scope refused, and rate limited. Those five failures mean completely different things. A rising invalid grant rate with a normal user count usually means clients are retrying with a token they already rotated, which is a concurrency bug rather than an attack. A spike in reuse detection means either a stolen token being replayed or a client that stores the old refresh token after a successful rotation, and both need a human quickly. Expired rising is a lifetime policy problem. Rate limited rising is either an attack or a client in a retry loop. Alongside the counts, track the age of the refresh token at use, the time between access token expiry and the next refresh, and the fraction of sessions that never refresh at all, which is the silent churn nobody notices. Emit all of it with the client id and the session id, never the token. The mistake people make is logging only that a refresh failed, without the reason, which turns a rotation bug and a credential stuffing attempt into the same line in the log.",
+ "code": """# refresh outcomes, counted by reason, so a bug and an attack look different
+import re
+from collections import Counter
+
+LOG = [
+    "refresh client=web session=s1 outcome=success age_h=2",
+    "refresh client=web session=s2 outcome=invalid_grant reason=already_rotated age_h=2",
+    "refresh client=web session=s3 outcome=reuse_detected family=f9 age_h=30",
+    "refresh client=mobile session=s4 outcome=success age_h=1",
+    "refresh client=mobile session=s5 outcome=expired age_h=744",
+    "refresh client=web session=s6 outcome=rate_limited age_h=2",
+    "refresh client=web session=s7 outcome=reuse_detected family=f9 age_h=30",
+]
+
+outcome = Counter()
+by_client = Counter()
+reuse_families = Counter()
+field = re.compile(r"(\\w+)=(\\S+)")
+
+for line in LOG:
+    fields = dict(field.findall(line))
+    key = fields.get("outcome", "unknown")
+    if "reason" in fields:
+        key += ":" + fields["reason"]
+    outcome[key] += 1
+    by_client[fields.get("client", "?")] += 1
+    if fields.get("outcome") == "reuse_detected":
+        reuse_families[fields.get("family", "?")] += 1
+
+total = sum(outcome.values())
+print("refresh attempts:", total)
+for reason, count in outcome.most_common():
+    print("  %-28s %3d  %5.1f%%" % (reason, count, 100.0 * count / total))
+print("by client:", dict(by_client))
+print("families with reuse:", dict(reuse_families), "-> page someone")
+
+# the alert that matters: reuse above a small absolute count in a five minute window
+ALERT_REUSE = 2
+if reuse_families and sum(reuse_families.values()) >= ALERT_REUSE:
+    print("ALERT: reuse detection above threshold, revoke the families and investigate")""",
+})
+
+C.append({
+ "name": "SSO and single logout",
+ "lang": "http",
+ "body": "With SSO, the identity provider holds the session and your application holds a refresh token, and those two lifetimes drift apart unless you connect them. The user signs out at the provider, the provider session ends, and your refresh token still works, so the next refresh mints a token for a user who believes they are signed out. Closing that gap needs three things. RP initiated logout: your sign out calls the provider's end session endpoint with an id_token_hint and a post_logout_redirect_uri, so the provider session ends too. Back channel logout: the provider calls a logout endpoint on your application with a logout token carrying the subject and the session id, and you revoke every refresh token for that session, which covers the case where the user signed out from a different application. And a short access token lifetime, so the window between a provider logout and your application noticing is minutes rather than hours. Key your local session on the provider's session id where it is available, so a back channel logout can find exactly the right sessions instead of guessing by subject. The mistake people make is treating local sign out as complete, which leaves the provider session alive and signs the user straight back in on the next visit.",
+ "code": """POST /connect/logout HTTP/1.1
+Host: idp.example.com
+Content-Type: application/x-www-form-urlencoded
+
+id_token_hint=eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTQxIn0.c2ln&
+post_logout_redirect_uri=https%3A%2F%2Fapp.example.com%2Fsigned-out&
+state=6f1a2b3c
+
+---
+
+POST /auth/backchannel-logout HTTP/1.1
+Host: app.example.com
+Content-Type: application/x-www-form-urlencoded
+
+logout_token=eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.eyJzdWIiOiJ1c2VyLTQxIiwic2lkIjoiUzEyMyJ9.c2ln
+
+---
+
+-- on receipt: verify the logout token, then revoke by session, not by user guess
+UPDATE refresh_tokens
+SET revoked_at = now(), revoked_reason = 'backchannel_logout'
+WHERE sso_session_id = 'S123' AND revoked_at IS NULL;
+
+-- and end the local session that pointed at it
+DELETE FROM sessions WHERE sso_session_id = 'S123';""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Rotating the signing key and the verifier in one deploy",
+  "wrong": "The new signing key replaces the old one in the same release that removes the old key from every verifier, so every access token issued before the deploy is invalid the moment it lands.",
+  "right": "Publish the new key alongside the old, sign with the new kid, keep verifying the old one until its tokens expire, then retire it, with an overlap longer than the longest token lifetime.",
+  "why": "Rotation is a two phase rollout, not a swap. The kid header and a cacheable key set are what make the overlap possible without a redeploy.",
+ },
+ {
+  "title": "Logging that a refresh failed and nothing else",
+  "wrong": "The log says refresh failed, once per failure, so a rotation bug that makes every client retry with a stale token looks identical to a credential stuffing attempt.",
+  "right": "Count by outcome and reason: success, invalid grant with already rotated, reuse detected, expired, scope refused, rate limited, with client id and session id attached.",
+  "why": "Each reason has a different owner and a different fix. Without the reason the metric is only useful for knowing that something is wrong.",
+ },
+ {
+  "title": "Signing out locally and calling the session closed",
+  "wrong": "The application clears its cookie and revokes its own session, while the identity provider session stays alive and the refresh token keeps minting access tokens.",
+  "right": "RP initiated logout to end the provider session, back channel logout to revoke sessions created by other applications, and short access token lifetimes to bound the gap.",
+  "why": "With SSO there are two sessions, and ending one leaves the other. The next visit signs the user straight back in, which is exactly what they thought they had prevented.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "Can a client ask for a wider scope on refresh?",
+  "a": "No. The refresh grant can only narrow: the issued token gets the requested scopes if they are a subset of what the refresh token holds, and anything outside that subset is an invalid scope error. Widening requires a new interactive flow so the user can consent. Otherwise a long lived credential would be able to grow its own authority."},
+ {"q": "What are the defences on a refresh endpoint that uses a cookie?",
+  "a": "HttpOnly, Secure and SameSite on the cookie, path scoped to the refresh endpoint, a CSRF token verified server side, POST only so an image tag cannot trigger it, rate limiting by session and IP, and logging with the session id. CORS does not help, since it only controls whether script can read a response, not whether the request is sent."},
+ {"q": "Walk me through rotating a token signing key with no downtime.",
+  "a": "Publish the new public key in the key set next to the old one, switch signing to the new kid, keep the old key available for verification until every token it signed has expired, then remove it. Verifiers select by kid and refresh the cached key set once when they see an unknown kid. The overlap window has to exceed the longest token lifetime."},
+ {"q": "Which refresh metrics would you alert on, and why those?",
+  "a": "Reuse detection count, because it means a stolen or mis-stored token, and invalid grant with an already rotated reason, because it usually means clients are racing or keeping the old token. Then expired and rate limited, which catch lifetime policy mistakes and retry loops. Counts by client id separate one bad client from a fleet wide bug."},
+ {"q": "A user signs out at the identity provider. What still works in your application?",
+  "a": "Without extra work, the refresh token still works, so access tokens keep being minted for a user who thinks they are signed out. RP initiated logout ends the provider session, back channel logout revokes the sessions the provider tells you about, and short access token lifetimes bound the window where a token is still valid."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "system design", "debugging", "debugging"])
+
+PAGE["concepts"][0]["code"] = '''// two credentials, two audiences, two lifetimes
+const access = { ttlSeconds: 15 * 60, audience: "api.example.com", presentedTo: "your API" };
+const refresh = { ttlSeconds: 30 * 86400, audience: "auth.example.com", presentedTo: "the token endpoint only" };
+
+// the server keeps a record, so the refresh token can be revoked
+const INSERT_REFRESH = `
+INSERT INTO refresh_tokens (token_hash, family_id, user_id, client_id, expires_at, created_at)
+VALUES ($1, $2, $3, $4, now() + interval '30 days', now())
+RETURNING id`;
+
+console.log("access token:", access.ttlSeconds / 60, "minutes, for", access.audience);
+console.log("refresh token:", refresh.ttlSeconds / 86400, "days, for", refresh.audience);
+console.log(INSERT_REFRESH.trim().split("\\n")[0]);'''
+
+PAGE["concepts"][3]["code"] = '''# policy, written down where the code can read it
+from datetime import datetime, timedelta
+
+IDLE = timedelta(days=30)
+ABSOLUTE = timedelta(days=90)
+
+class TokenExpired(Exception):
+    pass
+
+class Family:
+    def __init__(self, family_id, created_at):
+        self.id = family_id
+        self.created_at = created_at
+
+def now():
+    return datetime(2026, 3, 1, 12, 0, 0)
+
+def issue(family_id, expires_at):
+    return {"family": family_id, "expires_at": expires_at}
+
+def new_pair(family, clock=now):
+    t = clock()
+    if family.created_at + ABSOLUTE <= t:
+        raise TokenExpired("family_age")          # rotation never extends the cap
+    return issue(family.id, expires_at=min(t + IDLE, family.created_at + ABSOLUTE))
+
+young = Family("f1", now() - timedelta(days=10))
+print("young family expires:", new_pair(young)["expires_at"])
+
+late = Family("f3", now() - timedelta(days=75))
+print("capped by the absolute deadline:", new_pair(late)["expires_at"],
+      "cap is", late.created_at + ABSOLUTE)
+
+old = Family("f2", now() - timedelta(days=95))
+try:
+    new_pair(old)
+except TokenExpired as exc:
+    print("refused:", exc)'''
+
+PAGE["concepts"][5]["code"] = '''// client: one refresh in flight, everyone else awaits the same promise
+let inFlight = null;
+function refresh() {
+  inFlight ??= doRefresh().finally(() => { inFlight = null; });
+  return inFlight;
+}
+
+// server: a 20 second grace window returns the same pair instead of revoking the family
+async function handleRefresh(row, res, deps) {
+  if (row.usedAt && Date.now() - row.usedAt < 20_000 && row.replacedBy) {
+    return res.json(await deps.pairFor(row.replacedBy));      // idempotent, not theft
+  }
+  if (row.usedAt) {
+    await deps.revokeFamily(row.familyId);
+    return res.status(400).json({ error: "invalid_grant" });
+  }
+  return res.json(await deps.issuePair(row.familyId));
+}
+
+module.exports = { refresh, handleRefresh };'''
+
+PAGE["concepts"][6]["code"] = '''// client binding on refresh: cheap, and it stops cross client redemption
+async function checkBinding(row, req, res, deps) {
+  if (row.clientId !== req.clientId) {
+    await deps.revokeFamily(row.familyId);
+    return res.status(400).json({ error: "invalid_grant" });
+  }
+  // a device id recorded at issue, checked at refresh, resettable through re-authentication
+  if (row.deviceId && row.deviceId !== req.deviceId) {
+    return res.status(400).json({ error: "invalid_grant" });
+  }
+  return null;
+}
+
+module.exports = { checkBinding };'''
