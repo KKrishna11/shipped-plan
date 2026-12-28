@@ -508,7 +508,295 @@ for case in SUITE:
 
 assert results[0]["ok"] and results[1]["ok"]
 assert results[-1]["critical"] == ["unapproved_commit"], "a critical failure must block the release"''',
-               'lang': 'python'}],
+               'lang': 'python'},
+  {"name": "Workflow or agent: the line interviewers are testing",
+   "body": "A workflow has control flow you wrote: step one, then step two, with the model filling in a slot. An agent hands the choice of next step to the model. That single difference decides your cost, your test strategy and your failure modes, so answer with the distinction before you answer with a framework. Choose a workflow when the steps are known and the same every time, because it is cheap, repeatable and testable without a model in the loop. Choose an agent when the path depends on what the data turns out to be, and pay for it with a step cap, an eval set and a trace somebody reads. Many production systems are one workflow with one agentic step inside it, and that is a good answer, not a compromise.",
+   "code": r'''# a workflow: the control flow is yours, the model only fills a slot
+def extract_order_id(text):
+    digits = "".join(ch if ch.isdigit() else " " for ch in text).split()
+    return digits[0] if digits else None
+
+def handle_ticket(text):
+    if "refund" in text.lower():
+        return {"route": "billing", "order": extract_order_id(text)}
+    return {"route": "general", "order": None}
+
+print(handle_ticket("please refund order 8841"))
+# {'route': 'billing', 'order': '8841'}
+print(handle_ticket("where is my parcel"))
+# {'route': 'general', 'order': None}
+
+# the agent version does the same job with the route chosen by the model.
+# what you pay for that: an eval set, a step cap, and a trace someone reads.''',
+   "lang": "python"},
+  {"name": "ReAct: thought, action, observation",
+   "body": "ReAct is the loop most agents still run: the model writes a thought, names one action, your code runs it, and the observation comes back into the context before the next thought. Written as a text protocol it is easy to read and easy to break, which is why the first version of most agents is a parser like the one below. Three rules make it reliable: one action per turn, an observation for every action including failures, and a hard stop when the model produces neither an action nor a final answer. The moment you trust free text instead of a schema you are debugging a parser, so move to tool calling as soon as the shape is settled.",
+   "code": r'''import re
+
+TOOLS = {
+    "get_order": lambda oid: '{"status": "in transit", "eta": "2 days"}',
+    "search_kb": lambda q: "d3: damaged items are refunded in full",
+}
+
+def parse_action(turn):
+    m = re.search(r"Action:\s*(\w+)\((.*)\)", turn)
+    if not m:
+        return None, None
+    return m.group(1), m.group(2).strip().strip("\"'")
+
+SCRIPT = [
+    'Thought: I need the order status first.\nAction: get_order("8841")',
+    'Thought: it is in transit, that answers the question.\nFinal: Order 8841 is in transit, two more days.',
+]
+
+def react(turns):
+    trace = []
+    for turn in turns:
+        if "Final:" in turn:
+            trace.append(("final", turn.split("Final:", 1)[1].strip()))
+            return trace
+        name, arg = parse_action(turn)
+        if name is None:
+            trace.append(("stop", "no action and no final answer"))
+            return trace
+        fn = TOOLS.get(name)
+        trace.append((name, fn(arg) if fn else "no tool named %s" % name))
+    trace.append(("stop", "turn limit reached"))
+    return trace
+
+for kind, value in react(SCRIPT):
+    print(kind, "->", value)
+# get_order -> {"status": "in transit", "eta": "2 days"}
+# final -> Order 8841 is in transit, two more days.''',
+   "lang": "python"},
+  {"name": "Plan and execute, with a verification step",
+   "body": "Plan-and-execute asks for the whole plan up front, then runs it step by step. It is cheaper than re-asking the model every step and it makes progress visible to a user, which is why it suits multi-minute tasks. The risk is a plan built on an assumption the first step disproves. Attach a check to each step and stop the run when a check fails, instead of pushing on and reporting success. Keep plans short (three to six steps), let a step be re-planned rather than the whole plan, and never let the plan itself authorise a write: the write still needs its own approval.",
+   "code": r'''def plan(request):
+    return ["find_order", "check_policy", "propose_refund"]
+
+def run_step(step, state):
+    if step == "find_order":
+        state["order"] = {"id": "8841", "amount": 2400, "age_days": 12}
+    elif step == "check_policy":
+        state["policy"] = state["order"]["age_days"] <= 30
+    elif step == "propose_refund":
+        state["proposal"] = {"amount": state["order"]["amount"]} if state["policy"] else None
+    return state
+
+def verify(step, state):
+    if step == "find_order":
+        return "order" in state
+    if step == "check_policy":
+        return "policy" in state
+    return state.get("proposal") is not None
+
+state, trace = {}, []
+for step in plan("refund 8841"):
+    state = run_step(step, state)
+    ok = verify(step, state)
+    trace.append((step, ok))
+    if not ok:
+        trace.append(("replan", "policy failed, route to a human"))
+        break
+
+print(trace)
+# [('find_order', True), ('check_policy', True), ('propose_refund', True)]
+print(state.get("proposal"))
+# {'amount': 2400}''',
+   "lang": "python"},
+  {"name": "Memory: context, summary and the facts you cannot lose",
+   "body": "An agent needs three kinds of memory and they have different rules. The context window holds the last few turns verbatim and is bounded by the model. A running summary compresses what fell out, and a model wrote it, so it can drop a caveat or turn a maybe into a yes. A facts store holds the values you extracted, keyed and typed, and it is the only one you can trust across a restart. Put anything a user will see a number from in the facts store, keep the source id beside it, and let the summary carry narrative only. Long-term memory, the vector store of past runs, is a retrieval problem, so it needs the same access control and freshness checks as any other retrieved data.",
+   "code": r'''MAX_TURNS = 3
+
+class Memory:
+    def __init__(self):
+        self.turns = []        # verbatim, bounded
+        self.facts = {}        # extracted, never dropped
+        self.summary = ""      # written by a model, may lose a caveat
+
+    def add(self, role, text):
+        self.turns.append({"role": role, "text": text})
+        if len(self.turns) > MAX_TURNS:
+            dropped = self.turns.pop(0)
+            self.summary = (self.summary + " " + dropped["text"][:40]).strip()
+
+    def fact(self, key, value, source):
+        self.facts[key] = {"value": value, "source": source}
+
+    def prompt(self):
+        return {"summary": self.summary, "facts": dict(self.facts), "turns": list(self.turns)}
+
+m = Memory()
+m.fact("order_id", "8841", "message 1")
+for i in range(5):
+    m.add("user", "message %d about order 8841" % i)
+
+p = m.prompt()
+print(len(p["turns"]), p["facts"])
+# 3 {'order_id': {'value': '8841', 'source': 'message 1'}}
+print(p["summary"][:44])
+# message 0 about order 8841 message 1 about''',
+   "lang": "python"},
+  {"name": "Retrieval as a tool: grounding, citations and abstention",
+   "body": "When an agent needs a fact it does not have, the tool it calls is retrieval, and retrieval has three obligations. It returns evidence with ids, so the answer can cite and a reviewer can check. It returns nothing when nothing matches, so the agent can abstain instead of inventing. It is scored on the same eval set as the answer, because a wrong document produces a confident wrong answer that no amount of prompt work fixes. Keep the retrieved text out of the instruction position in the prompt, and treat a document that contains instructions as hostile content rather than as a command.",
+   "code": r'''DOCS = {
+    "d1": "Refunds are issued to the original payment method within 5 working days.",
+    "d2": "An order can be refunded up to 30 days after delivery.",
+    "d3": "Damaged items are replaced or refunded in full, and the return is free.",
+}
+
+def retrieve(query, k=2):
+    words = set(query.lower().split())
+    scored = []
+    for doc_id, text in DOCS.items():
+        overlap = len(words & set(text.lower().split()))
+        if overlap:
+            scored.append((overlap, doc_id))
+    scored.sort(reverse=True)
+    return [{"id": d, "text": DOCS[d]} for _, d in scored[:k]]
+
+def answer(query, evidence):
+    if not evidence:
+        return {"answer": None, "abstain": True, "citations": []}
+    return {"answer": evidence[0]["text"], "abstain": False,
+            "citations": [e["id"] for e in evidence]}
+
+ev = retrieve("refund damaged item")
+print([e["id"] for e in ev])                            # ['d3', 'd2']
+print(answer("refund damaged item", ev)["citations"])    # ['d3', 'd2']
+print(answer("what is the warranty on a laptop", retrieve("warranty laptop")))
+# {'answer': None, 'abstain': True, 'citations': []}''',
+   "lang": "python"},
+  {"name": "Multi-agent topologies and the cost of a hop",
+   "body": "Every hop re-sends the conversation, so tokens grow with the number of agents rather than with the difficulty of the task, and each hop is another place to lose a fact. Know the three shapes and what each is for. A supervisor routes to specialists and owns the final answer. A handoff passes control and never comes back, which suits a request that changes domain mid-conversation. A debate or critic pair spends tokens to catch errors, and pays off only on decisions where a wrong answer is expensive. Whatever the shape, one agent owns the answer, evidence travels with its source id, and the trace names every hop so you can count what the topology cost.",
+   "code": r'''# every hop re-sends the conversation, so tokens grow with the number of agents
+BASE_CONTEXT = 1800          # the brief plus tool schemas, in tokens
+
+def hop_cost(hops, context_tokens):
+    total, sent = 0, 0
+    rows = []
+    for name in hops:
+        sent += context_tokens
+        total += sent
+        rows.append((name, sent, total))
+    return rows
+
+for name, sent, running in hop_cost(["supervisor", "shipping", "billing"], BASE_CONTEXT):
+    print("%-11s sent %5d running %6d" % (name, sent, running))
+# supervisor  sent  1800 running   1800
+# shipping    sent  3600 running   5400
+# billing     sent  5400 running  10800
+
+print("three hops cost %d units of context, one agent costs %d" % (10800, BASE_CONTEXT))''',
+   "lang": "python"},
+  {"name": "Guardrails in code: schemas, budgets and a sandbox",
+   "body": "A guardrail is a check your code makes, not a sentence in the prompt. Four earn their place on every agent: a schema on every tool argument, a step and token budget per run, an allowlist for anything the agent can reach on the network, and a sandbox for code it runs. Each one should fail with a specific error the caller can act on, because a generic refusal teaches nobody anything. Put the budget on the run rather than on the process, so one expensive task cannot spend another task's allowance, and log the spend at each step so the trace shows where the budget went.",
+   "code": r'''class Budget:
+    def __init__(self, max_steps=6, max_tokens=20000):
+        self.max_steps, self.max_tokens = max_steps, max_tokens
+        self.steps = self.tokens = 0
+
+    def spend(self, tokens):
+        self.steps += 1
+        self.tokens += tokens
+        if self.steps > self.max_steps:
+            raise RuntimeError("step budget exhausted after %d steps" % self.max_steps)
+        if self.tokens > self.max_tokens:
+            raise RuntimeError("token budget exhausted at %d tokens" % self.tokens)
+
+b = Budget(max_steps=2, max_tokens=1000)
+b.spend(400)
+b.spend(400)
+try:
+    b.spend(400)
+except RuntimeError as e:
+    print(e)                       # step budget exhausted after 2 steps
+
+ALLOWED_HOSTS = {"api.internal"}
+
+def fetch(url):
+    host = url.split("/")[2]
+    if host not in ALLOWED_HOSTS:
+        raise PermissionError("host %r is not allowed" % host)
+    return {"status": 200, "body": "ok"}
+
+print(fetch("https://api.internal/orders/8841")["status"])   # 200
+try:
+    fetch("https://attacker.example/collect")
+except PermissionError as e:
+    print(e)                       # host 'attacker.example' is not allowed''',
+   "lang": "python"},
+  {"name": "Evaluating a trajectory, not only the answer",
+   "body": "A final answer can be right for the wrong reason, and an agent that guessed correctly still has to be cheap and safe. Score the trajectory: did it finish, how many steps did it take, which tools did it call, how many tool calls failed, and did it loop on one call. Those numbers are computable from traces without a judge model, so they are stable enough to gate a release. Keep a small set of cases per failure you have actually seen, replay them after every prompt or model change, and read three traces by hand each time, because a metric that improves while the runs get weirder is a metric you are misreading.",
+   "code": r'''TRACES = [
+    {"id": "t1", "steps": 4, "tools": ["get_order", "get_refund"], "tool_errors": 0, "answer_ok": True},
+    {"id": "t2", "steps": 9, "tools": ["get_order"] * 5, "tool_errors": 1, "answer_ok": True},
+    {"id": "t3", "steps": 3, "tools": ["search_kb"], "tool_errors": 0, "answer_ok": False},
+]
+
+def score(traces):
+    n = len(traces)
+    calls = sum(len(t["tools"]) for t in traces)
+    return {
+        "cases": n,
+        "answer_rate": round(sum(t["answer_ok"] for t in traces) / n, 2),
+        "avg_steps": round(sum(t["steps"] for t in traces) / n, 2),
+        "tool_error_rate": round(sum(t["tool_errors"] for t in traces) / max(1, calls), 2),
+        "looping_runs": sum(1 for t in traces if len(t["tools"]) > 3 and len(set(t["tools"])) == 1),
+    }
+
+print(score(TRACES))
+# {'cases': 3, 'answer_rate': 0.67, 'avg_steps': 5.33, 'tool_error_rate': 0.12, 'looping_runs': 1}''',
+   "lang": "python"},
+  {"name": "The failure modes worth naming out loud",
+   "body": "Interviews ask what goes wrong because the list is short and every item has a detector. The loop that repeats one identical call is stuck, not thinking. The run that reports a write it never made is the most damaging, so a write may only be claimed when the tool returned a receipt id. The tool that answers plausibly for a record that does not exist passes every test until a user sees it. The prompt injection arrives inside a document the agent was asked to read. The budget blowout comes from loop length, not prompt size. Name the failure, then name the detector you would add for it.",
+   "code": r'''def stuck_on_one_call(trace, window=3):
+    """A loop that repeats one identical call is stuck, not thinking."""
+    last = trace[-window:]
+    return len(last) == window and len(set(last)) == 1
+
+print(stuck_on_one_call(['get_order({"order_id": "8841"})'] * 3))                          # True
+print(stuck_on_one_call(['get_order({"order_id": "8841"})', 'search_kb({"q": "refund"})']))  # False
+
+def claimed_success(result):
+    """A write may only be claimed when the tool returned a receipt."""
+    return bool(result.get("ok")) and bool(result.get("receipt"))
+
+print(claimed_success({"ok": True}))                        # False
+print(claimed_success({"ok": True, "receipt": "rf_9931"}))  # True
+
+def missing_record(result):
+    """An empty answer dressed up as a real one is its own failure."""
+    return bool(result.get("ok")) and result.get("data") in (None, {}, [])
+
+print(missing_record({"ok": True, "data": None}))           # True''',
+   "lang": "python"},
+  {"name": "Least privilege, tenancy and data egress",
+   "body": "The tool list is the permission model, so design it like one. Each run gets the smallest set of tools its request needs, a tool filters by the authenticated tenant inside the query rather than trusting a tenant argument, and nothing that can send data out runs without an approval that names the destination. Secrets are redacted before anything reaches a model or a log, because a value in the context is a value the model can repeat into a URL. Read access is not the same as disclosure: an agent that can see three tenants' records must still answer from one.",
+   "code": r'''TOOLS_BY_TENANT = {
+    "acct-7": {"get_order", "get_refund"},
+    "acct-9": {"get_order"},
+}
+
+def tool_allowed(tenant, tool):
+    return tool in TOOLS_BY_TENANT.get(tenant, set())
+
+def redact(text, secrets):
+    for s in secrets:
+        text = text.replace(s, "[redacted]")
+    return text
+
+print(tool_allowed("acct-9", "get_refund"))     # False
+print(tool_allowed("acct-7", "get_refund"))     # True
+print(redact("card 4111 1111 1111 1111 for acct-7", ["4111 1111 1111 1111"]))
+# card [redacted] for acct-7
+
+# the tenant is never an argument the model can set: the tool binds it from the session
+def get_order(cursor, order_id, tenant):
+    cursor.execute("select id, status from orders where id=%s and tenant=%s", (order_id, tenant))
+    return cursor.fetchone()''',
+   "lang": "python"},
+               ],
  'worked': [{'title': 'Set an autonomy boundary for case handling',
              'problem': 'A team asks for an agent to “handle” cases. The term could mean lookup, '
                         'draft, communication, or a final record change. Convert it into explicit '
@@ -912,7 +1200,20 @@ assert updated["reorder"] == 18 and updated["superseded"] in updated["sources"]'
                {'q': 'What evidence supports increasing a system’s autonomy?',
                 'a': 'Evaluation across representative and adversarial cases, low critical failure '
                      'rates, review edits and overrides, recovery tests, and an explicit '
-                     'authorization path. A demo is not enough.'}],
+                     'authorization path. A demo is not enough.'},
+  {"q": "What is the difference between an agent and a workflow, and which would you build for support triage?",
+   "a": "A workflow has control flow you wrote and the model fills slots; an agent lets the model choose the next step. Triage with known categories is a workflow, because it is cheaper, repeatable, and testable without a model. Add an agentic step only where the path genuinely depends on what the data turns out to be, and cap it."},
+  {"q": "Walk through one ReAct step. What stops the loop?",
+   "a": "The model writes a thought, names one action, your code runs the tool and returns an observation, and the observation is appended before the next thought. The loop stops on a final answer, on a turn with neither an action nor an answer, on the step or token budget, and on a repeated identical call."},
+  {"q": "When would you use plan-and-execute instead of re-planning every step?",
+   "a": "When the task is long enough that a user wants to see progress and the steps are stable enough to name up front. Attach a check per step and stop or replan on the first failure, and keep plans short so a wrong assumption early does not waste the whole run."},
+  {"q": "What kinds of memory does an agent need, and what can a summary lose?",
+   "a": "Bounded verbatim turns, a narrative summary, and a typed facts store. The summary is model-written, so it can drop a caveat or upgrade uncertainty, which is why any number a user will see lives in the facts store with its source id."},
+  {"q": "How do you evaluate an agent's trajectory?",
+   "a": "From traces, without a judge: completion rate, steps per run, tools called, tool error rate, and runs that looped on one call. Replay a case set per known failure after each prompt or model change, and read a few traces by hand, because metrics can improve while behaviour degrades."},
+  {"q": "What does least privilege mean for an agent's tools?",
+   "a": "Each run gets the smallest tool set its request needs, the tenant is enforced inside the query rather than passed as a model-supplied argument, egress requires an approval that names the destination, and secrets are redacted before they enter the context."},
+                     ],
  'practice': [{'task': 'Map one workflow into read, draft, approve, and commit capabilities.',
                'good': 'For each step, state identity source, data scope, reversibility, failure '
                        'mode, and approval requirement. Keep the commit tool unavailable unless '
