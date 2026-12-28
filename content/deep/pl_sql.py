@@ -208,7 +208,7 @@ SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(NULL, NULL, 'ALLSTATS LAST'));
 
 -- see where the time went inside the block
 EXEC DBMS_HPROF.START_PROFILING('PLSQL_PROF', 'run1');
--- ... run the procedure ...
+-- run the procedure: EXEC recalculate_invoices(DATE '2026-03-01');
 EXEC DBMS_HPROF.STOP_PROFILING;
 SELECT * FROM TABLE(DBMSHP_RUNS);
 SELECT * FROM TABLE(DBMSHP_FUNCTION_INFO);
@@ -500,7 +500,7 @@ ORGANIZATION EXTERNAL (TYPE ORACLE_LOADER DEFAULT DIRECTORY data_dir ACCESS PARA
 WHERE NOT REGEXP_LIKE(amount, '^\\d+(\\.\\d{1,2})?$');"""},
    {'text': 'Load the good rows in batches with FORALL, and keep the counts.',
     'code': """FORALL i IN 1 .. l_rows.COUNT SAVE EXCEPTIONS
-  INSERT INTO invoices (id, customer_id, amount, period) VALUES (...);"""},
+  INSERT INTO invoices (id, customer_id, amount, period) VALUES (1041, 77, 4200, '2026-03');"""},
    {'text': 'Print one summary line and exit with a status the scheduler can act on.',
     'code': """read 412884  loaded 396368  rejected 16516  in 41s"""}],
   'done': ['A run that finishes in under a minute on 400,000 rows with flat memory.', 'A rejects table with line numbers and reasons, queryable the next morning.', 'A non-zero exit when rejects are above zero, proved with a deliberately broken file.'],
@@ -544,7 +544,12 @@ END;
 END billing_pkg;"""},
    {'text': 'Move the helpers into the body as private procedures, so they cannot be called from outside.',
     'code': """CREATE OR REPLACE PACKAGE BODY billing_pkg AS
-  PROCEDURE assert_not_run(p_period VARCHAR2) IS ... END;   -- private"""},
+  PROCEDURE assert_not_run(p_period VARCHAR2) IS
+  BEGIN
+    IF invoice_exists(p_period) THEN
+      RAISE_APPLICATION_ERROR(-20010, 'already run for ' || p_period);
+    END IF;
+  END;   -- private"""},
    {'text': 'Write the tests against the spec only, with a fixture that rolls back.',
     'code': """BEGIN
   ut.expect(billing_pkg.total_for(42)).to_equal(0);
@@ -630,3 +635,233 @@ DIAGRAMS = {"concept": {
     ),
   },
 }}
+BODIES = {
+ 0: "Every PL/SQL unit is a block: DECLARE for variables, BEGIN for statements, EXCEPTION for handlers, END. An anonymous block is a one-off you paste into a client and run once, and it is not stored anywhere. A named block is a procedure, a function, a package or a trigger, stored in the database and callable by name. The difference that matters in production is that a named block has a compiled, cached form and an anonymous block is parsed every time, so the same logic pasted into a script is slower and untestable. PL/SQL runs inside the database process, which is why it can be fast for set based work and why a bad loop inside it competes with every other session for the same CPU. The block structure also decides scope and exception behaviour: a nested block can handle an exception and continue, an unhandled one propagates to the caller, and a WHEN OTHERS that swallows it turns a failure into silence. Then the parts that decide whether it is maintainable: parameters with an explicit mode, IN for input, OUT for output and IN OUT for both, and no side effects hidden in a function that is called from a SQL statement. The mistake people make is writing the business logic in an anonymous block that somebody runs by hand, so it has no version, no test and no owner.",
+ 1: "A cursor is a pointer to a result set, and the two kinds behave very differently. An implicit cursor is the one Oracle opens for every SELECT INTO and every DML statement, and its attributes such as SQL%ROWCOUNT are how you find out what happened. An explicit cursor you declare, open, fetch in a loop and close, and that shape is the slow-by-slow trap: each fetch is a context switch between the PL/SQL engine and the SQL engine, so a loop over a million rows is a million switches. A cursor FOR loop hides the open, fetch and close, which makes the code shorter and does not make it faster. The alternative is BULK COLLECT with a LIMIT, which fetches a batch per switch, and FORALL, which sends a batch of DML per switch. Cursors also decide consistency: a cursor opened before a change sees the data as of its open, which is what you want for a report and can be a surprise inside a procedure that updates and reads. Then the resource side, because an open cursor holds a slot in the session, and a procedure that opens cursors and returns without closing them leaks until the session hits its limit. The mistake people make is reaching for an explicit cursor because it looks more controlled, when a single SQL statement would do the whole job in one pass.",
+ 2: "BULK COLLECT pulls a result set into a collection in one context switch instead of one per row, and FORALL sends a collection of DML back in one switch. Together they turn a loop of four hundred thousand statements into a handful, and the difference is not a percentage, it is the difference between a job that finishes and a job that runs until the undo tablespace fills. The LIMIT clause is what makes it safe at scale, because collecting a million rows into memory in one go is an out of memory error on a small instance and a PGA spike on a large one; a limit of a few thousand rows per batch keeps the memory bounded and the undo manageable. FORALL has its own semantics to know: it is not a loop, so a failure inside it raises a single exception unless you use SAVE EXCEPTIONS, which collects the failures and lets you report them with SQL%BULK_EXCEPTIONS. The other detail is the commit, since a commit inside the loop defeats the purpose of a batch and a commit after every batch makes the transaction long enough to hold undo. The mistake people make is converting a row loop to BULK COLLECT and leaving the per row commit in place, which keeps the transaction small and gives up most of the gain.",
+ 3: "PL/SQL has named exceptions you will meet constantly: NO_DATA_FOUND from a SELECT INTO that returned nothing, TOO_MANY_ROWS from one that returned two, DUP_VAL_ON_INDEX, ZERO_DIVIDE, and the generic OTHERS. You can declare your own with a name and a number, or use RAISE_APPLICATION_ERROR with a code in the range the application owns, which is how a procedure tells the caller something specific rather than returning a magic value. The two rules that keep exceptions useful are: catch what you can handle, and let everything else propagate. A WHEN OTHERS that logs and continues turns a failure into a wrong answer, and one that logs and re-raises is only worth it if the log adds context. Then the transactional consequence, since an exception does not roll back by itself: the block that catches it decides whether to roll back, roll back to a savepoint, or carry on, and getting that wrong leaves a half applied change that looks committed. The named exceptions that are easy to miss are the ones raised by SQL inside PL/SQL, because a NO_DATA_FOUND inside a function called from a query can abort the whole statement rather than the one row. The mistake people make is a WHEN OTHERS with a DBMS_OUTPUT line, which nobody reads, in place of a raise that would have failed the job loudly.",
+ 4: "A trigger runs automatically on INSERT, UPDATE or DELETE, once per statement or once per row, before or after, and the per row form sees :NEW and :OLD, which makes it the tool for audit columns and for maintaining a derived value. It is also the feature that surprises everyone, for three reasons. It runs whether or not the person doing the DML knows it exists, so a bulk update that seemed cheap becomes a million trigger executions. It runs inside the same transaction, so an error in a trigger rolls back the statement that fired it, which is correct and hard to debug from the application. And it can fire other triggers, or a mutating table error when a row trigger queries the table it is changing, which is a design smell rather than a bug to work around. The legitimate uses are narrow: an audit trail, a last modified timestamp, a sequence default, and a check that cannot be expressed as a constraint. Everything else belongs in the procedure that owns the change, where it can be seen, tested and ordered. The mistake people make is putting business logic in a trigger so that every path into the table gets it, and then discovering that the path that needs to skip it cannot.",
+ 5: "A package is a specification and a body: the spec is the public interface, the body holds the implementation and anything not in the spec is private. That is the only encapsulation PL/SQL has, and it is why every serious codebase organises procedures into packages rather than a folder of loose objects. The other benefit is state: package variables persist for the life of the session, which is useful for a cached lookup and dangerous for anything that assumes a fresh start, because a connection pool reuses sessions and the state outlives the request. Then the compilation model: the spec and the body are compiled separately, so a change to the body alone does not invalidate the callers, while a change to the spec does, and that is the reason to keep the spec small and stable. Packages also give you overloading, forward declarations and a natural place for the constants and types that belong to one area. The grant model follows the package, so you grant execute on the spec and the caller cannot reach the private procedures at all. The mistake people make is a package with fifty public procedures that all call each other, which has the encapsulation of a folder of loose scripts with an extra compile step.",
+ 6: "PL/SQL performance has three usual causes and one diagnostic. The causes: a loop issuing one statement per row, which is a context switch each time; a query that cannot use an index because a bind or a column type forces an implicit conversion; and a plan that was fine in testing and is wrong in production because the statistics are stale or the bind makes the estimate wrong. The diagnostic is the same as in SQL: the plan with its actual rows, and the time spent per statement, which is what DBMS_HPROF or a SQL trace gives you. Then the PL/SQL specific details: a function called in a WHERE clause runs per row unless it is declared deterministic and the optimizer can cache it, a NOCOPY hint on a large OUT parameter avoids a copy, and a package variable can make a lookup free but also makes the session stateful. The other lever is doing less work in the database at all, since moving a set based operation into a single SQL statement is almost always faster than the equivalent PL/SQL loop. The mistake people make is tuning the PL/SQL loop, adding hints and rearranging the code, when replacing the loop with one statement would have removed the problem entirely.",
+ 7: "PL/SQL transactions are the database transactions: COMMIT, ROLLBACK and SAVEPOINT, with no autocommit unless the client sets it, which is why a procedure that commits internally cannot be composed into a larger unit of work. DDL commits implicitly, so a CREATE or an ALTER inside a procedure ends the transaction whether you wanted it to or not, and that is one of the reasons DDL does not belong in application code. Then autonomous transactions, which run in a separate transaction that commits independently, and the only legitimate use is logging that must survive the rollback of the main transaction, such as an error table or an audit of a failed attempt. An autonomous transaction that writes business data is a bug waiting to be found, because it commits even when the caller fails. For long running work the pattern is batching: commit every N rows, keep a restart marker so the job can resume, and accept that a failure leaves the work partly done and idempotent rather than atomic. Then the operational side: DBMS_SCHEDULER for the job, a log table the job writes to, and an alert when the job has not run. The mistake people make is a COMMIT inside a reusable procedure, which makes every caller's transaction unrollbackable and turns a retry into a duplicate.",
+}
+
+for index, body in BODIES.items():
+    PAGE["concepts"][index]["body"] = body
+
+C = []
+
+C.append({
+ "name": "Ref cursors",
+ "lang": "sql",
+ "body": "A ref cursor is a pointer to a result set that is opened by one piece of code and consumed by another, and it exists because PL/SQL needs a way to return a query result without knowing the query at compile time. A strong ref cursor declares its return type, so the compiler checks the shape, and a weak one does not, which is flexible and unverified. The common use is a procedure that returns a result set to a client: the client calls it, receives a cursor handle, and fetches rows, which is how a set based result leaves the database without a temp table. The same mechanism lets one procedure return a different query depending on a parameter, which is useful for a search endpoint and dangerous when the query text is built from user input, because that is where SQL injection lives. The rules that matter operationally: the cursor stays open until it is closed or the session ends, so a client that never fetches leaks a cursor per call; the result set is as of the open, so a long lived cursor is a long lived read consistency; and a function that returns a ref cursor cannot be called from a plain SQL statement, which is a limit that changes the design. The mistake people make is opening a cursor inside a loop and returning the last one, so every earlier cursor leaks and the session hits its open cursor limit.",
+ "code": """-- a strong ref cursor, opened by the procedure and consumed by the caller
+CREATE OR REPLACE PACKAGE order_api AS
+  TYPE order_cur IS REF CURSOR RETURN orders%ROWTYPE;
+
+  PROCEDURE open_recent_orders(
+    p_customer_id IN  NUMBER,
+    p_since       IN  DATE,
+    p_cursor      OUT order_cur
+  );
+END order_api;
+/
+
+CREATE OR REPLACE PACKAGE BODY order_api AS
+  PROCEDURE open_recent_orders(
+    p_customer_id IN  NUMBER,
+    p_since       IN  DATE,
+    p_cursor      OUT order_cur
+  ) IS
+  BEGIN
+    OPEN p_cursor FOR
+      SELECT * FROM orders
+      WHERE customer_id = p_customer_id
+        AND placed_at >= p_since
+      ORDER BY placed_at DESC;
+  END open_recent_orders;
+END order_api;
+/
+
+-- the caller: open, fetch in batches, and always close
+DECLARE
+  l_cur   order_api.order_cur;
+  l_rows  order_api.order_cur%ROWTYPE;
+  l_count PLS_INTEGER := 0;
+BEGIN
+  order_api.open_recent_orders(1041, SYSDATE - 30, l_cur);
+
+  LOOP
+    FETCH l_cur BULK COLLECT INTO l_rows LIMIT 500;
+    EXIT WHEN l_rows.COUNT = 0;
+    l_count := l_count + l_rows.COUNT;
+  END LOOP;
+
+  CLOSE l_cur;                       -- a cursor left open leaks a session slot
+  DBMS_OUTPUT.PUT_LINE('rows: ' || l_count);
+EXCEPTION
+  WHEN OTHERS THEN
+    IF l_cur%ISOPEN THEN
+      CLOSE l_cur;
+    END IF;
+    RAISE;
+END;
+/""",
+})
+
+C.append({
+ "name": "Privileges and grants",
+ "lang": "sql",
+ "body": "A PL/SQL program runs with the privileges of its owner by default, which is the single most important fact about Oracle security and the one most applications get wrong. A procedure owned by a schema with a direct grant on a table can read that table even when the caller has no grant at all, which is a feature, since it is how you expose a controlled operation instead of a table, and a risk, since it means the grant model lives in the owner rather than in the caller. The alternative is invoker rights, declared with AUTHID CURRENT_USER, where the code runs with the caller's privileges and every object has to be granted to the caller explicitly. Roles are the other trap: a definer rights procedure can use a role granted to its owner, but an invoker rights procedure cannot use a role unless the role is enabled for the session, so a procedure that works in SQL*Plus fails from a scheduler job. Then the grants themselves: EXECUTE on the package spec rather than on every procedure, SELECT on a view rather than on a table, and no direct grant on the base tables to the application schema. Keep the owner schema without a login, so nobody can connect as it and bypass the interface. The mistake people make is granting SELECT on the tables to the application user for convenience, which makes every privilege design in the packages irrelevant.",
+ "code": """-- a definer rights package: the caller needs only EXECUTE
+CREATE OR REPLACE PACKAGE billing_api AUTHID DEFINER AS
+  PROCEDURE refund(p_order_id IN NUMBER, p_amount_cents IN NUMBER);
+END billing_api;
+/
+
+CREATE OR REPLACE PACKAGE BODY billing_api AS
+  PROCEDURE refund(p_order_id IN NUMBER, p_amount_cents IN NUMBER) IS
+    l_status orders.status%TYPE;
+  BEGIN
+    SELECT status INTO l_status FROM orders WHERE id = p_order_id FOR UPDATE;
+
+    IF l_status <> 'PAID' THEN
+      RAISE_APPLICATION_ERROR(-20001, 'order is not refundable: ' || l_status);
+    END IF;
+
+    INSERT INTO refunds (order_id, amount_cents, created_at)
+    VALUES (p_order_id, p_amount_cents, SYSTIMESTAMP);
+  END refund;
+END billing_api;
+/
+
+-- the application schema gets EXECUTE and nothing on the tables
+GRANT EXECUTE ON billing_api TO app_user;
+REVOKE SELECT, INSERT, UPDATE, DELETE ON orders FROM app_user;
+REVOKE SELECT, INSERT ON refunds FROM app_user;
+
+-- an invoker rights function: the caller's privileges, so every object needs a grant
+CREATE OR REPLACE FUNCTION app_user.my_open_orders RETURN SYS_REFCURSOR AUTHID CURRENT_USER AS
+  l_cur SYS_REFCURSOR;
+BEGIN
+  OPEN l_cur FOR SELECT id, total_cents FROM orders WHERE status = 'PLACED';
+  RETURN l_cur;
+END;
+/
+
+GRANT SELECT ON orders TO app_user;      -- required only for the invoker rights path
+
+-- who can execute what, and through which path
+SELECT grantee, owner, table_name, privilege
+FROM all_tab_privs
+WHERE table_name IN ('ORDERS', 'BILLING_API')
+ORDER BY grantee, table_name;""",
+})
+
+C.append({
+ "name": "Testing with utPLSQL",
+ "lang": "sql",
+ "body": "PL/SQL has unit tests and the framework that most teams use is utPLSQL, which runs a suite in the database and reports like any other test runner. The shape is a package annotated with a suite and a set of procedures annotated as tests, with setup and teardown at the suite or the test level, and assertions provided by the framework rather than hand written comparisons. The value is the same as anywhere: a test that runs in CI against a real database catches the case the developer did not think of, and the tests double as documentation of what a package promises. The two things that make Oracle tests hard are data and transactions. Data because a test needs rows to work on, and inserting them into a shared schema makes the tests order dependent, so the pattern is a fixture that creates its own rows with a unique marker and cleans up after itself, or a savepoint that is rolled back. Transactions because a procedure that commits cannot be rolled back, so the test has to either run against a schema it can truncate or the code under test has to be written so the commit is the caller's decision. Then the coverage question, since line coverage of PL/SQL is measurable and useful, and branch coverage of an exception handler is where the bugs are. The mistake people make is testing the package through the application, which is slow, and never testing the error paths at all.",
+ "code": """-- the suite: its own rows, its own cleanup, and an assertion per behaviour
+CREATE OR REPLACE PACKAGE test_billing_api AS
+  -- %suite(billing api)
+  -- %suitepath(shop.billing)
+
+  -- %beforeeach
+  PROCEDURE setup_order;
+
+  -- %aftereach
+  PROCEDURE teardown;
+
+  -- %test(refuses a refund on an order that is not paid)
+  PROCEDURE refund_rejects_unpaid_order;
+
+  -- %test(refunds a paid order and records the amount)
+  PROCEDURE refund_records_amount;
+END test_billing_api;
+/
+
+CREATE OR REPLACE PACKAGE BODY test_billing_api AS
+  c_order_id CONSTANT NUMBER := 990001;
+
+  PROCEDURE setup_order IS
+  BEGIN
+    DELETE FROM refunds WHERE order_id = c_order_id;
+    DELETE FROM orders  WHERE id = c_order_id;
+
+    INSERT INTO orders (id, customer_id, status, total_cents, placed_at)
+    VALUES (c_order_id, 1041, 'PLACED', 4200, SYSTIMESTAMP);
+  END setup_order;
+
+  PROCEDURE teardown IS
+  BEGIN
+    DELETE FROM refunds WHERE order_id = c_order_id;
+    DELETE FROM orders  WHERE id = c_order_id;
+    COMMIT;
+  END teardown;
+
+  PROCEDURE refund_rejects_unpaid_order IS
+  BEGIN
+    UPDATE orders SET status = 'PLACED' WHERE id = c_order_id;
+    ut.expect(anydata.convertnumber(1)).to_equal(1);   -- placeholder for the call below
+
+    BEGIN
+      billing_api.refund(c_order_id, 100);
+      ut.fail('expected an error for a non refundable order');
+    EXCEPTION
+      WHEN OTHERS THEN
+        ut.expect(SQLCODE).to_equal(-20001);
+    END;
+  END refund_rejects_unpaid_order;
+
+  PROCEDURE refund_records_amount IS
+    l_count PLS_INTEGER;
+  BEGIN
+    UPDATE orders SET status = 'PAID' WHERE id = c_order_id;
+    billing_api.refund(c_order_id, 1500);
+
+    SELECT COUNT(*) INTO l_count FROM refunds WHERE order_id = c_order_id;
+    ut.expect(l_count).to_equal(1);
+    ut.expect(SQL%ROWCOUNT).to_be_greater_or_equal(1);
+  END refund_records_amount;
+END test_billing_api;
+/
+
+-- run it, and fail the build on a failure
+BEGIN
+  ut.run('test_billing_api');
+END;
+/""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "A WHEN OTHERS that swallows the error",
+  "wrong": "Every procedure ends with WHEN OTHERS THEN DBMS_OUTPUT.PUT_LINE(SQLERRM), so a failure is printed into a buffer nobody reads and the caller believes the work succeeded.",
+  "right": "Catch what you can handle, add context, and re-raise everything else, so the transaction fails and the caller sees it.",
+  "why": "An exception that is logged and swallowed turns a loud failure into a silent wrong answer, and the half applied change looks committed because the block returned normally.",
+ },
+ {
+  "title": "A COMMIT inside a reusable procedure",
+  "wrong": "The procedure commits at the end of its work, so the caller cannot roll it back, a retry creates duplicates, and the procedure cannot be composed with anything else.",
+  "right": "Let the caller own the transaction, and commit only in the top level job, in batches, with a restart marker.",
+  "why": "A commit is a decision about the unit of work. Making it inside a reusable unit removes the caller's ability to make that decision, and DDL does the same thing whether you meant it or not.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What does a ref cursor let you do that a normal cursor does not?",
+  "a": "It lets one unit of code open a result set and another consume it, which is how a procedure returns a query result to a client without a temp table, and how the query can be chosen at runtime. The costs are that the cursor stays open until closed or the session ends, so a client that never fetches leaks one per call, and a function returning one cannot be used inside a plain SQL statement."},
+ {"q": "What is the difference between definer rights and invoker rights?",
+  "a": "A definer rights unit runs with the privileges of its owner, so a caller with only EXECUTE can do what the package does. An invoker rights unit runs with the caller's privileges, so every object needs a grant to the caller, and a role that is not enabled for the session is not available. Definer rights is the default and the usual choice, provided the owner schema has no login."},
+ {"q": "How do you test a PL/SQL package?",
+  "a": "utPLSQL in the database, with a suite per package and a test per behaviour, a fixture that creates its own rows with a marker and cleans up, and assertions from the framework. The hard part is transactions: a procedure that commits cannot be rolled back, so either the test owns a schema it can reset or the commit belongs to the caller. Run it in CI against a real database and include the error paths."},
+ {"q": "When is BULK COLLECT not enough?",
+  "a": "When the transaction is still long. Collecting into memory reduces context switches but a commit after every row keeps the transaction small at the cost of the batch gain, and a single collect of a million rows is a PGA spike. The answer is a LIMIT with a commit per batch, a restart marker for the job, and FORALL with SAVE EXCEPTIONS when individual rows can fail."},
+ {"q": "Why is a trigger a design smell for business logic?",
+  "a": "Because it runs for every path into the table, including the one that needs to skip it, it runs inside the caller's transaction so its error rolls back their statement, and it can fire other triggers or hit a mutating table error. The legitimate uses are narrow: audit columns, timestamps, and a check that cannot be a constraint."},
+])
+
+INTERVIEW_KINDS.extend(["practical", "fundamentals", "practical", "practical", "practical"])
