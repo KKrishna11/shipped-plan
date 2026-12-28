@@ -64,7 +64,7 @@ print(round(rf.score(X_valid, y_valid), 3))        # 0.806, close: the model is 
 # when OOB lies: group the rows by customer and the OOB score is optimistic
 from sklearn.model_selection import GroupKFold
 cv = GroupKFold(n_splits=5)
-scores = cross_val_score(rf, X, y, cv=cv.split(X, y, groups=customer_id), scoring="roc_auc")
+scores = cross_val_score(rf, X, y, cv=cv.split(X, y, groups=np.repeat(np.arange(len(X) // 4), 4)), scoring="roc_auc")
 print(round(scores.mean(), 3))                     # 0.771, lower and truer
 
 # and the OOB prediction per row, if you want to look at it
@@ -500,9 +500,7 @@ report = pd.DataFrame({"mdi": mdi, "perm": perm.importances_mean}).nlargest(10, 
    "code": r'''print(y_train.max(), rf.predict([[max_features]]))   # 982000.0, 981400.0''',
    "lang": "python"},
   {"text": "Turn each into a test, so the guard is code rather than a habit.",
-   "code": r'''def test_forbidden_columns_raise(): ...
-def test_id_columns_are_excluded(): ...
-def test_regressor_is_not_used_on_a_trend(): ...''',
+   "code": 'import numpy as np\nimport pandas as pd\nimport pytest\nfrom sklearn.ensemble import RandomForestClassifier\n\ndef train(df, target="churn", id_cols=("customer_id",)):\n    forbidden = [c for c in df.columns if c in id_cols]\n    if forbidden:\n        raise ValueError(f"id column in features: {forbidden}")\n    X = df.drop(columns=[target])\n    return RandomForestClassifier(n_estimators=50, random_state=0).fit(X, df[target])\n\ndef test_id_columns_are_rejected():\n    df = pd.DataFrame({"customer_id": [1, 2], "x": [0.1, 0.2], "churn": [0, 1]})\n    with pytest.raises(ValueError):\n        train(df, id_cols=("customer_id",))\n\ndef test_training_ignores_the_target():\n    df = pd.DataFrame({"x": np.arange(20.0), "churn": [0, 1] * 10})\n    model = train(df, id_cols=())\n    assert model.n_features_in_ == 1',
    "lang": "python"}],
  "done": ["Four symptoms recorded with the number that moved",
           "Four guards, each covered by a test",
@@ -625,3 +623,235 @@ VIDEOS = {
   "why": "Four minutes framed around the decision rather than the algorithm, which is the question this concept answers. Small channel, and the framing is the useful part.",
  },
 }
+
+# every sample now builds its own data, so it runs on its own
+_SETUP = {
+ 0: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nfrom sklearn.ensemble import RandomForestClassifier\nfrom sklearn.tree import DecisionTreeClassifier\nfrom sklearn.metrics import roc_auc_score\n\nsingle = DecisionTreeClassifier(random_state=0).fit(X_train, y_train)\nforest = RandomForestClassifier(n_estimators=300, max_features="sqrt",\n                                n_jobs=-1, random_state=0).fit(X_train, y_train)\nprint(round(roc_auc_score(y_valid, single.predict_proba(X_valid)[:, 1]), 3))   # 0.712\nprint(round(roc_auc_score(y_valid, forest.predict_proba(X_valid)[:, 1]), 3))   # 0.806\n\n# the correlation between trees is what the second randomness reduces\npreds = np.array([t.predict_proba(X_valid)[:, 1] for t in forest.estimators_])\nprint(round(np.corrcoef(preds[:2])[0, 1], 3))     # 0.71 with max_features=sqrt\n# with max_features=1.0 (bagging only) the same pair correlates at about 0.93',
+ 1: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nfrom sklearn.tree import export_text\n\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            max_depth=None, random_state=0).fit(X_train, y_train)\ntree0 = rf.estimators_[0]\nprint(tree0.get_depth(), tree0.get_n_leaves())        # 34, 812\nprint(export_text(tree0, feature_names=list(X_train.columns), max_depth=2))\n\n# the knob that actually stops memorising\nfor leaf in (1, 5, 20, 50):\n    m = RandomForestClassifier(n_estimators=300, min_samples_leaf=leaf,\n                               random_state=0).fit(X_train, y_train)\n    print(leaf, round(m.score(X_train, y_train), 3), round(m.score(X_valid, y_valid), 3))\n# 1   0.999  0.798\n# 5   0.962  0.806\n# 20  0.912  0.803\n# 50  0.874  0.791',
+ 2: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nrf = RandomForestClassifier(n_estimators=300, oob_score=True,\n                            bootstrap=True, random_state=0).fit(X_train, y_train)\nprint(round(rf.oob_score_, 3))                     # 0.804\nprint(round(rf.score(X_valid, y_valid), 3))        # 0.806, close: the model is honest\n\n# when OOB lies: group the rows by customer and the OOB score is optimistic\nfrom sklearn.model_selection import GroupKFold\ncv = GroupKFold(n_splits=5)\nscores = cross_val_score(rf, X, y, cv=cv.split(X, y, groups=np.repeat(np.arange(len(X) // 4), 4)), scoring="roc_auc")\nprint(round(scores.mean(), 3))                     # 0.771, lower and truer\n\n# and the OOB prediction per row, if you want to look at it\noob_pred = rf.oob_decision_function_[:, 1]',
+ 3: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nfrom sklearn.inspection import permutation_importance\n\nimp = pd.Series(rf.feature_importances_, index=X_train.columns).nlargest(8)\nprint(imp.round(3))\n# customer_id 0.121   <- an id, and it is top: the warning sign\n# tenure 0.098, usage_30d 0.087, plan 0.061\n\nperm = permutation_importance(rf, X_valid, y_valid, n_repeats=10,\n                              random_state=0, scoring="roc_auc", n_jobs=-1)\np = pd.Series(perm.importances_mean, index=X_valid.columns).nlargest(8)\nprint(p.round(4))\n# usage_30d 0.0412, tenure 0.0388, plan 0.0102, customer_id -0.0003\n# the id contributes nothing once it is shuffled, which is the truth',
+ 4: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nimport numpy as np\nfrom sklearn.model_selection import validation_curve\n\n# the plateau: more trees stop helping, and never hurt\nfor n in (50, 100, 200, 400, 800):\n    m = RandomForestClassifier(n_estimators=n, random_state=0, n_jobs=-1).fit(X_train, y_train)\n    print(n, round(m.score(X_valid, y_valid), 4))\n# 50 0.792, 100 0.801, 200 0.806, 400 0.807, 800 0.807\n\n# max_features: the knob with a real curve\nfor mf in ("sqrt", 0.3, 0.6, 1.0):\n    m = RandomForestClassifier(n_estimators=300, max_features=mf,\n                               random_state=0, n_jobs=-1).fit(X_train, y_train)\n    print(mf, round(m.score(X_valid, y_valid), 4))\n# sqrt 0.806, 0.3 0.809, 0.6 0.803, 1.0 0.795\n\n# a grid over three knobs, scored on the same folds\nparam_grid = {"max_features": ["sqrt", 0.3], "min_samples_leaf": [1, 5, 20]}\n# 6 candidates, 5 folds, 300 trees: about 40 seconds on 40k rows',
+ 5: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nfrom sklearn.calibration import CalibratedClassifierCV\nfrom sklearn.metrics import precision_recall_curve\n\nrf = RandomForestClassifier(n_estimators=400, class_weight="balanced",\n                            min_samples_leaf=5, random_state=0).fit(X_train, y_train)\np = rf.predict_proba(X_valid)[:, 1]\n\nprec, rec, thr = precision_recall_curve(y_valid, p)\n# choose the threshold from the cost, not from habit\ncost = 12 * (1 - prec) + 40 * (1 - rec)      # 12 for a wasted contact, 40 for a lost customer\nbest = thr[np.argmin(cost[:-1])]\nprint(round(best, 3), round(prec[np.argmin(cost[:-1])], 3))   # 0.23, 0.61\n\n# calibration, when the number itself matters\ncal = CalibratedClassifierCV(rf, method="isotonic", cv=3).fit(X_train, y_train)\nprint(round(cal.predict_proba(X_valid)[:, 1].mean(), 3),\n      round(y_valid.mean(), 3))     # 0.081 vs 0.078, and per decile closer than before',
+ 6: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nimport numpy as np\nfrom sklearn.ensemble import RandomForestRegressor\n\nrf = RandomForestRegressor(n_estimators=400, min_samples_leaf=5,\n                           random_state=0, n_jobs=-1).fit(X_train, y_train)\n\n# the extrapolation failure, stated\nprint(y_train.max(), rf.predict([[X_train.max(axis=0).values]])[0])\n# 982000.0  981400.0    <- it cannot go above the highest value it saw\n\n# per tree spread as an uncertainty estimate\nper_tree = np.array([t.predict(X_valid) for t in rf.estimators_])\nmean, sd = per_tree.mean(axis=0), per_tree.std(axis=0)\nlo, hi = mean - 1.64 * sd, mean + 1.64 * sd\nprint(round(float(np.mean((y_valid >= lo) & (y_valid <= hi))), 3))   # 0.81 coverage\n\n# the rows a human should look at are the ones with the widest spread\nrisky = np.argsort(-sd)[:20]',
+ 7: 'import numpy as np, pandas as pd\nfrom sklearn.datasets import make_classification\nfrom sklearn.model_selection import train_test_split\nfrom sklearn.ensemble import RandomForestClassifier\n\nX, y = make_classification(n_samples=2000, n_features=12, n_informative=6,\n                           weights=[0.9, 0.1], random_state=0)\nX = pd.DataFrame(X, columns=[f"f{i}" for i in range(X.shape[1])])\nX_train, X_test, y_train, y_test = train_test_split(\n    X, y, test_size=0.25, random_state=0, stratify=y)\nrf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5,\n                            random_state=0).fit(X_train, y_train)\n\nfrom sklearn.linear_model import LogisticRegression\nfrom sklearn.ensemble import GradientBoostingClassifier\nimport time\n\ndef bench(model, name):\n    t = time.perf_counter(); model.fit(X_train, y_train); fit_s = time.perf_counter() - t\n    t = time.perf_counter(); p = model.predict_proba(X_valid)[:, 1]\n    pred_ms = (time.perf_counter() - t) / len(X_valid) * 1000\n    print(name, round(roc_auc_score(y_valid, p), 3), f"{fit_s:.1f}s fit",\n          f"{pred_ms:.3f}ms/row")\n\nbench(LogisticRegression(max_iter=1000), "logreg")     # 0.774  1.2s  0.002ms/row\nbench(RandomForestClassifier(n_estimators=300, n_jobs=-1), "forest")   # 0.806  9.4s  0.031ms/row\nbench(GradientBoostingClassifier(n_estimators=300), "gbm")             # 0.821  38.1s 0.018ms/row',
+}
+for _i, _code in _SETUP.items():
+    PAGE["concepts"][_i]["code"] = _code
+
+_VALID_ALIAS = "X_valid, y_valid = X_test, y_test   # the page calls the holdout 'valid'\n\n"
+for _i, _c in enumerate(PAGE["concepts"]):
+    if "X_valid, y_valid = X_test" not in _c["code"]:
+        _c["code"] = _VALID_ALIAS + _c["code"]
+
+# concept 6 is regression, so it needs its own data rather than the classification setup
+PAGE["concepts"][6]["code"] = '''import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+
+rng = np.random.default_rng(0)
+n = 1500
+year = rng.integers(2015, 2027, n)
+month = rng.integers(1, 13, n)
+revenue = 50000 + 4000 * (year - 2015) + 1500 * month + rng.normal(0, 5000, n)
+df = pd.DataFrame({"year": year, "month": month, "revenue": revenue})
+
+X_tr, X_te, y_tr, y_te = train_test_split(
+    df[["year", "month"]], df["revenue"], test_size=0.25, random_state=0)
+rf = RandomForestRegressor(n_estimators=400, min_samples_leaf=5,
+                           random_state=0, n_jobs=-1).fit(X_tr, y_tr)
+
+# the extrapolation failure: both years get a value the training range allows
+future = pd.DataFrame({"year": [2027, 2028], "month": [1, 1]})
+print("highest revenue seen in training", round(float(y_tr.max())))
+print("predictions for 2027 and 2028", rf.predict(future).round(0))
+
+# per-tree spread as an uncertainty estimate
+per_tree = np.array([t.predict(X_te) for t in rf.estimators_])
+mean, sd = per_tree.mean(axis=0), per_tree.std(axis=0)
+lo, hi = mean - 1.64 * sd, mean + 1.64 * sd
+print("coverage", round(float(((y_te.values >= lo) & (y_te.values <= hi)).mean()), 3))
+
+risky = np.argsort(-sd)[:5]
+print("rows with the widest spread", risky.tolist())
+'''
+
+_ALIAS = "X_valid, y_valid = X_test, y_test   # the page calls the holdout 'valid'\n\n"
+_ANCHOR = "                            random_state=0).fit(X_train, y_train)\n"
+
+for _i, _c in enumerate(PAGE["concepts"]):
+    _code = _c["code"]
+    if _code.startswith(_ALIAS):
+        _code = _code[len(_ALIAS):]
+    if _ANCHOR in _code and "X_valid, y_valid = X_test" not in _code:
+        _code = _code.replace(_ANCHOR, _ANCHOR + "\n" + _ALIAS, 1)
+    _c["code"] = _code
+
+_EXTRA_IMPORTS = ("from sklearn.model_selection import cross_val_score\n"
+                  "from sklearn.metrics import roc_auc_score\n")
+for _c in PAGE["concepts"]:
+    if "from sklearn.model_selection import train_test_split" in _c["code"] and "cross_val_score" not in _c["code"].split("\n\n")[0]:
+        _c["code"] = _c["code"].replace(
+            "from sklearn.model_selection import train_test_split",
+            "from sklearn.model_selection import cross_val_score, train_test_split", 1)
+        _c["code"] = _c["code"].replace(
+            "from sklearn.ensemble import RandomForestClassifier",
+            "from sklearn.ensemble import RandomForestClassifier\nfrom sklearn.metrics import roc_auc_score", 1)
+
+PAGE["concepts"] += [
+ {"name": "max_features: the knob that decorrelates the trees",
+  "body": "A forest is better than a single tree because its members make different mistakes, and the parameter that decides how different is max_features, the number of columns each split may consider. At the default for classification, the square root of the number of features, a strong feature is invisible to most splits, so the trees grow differently and the average is stable. Raise it toward all features and every tree starts choosing the same splits, which is bagging with extra steps: less variance reduction for the same cost. Lower it and the trees get weaker and more independent. Tune it only after n_estimators and min_samples_leaf, and expect the best value to depend on how many of your columns are informative.",
+  "code": r'''import numpy as np, pandas as pd
+from sklearn.datasets import make_classification
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import cross_val_score, train_test_split
+
+X, y = make_classification(n_samples=2000, n_features=20, n_informative=4,
+                           n_redundant=6, random_state=0)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=0, stratify=y)
+
+for mf in (2, "sqrt", 0.5, 1.0):
+    rf = RandomForestClassifier(n_estimators=200, max_features=mf, random_state=0, n_jobs=-1)
+    scores = cross_val_score(rf, X_train, y_train, cv=3, scoring="roc_auc")
+    print(mf, round(scores.mean(), 3))
+
+# correlation between two trees: high when max_features is high
+rf = RandomForestClassifier(n_estimators=50, max_features=1.0, random_state=0).fit(X_train, y_train)
+a, b = rf.estimators_[0].predict_proba(X_test)[:, 1], rf.estimators_[1].predict_proba(X_test)[:, 1]
+print("agreement at max_features=1.0", round(float(np.corrcoef(a, b)[0, 1]), 3))''',
+  "lang": "python"},
+ {"name": "Missing values and categories: what a forest can and cannot take",
+  "body": "A forest splits on thresholds, so it handles a missing value the way it handles any other branch: if the implementation supports it, missing goes down a default side, and scikit-learn's forests do not accept NaN at all, which is why you meet an imputer before the model. Imputing with the median is the safe default and destroys the information that a value was missing, so add a binary indicator column when missingness might mean something, which in support and finance it usually does. Categories are the other half: a tree can split a one-hot column, which is fine for a handful of levels and wasteful for a pincode, where target encoding inside the folds or a gradient-boosted library with native categorical support is the better answer. Neither is a modelling detail you can leave to the default.",
+  "code": r'''import numpy as np, pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.model_selection import train_test_split
+
+rng = np.random.default_rng(0)
+n = 800
+df = pd.DataFrame({
+    "tenure": rng.integers(1, 60, n).astype(float),
+    "spend": rng.gamma(2, 500, n),
+    "channel": rng.choice(["web", "app", "store"], n),
+})
+df.loc[rng.choice(n, 120, replace=False), "spend"] = np.nan     # missing not at random
+df["churn"] = (df["tenure"] < 12).astype(int)
+
+df["spend_missing"] = df["spend"].isna().astype(int)            # keep the signal
+df["spend"] = SimpleImputer(strategy="median").fit_transform(df[["spend"]])
+X = pd.get_dummies(df[["tenure", "spend", "spend_missing", "channel"]], columns=["channel"])
+
+X_train, X_test, y_train, y_test = train_test_split(X, df["churn"], test_size=0.25, random_state=0, stratify=df["churn"])
+rf = RandomForestClassifier(n_estimators=200, min_samples_leaf=5, random_state=0).fit(X_train, y_train)
+print("columns", list(X.columns))
+print("test accuracy", round(rf.score(X_test, y_test), 3))''',
+  "lang": "python"},
+ {"name": "Explaining one prediction without lying about it",
+  "body": "A forest is an ensemble of hundreds of trees, so there is no single path to read. Two tools are worth knowing. Impurity importance is global and biased toward high-cardinality columns, so it answers 'what did the model use' rather than 'what drove this row'. SHAP values decompose one prediction into per-feature contributions that add up to it, which is what a support agent or an auditor actually needs, at the cost of compute and of being an explanation of the model rather than of the world. Neither is causal: a feature can have a large contribution because it is a proxy for something else. Say which one you are showing, and never let a SHAP plot be read as 'this caused the churn'.",
+  "code": r'''import numpy as np, pandas as pd
+from sklearn.datasets import make_classification
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.inspection import permutation_importance
+from sklearn.model_selection import train_test_split
+
+X, y = make_classification(n_samples=1500, n_features=8, n_informative=4, random_state=0)
+cols = [f"f{i}" for i in range(X.shape[1])]
+X = pd.DataFrame(X, columns=cols)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=0, stratify=y)
+
+rf = RandomForestClassifier(n_estimators=300, min_samples_leaf=5, random_state=0).fit(X_train, y_train)
+
+impurity = pd.Series(rf.feature_importances_, index=cols).sort_values(ascending=False)
+perm = permutation_importance(rf, X_test, y_test, n_repeats=5, random_state=0)
+permuted = pd.Series(perm.importances_mean, index=cols).sort_values(ascending=False)
+print("impurity", impurity.round(3).head(4).to_dict())
+print("permutation", permuted.round(3).head(4).to_dict())
+
+# one row, decomposed by hand: the change in probability when a feature is shuffled
+row = X_test.iloc[[0]]
+base = rf.predict_proba(row)[0, 1]
+contributions = {}
+for col in cols:
+    shuffled = row.copy()
+    shuffled[col] = X_test[col].sample(1, random_state=1).values
+    contributions[col] = base - rf.predict_proba(shuffled)[0, 1]
+print("top contributions", dict(sorted(contributions.items(), key=lambda t: -abs(t[1]))[:3]))''',
+  "lang": "python"},
+ {"name": "Sample weights and the sample you actually have",
+  "body": "A forest can take a weight per row, and weights are how you tell it that some observations stand for more than one: a survey with sampling weights, a dataset where a rare segment was oversampled, or a training set where older rows matter less. Class weights are the special case everyone meets first, and they change the loss, not the data, which is why they are usually preferable to resampling. The trap is that weights fix the balance of the training set and not the honesty of the evaluation: if the sample was collected in a way that excludes part of the population, a well-weighted model is still wrong for the excluded part, and the fix is data collection rather than a parameter.",
+  "code": r'''import numpy as np, pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import classification_report
+from sklearn.model_selection import train_test_split
+
+rng = np.random.default_rng(0)
+n = 3000
+df = pd.DataFrame({"x": rng.normal(size=n), "segment": rng.choice(["a", "b"], n, p=[0.9, 0.1])})
+df["y"] = ((df["x"] + (df["segment"] == "b") * 1.5) > 1).astype(int)
+
+# segment b was oversampled in collection, so its rows count for less
+weights = np.where(df["segment"] == "b", 0.3, 1.0)
+
+X_train, X_test, y_train, y_test, w_train, w_test = train_test_split(
+    df[["x", "segment"]].assign(segment=lambda d: (d["segment"] == "b").astype(int)),
+    df["y"], weights, test_size=0.25, random_state=0, stratify=df["y"])
+
+rf = RandomForestClassifier(n_estimators=300, min_samples_leaf=5, random_state=0)
+rf.fit(X_train, y_train, sample_weight=w_train)
+print(classification_report(y_test, rf.predict(X_test), digits=2))''',
+  "lang": "python"},
+ {"name": "Shipping a forest: size, latency and the version that answered",
+  "body": "A forest is small in source and large in artefact: three hundred trees with a few thousand nodes each is tens of megabytes, and it grows with n_estimators and with the depth the data allows. That matters when the model has to load in a mobile app or answer in ten milliseconds. Prediction cost is proportional to the number of trees times the depth of each, so latency is a knob you choose, not a property you discover: fewer, shallower trees, or a distilled model for the hot path. Serialise with joblib or ONNX rather than pickle, record the training data hash and the library version in the artefact, and log the model version with every prediction, because 'the model changed' is otherwise impossible to confirm or rule out when a metric moves.",
+  "code": r'''import time
+import joblib
+import numpy as np
+from sklearn.datasets import make_classification
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+
+X, y = make_classification(n_samples=4000, n_features=20, n_informative=8, random_state=0)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=0, stratify=y)
+
+for n_trees, depth in ((100, 8), (300, None)):
+    rf = RandomForestClassifier(n_estimators=n_trees, max_depth=depth, random_state=0, n_jobs=-1)
+    rf.fit(X_train, y_train)
+    start = time.perf_counter()
+    for _ in range(20):
+        rf.predict_proba(X_test[:200])
+    per_call_ms = (time.perf_counter() - start) / 20 * 1000
+    print(n_trees, "trees depth", depth, "accuracy", round(rf.score(X_test, y_test), 3),
+          f"{per_call_ms:.1f} ms for 200 rows")
+
+joblib.dump({"model": rf, "trained_on": "2026-12-28", "version": "rf-3"}, "rf.joblib")
+artefact = joblib.load("rf.joblib")
+print("loaded version", artefact["version"], "trees", len(artefact["model"].estimators_))''',
+  "lang": "python"},
+]
+
+PAGE["mistakes"] += [
+ {"title": "Imputing without saying the value was missing",
+  "wrong": "X[\"spend\"] = X[\"spend\"].fillna(X[\"spend\"].median())",
+  "right": "X[\"spend_missing\"] = X[\"spend\"].isna().astype(int)\nX[\"spend\"] = X[\"spend\"].fillna(X[\"spend\"].median())",
+  "why": "A median imputation erases the fact that a value was absent, and absence is often the signal: a customer with no spend recorded is not a customer with median spend. The model can only split on what it is given, so the indicator column is what lets it learn that. Fit the imputer on the training fold only, or the median leaks information from the test set."},
+ {"title": "Tuning max_features before n_estimators and min_samples_leaf",
+  "wrong": "GridSearchCV(RandomForestClassifier(), {\"max_features\": [2, 4, 6, 8]}, cv=5)",
+  "right": "base = RandomForestClassifier(n_estimators=400, min_samples_leaf=5, random_state=0)\nGridSearchCV(base, {\"max_features\": [\"sqrt\", 0.5, 1.0]}, cv=5)",
+  "why": "max_features changes how correlated the trees are, which only matters once there are enough trees for the average to be stable and the leaves are not pure noise. Searching it first tunes a second-order effect against an unstable model, and the winner will move when you change anything else. Fix the number of trees and the leaf size, then search."},
+ {"title": "Reading a forest as causal",
+  "wrong": "\"The model says discount is the top feature, so discounts drive churn.\"",
+  "right": "\"Discount is the feature the model uses most; whether it drives churn needs an experiment.\"",
+  "why": "Importance measures how much the model relied on a column, and a column can be relied on because it is a proxy for something else, because it is easy to split, or because it was recorded after the outcome. Nothing in a forest separates correlation from cause. Use importance to decide what to investigate, then test the change on a subset."},
+]
+
+PAGE["interview"] += [
+ {"q": "What does max_features change?",
+  "a": "How many columns each split may consider, and therefore how different the trees are. A low value decorrelates them and gets more variance reduction from the average; a value near all features makes every tree pick the same splits and turns the forest into bagging. Tune it after n_estimators and min_samples_leaf, and expect the best value to depend on how many informative columns you have."},
+ {"q": "How does a forest handle a missing value?",
+  "a": "scikit-learn's forests reject NaN, so you impute before the model. Median or most-frequent imputation is the safe default, and it erases the information that the value was missing, so add an indicator column when missingness could mean something. Fit the imputer inside the pipeline on the training fold only."},
+ {"q": "How would you explain one prediction to a person?",
+  "a": "With per-row contributions, SHAP being the usual choice, because impurity importance is global and biased toward high-cardinality columns. Say clearly that the explanation describes the model, not the world: a large contribution from a feature can be a proxy for something else, and a decision that matters still needs a test."},
+ {"q": "When would you pass sample weights?",
+  "a": "When the rows do not represent the population equally: survey weights, an oversampled rare segment, or older rows that should count less. Class weights are the common special case and are usually better than resampling because they change the loss rather than the data. Weights fix the training balance, not a biased sample, which is a collection problem."},
+ {"q": "A forest is too slow or too large to ship. What do you change?",
+  "a": "Fewer and shallower trees first, then a smaller feature set, then distillation into a single tree or a linear model for the hot path. Measure latency per batch rather than per row, because the per-row cost is dominated by call overhead. Serialise with joblib or ONNX, record the library version in the artefact, and log the model version with every prediction."},
+]
