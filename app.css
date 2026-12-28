@@ -663,3 +663,21 @@ body.ionly .deep > #interview{padding-top:6px}
 .read-count{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft)}
 .entry-read{margin-left:6px;font-family:var(--mono);font-size:8.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--accent);border:1px solid var(--accent);padding:1px 4px;border-radius:2px}
 .entry.read{color:var(--accent)}
+
+/* ---------- interview bank ---------- */
+.ib-skill{border-top:1px solid var(--rule);padding:12px 0 6px;margin:0 0 6px}
+.ib-skill[hidden]{display:none}
+.ib-skill-title{font-family:var(--serif);font-size:22px;font-weight:400;margin:0 0 6px;display:flex;align-items:baseline;gap:10px}
+.ib-skill-title a{color:var(--ink);text-decoration:none;border-bottom:1px solid var(--accent)}
+.ib-count{font-family:var(--mono);font-size:10px;letter-spacing:.1em;color:var(--soft)}
+.ib-list{list-style:none;margin:0;padding:0}
+.ib-q{border-top:1px solid var(--rule)}
+.ib-q[hidden]{display:none}
+.ib-toggle{display:flex;align-items:baseline;gap:10px;width:100%;text-align:left;background:none;border:0;padding:9px 0;cursor:pointer;font-family:inherit}
+.ib-toggle:hover .ib-text{color:var(--accent)}
+.ib-text{font-size:15px;line-height:1.4;color:var(--ink)}
+.ib-kind{font-family:var(--mono);font-size:9px;letter-spacing:.09em;text-transform:uppercase;color:var(--soft);border:1px solid var(--rule-strong);padding:1px 5px;margin-left:auto;white-space:nowrap}
+.ib-toggle.open .ib-kind{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.ib-a{padding:0 0 12px;border-left:2px solid var(--accent);padding-left:12px;margin:0 0 8px}
+.ib-a p{margin:0 0 8px;font-size:15px;line-height:1.55;color:#3A322A}
+.ib-link{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent);text-decoration:none;border-bottom:1px solid var(--accent)}
