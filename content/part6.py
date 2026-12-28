@@ -135,3 +135,13 @@ s("vertex-ai",
   "A managed platform trades a pager for a bill and a set of quotas. Most surprises on it are not the model: they are an endpoint kept warm for batch work, a missing maximum replica count, or a deploy with no evaluation gate.",
   "A model deployed as a canary with a one-command rollback, a batch scoring job compared against an online loop in wall clock and cost, and a weekly pipeline whose evaluation gate is proven to fail on a worse model.",
   "The failures are looping over an online endpoint for bulk scoring, hardcoded project and region with a key file in the repo, an endpoint with no minimum or no maximum replicas, and promoting a model because the training job succeeded.")
+
+s("cloud-run",
+  "Containers, ports and URLs, concurrency, cold starts and minimum instances, immutable revisions and traffic splits, authentication between services, jobs versus requests, the platform's hard limits, secrets and the bill.",
+  "Cloud Run turns a container into a URL that scales to zero and bills per request. Concurrency and minimum instances decide almost everything about latency and cost, and both are wrong by default for most services.",
+  [("Cloud Run documentation", "https://cloud.google.com/run/docs"),
+   ("Cloud Run, about concurrency", "https://cloud.google.com/run/docs/about-concurrency"),
+   ("Cloud Run jobs", "https://cloud.google.com/run/docs/create-jobs")],
+  "Scale to zero is a cost feature, not a performance feature. The moment latency matters more than the bill, you buy a warm floor, and the moment the work has no waiting user, it belongs in a job rather than a request.",
+  "A canary deploy with a timed rollback, a concurrency measurement for a CPU-bound and an I/O-bound handler, and a long script moved into a Cloud Run job with retries and a schedule.",
+  "The failures are leaving concurrency at 80 for a CPU-heavy service, putting secrets in environment variables, making an internal service public, and running a long job inside an HTTP request.")
