@@ -47,6 +47,8 @@ DEEP_SLUGS = {"systemdesign": "system-design"}
 DEEP_ALIASES = {"transformers-and-attention-mechanism": "transformer-architecture"}
 COMPANION_ALIAS = {"transformers-and-attention-mechanism": "transformer-architecture"}
 
+EXTRA = {}
+
 def load_deep():
     d = os.path.join(ROOT, "content", "deep")
     if not os.path.isdir(d):
@@ -59,6 +61,14 @@ def load_deep():
         mod = __import__(f[:-3])
         slug = DEEP_SLUGS.get(f[:-3], f[:-3].replace("_", "-"))
         pages[slug] = mod.PAGE
+        # a page file may carry its own extras, so a writer never has to edit the shared files
+        own = {}
+        for attr, key in (("VIDEOS", "videos"), ("DIAGRAMS", "diagrams"), ("PROJECTS", "projects"),
+                          ("COMPANY", "company"), ("INTERVIEW_KINDS", "kinds")):
+            if hasattr(mod, attr):
+                own[key] = getattr(mod, attr)
+        if own:
+            EXTRA[slug] = own
     for alias, src in DEEP_ALIASES.items():
         if src in pages:
             pages[alias] = pages[src]
@@ -100,11 +110,12 @@ def main():
         import projects as PROJECTS_MOD
         for dslug, page in deep.items():
             ckey = dslug if COMPANY_MOD.COMPANY.get(dslug) else COMPANION_ALIAS.get(dslug, dslug)
-            page["company"] = COMPANY_MOD.COMPANY.get(ckey, [])
-            page["videos"] = VIDEOS_MOD.VIDEOS.get(ckey, {})
-            page["diagrams"] = DIAGRAMS_MOD.DIAGRAMS.get(ckey, {})
-            page["projects"] = PROJECTS_MOD.PROJECTS.get(ckey, [])
-            kinds = KINDS_MOD.KINDS.get(ckey, [])
+            own = EXTRA.get(dslug, {})
+            page["company"] = own.get("company") or COMPANY_MOD.COMPANY.get(ckey, [])
+            page["videos"] = own.get("videos") or VIDEOS_MOD.VIDEOS.get(ckey, {})
+            page["diagrams"] = own.get("diagrams") or DIAGRAMS_MOD.DIAGRAMS.get(ckey, {})
+            page["projects"] = own.get("projects") or PROJECTS_MOD.PROJECTS.get(ckey, [])
+            kinds = own.get("kinds") or KINDS_MOD.KINDS.get(ckey, [])
             for qi, q in enumerate(page.get("interview", [])):
                 q["kind"] = kinds[qi] if qi < len(kinds) else "fundamentals"
     except Exception as e:  # noqa: BLE001
