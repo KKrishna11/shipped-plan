@@ -114,13 +114,50 @@ def main():
                 return [v]
             return v or []
 
+        def norm_project(pr):
+            # writers have shipped projects as {name, blurb, skills}; map to the renderer's shape
+            if not isinstance(pr, dict):
+                return pr
+            skills = pr.get("skills") or []
+            return {
+                "title": pr.get("title") or pr.get("name") or "",
+                "brief": pr.get("brief") or pr.get("blurb") or "",
+                "time": pr.get("time") or "",
+                "stack": pr.get("stack") or ", ".join(skills),
+                "steps": pr.get("steps") or [],
+                "done": pr.get("done") or list(skills),
+                "learn": pr.get("learn") or "",
+            }
+
+        def norm_company(c):
+            # and company blocks as {name, what, why, failures}; map to title/context/question
+            if not isinstance(c, dict):
+                return c
+            fails = []
+            for f in (c.get("failures") or []):
+                if isinstance(f, str):
+                    fails.append({"what": f, "why": "", "fix": ""})
+                elif isinstance(f, dict):
+                    fails.append({
+                        "what": f.get("what") or f.get("title") or "",
+                        "why": f.get("why") or f.get("reason") or "",
+                        "fix": f.get("fix") or f.get("solution") or "",
+                    })
+            return {
+                "title": c.get("title") or c.get("name") or "",
+                "context": c.get("context") or c.get("what") or "",
+                "flow": c.get("flow") or [],
+                "failures": fails,
+                "question": c.get("question") or c.get("why") or "",
+            }
+
         for dslug, page in deep.items():
             ckey = dslug if COMPANY_MOD.COMPANY.get(dslug) else COMPANION_ALIAS.get(dslug, dslug)
             own = EXTRA.get(dslug, {})
-            page["company"] = as_list(own.get("company") or COMPANY_MOD.COMPANY.get(ckey, []))
+            page["company"] = [norm_company(c) for c in as_list(own.get("company") or COMPANY_MOD.COMPANY.get(ckey, []))]
             page["videos"] = own.get("videos") or VIDEOS_MOD.VIDEOS.get(ckey, {})
             page["diagrams"] = own.get("diagrams") or DIAGRAMS_MOD.DIAGRAMS.get(ckey, {})
-            page["projects"] = as_list(own.get("projects") or PROJECTS_MOD.PROJECTS.get(ckey, []))
+            page["projects"] = [norm_project(pr) for pr in as_list(own.get("projects") or PROJECTS_MOD.PROJECTS.get(ckey, []))]
             kinds = own.get("kinds") or KINDS_MOD.KINDS.get(ckey, [])
             for qi, q in enumerate(page.get("interview", [])):
                 q["kind"] = kinds[qi] if qi < len(kinds) else "fundamentals"
