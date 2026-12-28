@@ -458,6 +458,46 @@ exporters:
   ],
   "question": "Which of those three would a collector side filter have prevented, and which needs a control on the application side instead?",
  },
+ {"title": "A retailer's SRE team through a Black Friday peak",
+  "context": "Six SREs run observability for a retailer: about three hundred services, two clusters, and a checkout path that carries most of the year's revenue in ten days. Detectors live in Terraform, the checkout journey has synthetic checks in three regions, and a series budget is agreed with finance before November. Their work during the peak is capacity and silence: which metrics survive, which detectors are muted, and how they prove a mute did not hide a real failure.",
+  "flow": [
+   {"step": "A dimension freeze from the first of November, with the series budget per service written down and enforced by the collector.",
+    "code": r"""# freeze: no new dimension on a high volume metric after 1 November
+# budget: checkout 1,800 series, catalogue 900, search 1,200
+# the collector drops anything outside the allowlist, so the freeze is not a promise""",
+    "lang": "bash"},
+   {"step": "Every detector has a duration tied to the error budget and a clear condition, and both are in the Terraform review.",
+    "code": r"""detect(when(signal > 2000000000, lasting='2m')).publish('critical')
+detect(when(signal > 2000000000, lasting='10m')).publish('warning')
+# critical pages, warning opens a ticket, both close when the signal returns""",
+    "lang": "js"},
+   {"step": "A canary detector per service, on a signal that must always return data, so a detector matching nothing is itself an alert.",
+    "code": r"""signal = data('service.request.count', filter=filter('sf_service','checkout')).sum(over='5m')
+detect(when(signal == 0, lasting='10m')).publish('canary')
+# a detector with no data is not a quiet detector, it is a broken one""",
+    "lang": "js"},
+   {"step": "Mutes only through a change with an owner and an end time, and the synthetic checks stay unmuted whatever else is muted.",
+    "code": r"""mute: checkout latency warning, owner payments-oncall, ends 2026-11-29T06:00Z
+not muted: synthetic checkout in three regions, error rate on the charge route""",
+    "lang": "bash"},
+   {"step": "A load test at twice the expected peak, run with the same dimensions, so the series count and the chart cost are measured before the day.",
+    "code": r"""# measure: series per metric under load, slowest dashboard query, detector evaluation lag
+# if a dashboard takes more than 5s under load, it is not a war room dashboard""",
+    "lang": "bash"},
+  ],
+  "failures": [
+   {"what": "A six minute checkout outage produced no page",
+    "why": "The detector required the condition to hold for ten minutes. That duration was chosen when traffic was low and a blip was noise. On the sale day six minutes of failed charges was thousands of orders, and the signal recovered before the detector ever opened.",
+    "fix": "Duration is now chosen from the error budget, not from habit: a fast detector that pages at two minutes and a slow one that opens a ticket at ten. Both are in the same Terraform module so they cannot drift apart."},
+   {"what": "A detector stopped matching after a service split and nobody noticed for a week",
+    "why": "The program filtered on a service name that was renamed when one service became two. A detector with no matching series does not fire and does not error, so the team read its silence as health.",
+    "fix": "A canary detector on the same service must always return data, and a dimension rename changes the Terraform in the same pull request that renames it."},
+   {"what": "The war room dashboards timed out during the first hour of the sale",
+    "why": "A route dimension added for the sale multiplied the series behind every chart, and each chart grouped by route. The charts drew thousands of lines and the API timed out before any of them rendered.",
+    "fix": "A series budget per dashboard enforced in the template, route reduced to a template in the charts and kept on the metric only for drill down, and the load test now runs the dashboards, not just the traffic."},
+  ],
+  "question": "Which of those three would a canary on every detector have caught before the sale, and which one needed a different rule for choosing the threshold?",
+ },
 ]
 
 PROJECTS = [
