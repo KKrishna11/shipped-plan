@@ -25,6 +25,15 @@ s("transformer-architecture",
   "A script that reads any Hugging Face model card and prints its serving budget: weights, KV cache per request, and the concurrency that fits one GPU.",
   "The failure is never the architecture. It is a context limit raised without counting the KV cache, a base model served in a chat product, or a head count that does not divide the width.")
 
+s("transformers-and-attention-mechanism",
+  "The block, encoder and decoder stacks, residuals and layer norm, heads and width, depth, positional encoding, base versus chat models, and how the architecture sets latency and memory.",
+  "Every model card and every serving bill is explained by this one diagram. Learn the block and the numbers stop being trivia.",
+  [("The Illustrated Transformer", "https://jalammar.github.io/illustrated-transformer/"),
+   ("Attention Is All You Need", "https://arxiv.org/abs/1706.03762")],
+  "Attention made sequences parallel, and parallelism made scale possible. Depth buys reasoning, width buys capacity, and the KV cache is what you pay for both at serving time.",
+  "A script that reads any Hugging Face model card and prints its serving budget: weights, KV cache per request, and the concurrency that fits one GPU.",
+  "The failure is never the architecture. It is a context limit raised without counting the KV cache, a base model served in a chat product, or a head count that does not divide the width.")
+
 s("tokens-embeddings-and-context-windows",
   "Byte-pair tokenisation, token budgets and truncation, embedding vectors and cosine similarity, chunking, vector search and its recall, and managing a conversation inside the window.",
   "Every LLM bill, latency number and silent truncation is a token problem. Counting tokens is the cheapest engineering habit in this field.",
