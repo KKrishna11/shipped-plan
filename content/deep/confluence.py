@@ -773,3 +773,63 @@ VIDEOS = {
     'why': "A current Confluence API example. Verify API version, auth scopes, and pagination in Atlassian's REST API v2 documentation before using code.",
   },
 }
+
+# the two standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "Mentions, watching and notifications",
+  "body": "Confluence is a notification system wearing a wiki, and most of the complaints about it are complaints about the notification defaults. A mention notifies the person by email and in the app, and it also creates a task if it is assigned, which is the difference between a request and a reference. Watching is the other mechanism: watch a space, a page or a blog, and every change notifies you, which is useful for a page you own and noise for a space with forty contributors. Two habits keep it workable. Watch the pages you are responsible for rather than the spaces you are interested in, because a space watch on an active space produces an email per edit and people stop reading all of them. And use mentions deliberately, since a mention is an interruption and a page that mentions nine people for information has taught nine people to filter the notifications, which is how a real request gets missed. For a decision that matters, a mention plus a task beats a paragraph everyone was expected to read.",
+  "code": r'''# the API side of the same rules: mention deliberately, watch the pages you own
+import requests
+
+BASE = "https://acme.atlassian.net/wiki/rest/api"
+AUTH = ("bot@acme.com", API_TOKEN)
+
+def comment_with_mentions(page_id: str, text: str, account_ids: list[str]) -> dict:
+    """A mention is an interruption: name only the people who must act."""
+    if len(account_ids) > 3:
+        raise ValueError("more than three mentions is a broadcast, use a page update instead")
+    body = text + " " + " ".join(f'<ri:user ri:account-id="{a}" />' for a in account_ids)
+    return requests.post(f"{BASE}/content", auth=AUTH, timeout=10, json={
+        "type": "comment",
+        "container": {"id": page_id, "type": "page"},
+        "body": {"storage": {"value": f"<p>{body}</p>", "representation": "storage"}},
+    }).json()
+
+def watch(page_id: str) -> None:
+    """Watch the page, not the space: a space watch is an email per edit."""
+    requests.post(f"{BASE}/content/{page_id}/watches", auth=AUTH, timeout=10,
+                  json={"watching": True})''',
+  "lang": "python"},
+ {"name": "Guest access and external sharing",
+  "body": "Confluence can share a page or a space with people outside the organisation, and the decision that matters is which of the two mechanisms you allow. A guest is an account with access to specific spaces, which is auditable and revocable and costs a licence. A public link is a URL that works for anyone, which is convenient and permanent until someone remembers to turn it off. Most organisations allow guests and disable public links, because a public link to a page containing a customer list is one accidental paste from being an incident. Three controls make guest access safe: guest accounts are scoped to the spaces they need rather than to the site, the space permissions are reviewed when the engagement ends rather than when someone notices, and a quarterly report lists every guest and what they can see. The other half is the content itself, since a page written for internal readers usually contains something a client should not see, so an external-facing page is best written as one rather than redacted afterwards.",
+  "code": r'''# the audit that keeps guest access from becoming permanent: who can see what, and until when
+import requests
+
+BASE = "https://acme.atlassian.net/wiki/rest/api"
+AUTH = ("bot@acme.com", API_TOKEN)
+DOMAIN = "acme.com"
+
+def guests_with_access(space_key: str) -> list[dict]:
+    perms = requests.get(f"{BASE}/space/{space_key}/permission", auth=AUTH, timeout=10).json()
+    out = []
+    for entry in perms.get("results", []):
+        for subject in entry.get("subjects", {}).get("user", {}).get("results", []):
+            email = subject.get("email", "")
+            if email and not email.endswith(f"@{DOMAIN}"):
+                out.append({"space": space_key, "email": email,
+                            "operation": entry.get("operation", {}).get("operation"),
+                            "review_by": subject.get("guest_review_by")})
+    return out
+
+def public_links(space_key: str) -> int:
+    pages = requests.get(f"{BASE}/content", auth=AUTH, timeout=10,
+                         params={"spaceKey": space_key, "expand": "metadata.properties"}).json()
+    return sum(1 for p in pages.get("results", [])
+               if p.get("metadata", {}).get("properties", {}).get("public-link"))
+
+for key in ("CLIENTACME", "CLIENTBETA"):
+    for row in guests_with_access(key):
+        print(row)
+    print(key, "public links:", public_links(key))''',
+  "lang": "python"},
+]
