@@ -23,7 +23,7 @@ PAGE = {
 Design > Custom CSS          per site CSS, applied to every page
 Settings > Advanced > Code Injection   header and footer HTML, on plans that allow it
 Page > block > Code          an HTML or JavaScript block inside one page
-Commerce > ...               product, tax, shipping and checkout settings
+Commerce > Products          product, tax, shipping and checkout settings
 
 /* what you cannot change */
 // checkout flow and its markup
@@ -162,6 +162,57 @@ Settings > Advanced > URL Mappings
 /* what the platform already does */
 // sitemap.xml, robots.txt, canonical tags, SSL, CDN, image resizing""",
    "lang": "bash"},
+  {"name": "Multi-language: what the platform does and what you build",
+   "body": "Squarespace has a site language setting, and it is important to know exactly what it does: it translates the platform's own interface strings, so buttons, form labels, error messages and the cart read in that language. It does not translate your content, and it does not give you a second version of a page. Content in more than one language is therefore a build, and there are three patterns. One site per language, on a subdomain or a subdirectory, which is the most control and the most work, because every page exists twice and both have to be maintained. One site with duplicated pages, using the language prefix in the slug and a language switcher that links between the pairs, which keeps hosting and design in one place but leaves navigation and SEO to you. Or a translation proxy such as Weglot, which rewrites the page in the browser and manages the translations, at a monthly cost and with the usual caveats of anything injected. Whichever you choose, the SEO details are not optional: an hreflang tag per language version, a translated title and description, and a language switcher that a crawler can follow as a link rather than a JavaScript toggle.",
+   "code": r"""/* what the setting does, and where it is */
+Settings > Language > Site Language
+// translates the platform's interface strings: buttons, form labels, cart, errors
+// does not translate a single word of your content
+
+/* pattern 1: one site per language */
+// example.com        (English)
+// de.example.com     (German)  -- a second subscription or a second site
+// the most control, the most maintenance: two of everything
+
+/* pattern 2: duplicated pages on one site */
+// /services          and  /de/services
+// a language switcher that links between the pair, as a real anchor:
+<a href="/de/services" hreflang="de" lang="de">Deutsch</a>
+
+/* the hreflang block, in code injection HEADER, on every page of every language */
+<link rel="alternate" hreflang="en" href="https://example.com/services" />
+<link rel="alternate" hreflang="de" href="https://example.com/de/services" />
+<link rel="alternate" hreflang="x-default" href="https://example.com/services" />
+
+/* pattern 3: a translation proxy */
+// a script in code injection rewrites the page in the browser
+// translations are managed in the service, not in Squarespace
+// cost: a subscription, and a page that depends on a third party script""",
+   "lang": "html"},
+  {"name": "Accessibility: the parts the editor lets you get wrong",
+   "body": "A Squarespace site inherits a lot of accessibility for free and can still fail an audit in an afternoon, because the editor makes the wrong choice the easy one. The five failures that come up again and again. Colour contrast, because the palette is chosen by eye and a light grey body text on white passes the preview and fails the ratio. Heading levels, because the heading block lets you pick a size and the level at the same time, and a page that starts at heading 3 is a page with no outline. Alt text, because the image block has the field and it is usually left empty or filled with the filename. Focus states, because custom CSS removes the outline to make buttons look cleaner and removes keyboard navigation with it. And visual order in Fluid Engine, because blocks are placed on a grid and read in the order they were added, so a layout that reads left to right on screen can read out of order in a screen reader. The fix for the last one is to check the tab order, not the picture.",
+   "code": r"""/* 1. contrast: check the actual colours, not the palette preview */
+/* body text needs 4.5:1 against its background, large text 3:1 */
+:root { --brand-ink: #14161a; }        /* 15.9:1 on white: safe */
+/* #999999 on white is 2.8:1: fails for body text */
+
+/* 2. headings: the level is structure, the size is a style choice */
+/* one h1 per page, then h2 for sections, h3 inside them, never skip */
+h3.sqs-block-heading { font-size: 1.125rem; }   /* restyle, do not re-level */
+
+/* 3. alt text: set it in the image block settings, not the filename */
+/* decorative image: leave alt empty, so a screen reader skips it */
+
+/* 4. focus: never remove the outline without replacing it */
+a:focus-visible, button:focus-visible, .sqs-button-element--primary:focus-visible {
+  outline: 2px solid var(--brand-accent);
+  outline-offset: 2px;
+}
+
+/* 5. Fluid Engine: the DOM order is the reading order */
+/* drag a block visually and check the tab order with the keyboard */
+/* if the visual order and the DOM order disagree, rebuild the section */""",
+   "lang": "css"},
   {"name": "Domains, DNS, email and leaving the platform",
    "body": "A domain is separate from the site. You can buy it through Squarespace, connect one you already own, or move it later, and the difference matters when the site and the mail are not on the same provider. Connecting a domain means pointing DNS records at Squarespace, either by changing nameservers or by adding the records they specify, and the part people break is mail: if the domain's MX records point at a mailbox provider, changing nameservers can take email down until those records are recreated. Buy or transfer the domain somewhere you control, keep a record of every DNS entry before changing anything, and verify mail after the change rather than the next morning. Leaving is the other half: content exports as XML for blog and pages, images can be downloaded, but the design, the styles and the structure do not transfer, so a migration is a rebuild with the content already written.",
    "code": r"""/* before touching DNS, write down what is there */
