@@ -200,7 +200,7 @@ PAGE["worked"] = [
   "steps": [
    {"text": "Trace the path, because a repeating hop is the signature of a loop.",
     "code": r"""traceroute -n 10.9.9.9
-# 1 10.0.1.1  2 10.0.2.1  3 10.0.1.1  4 10.0.2.1 ...
+# 1 10.0.1.1  2 10.0.2.1  3 10.0.1.1  4 10.0.2.1  5 10.0.1.1
 # 30 10.0.2.1     <- ends at the TTL limit""",
     "lang": "bash"},
    {"text": "Find the two routes that point at each other.",
@@ -490,3 +490,424 @@ VIDEOS = {
   "channel": "The Art of Network Engineering", "length": "1:11:01", "views": "8.1K",
   "why": "Seventy minutes, and the part that matters here is how long a withdrawn announcement takes to stop being used. Long, so treat it as the reference for convergence rather than a first watch."},
 }
+C = []
+
+C.append({
+ "name": "The routing table and longest prefix match",
+ "lang": "bash",
+ "body": "A router's job is to answer one question for every packet: which next hop gets this, and the answer comes from the most specific route that matches the destination. That is longest prefix match, and it is why a host route to a single address beats a subnet route, which beats a default route, regardless of what order they were added or which one has the better metric. The table has two kinds of entry and they are consulted in a fixed order: the forwarding table, which is the result, and the routing information base, which is where candidate routes compete and only the winner is installed. Each candidate carries an administrative distance, which ranks the source of the information, and a metric, which ranks two routes from the same source, so a static route usually beats a route learned from a protocol even when the protocol route is a better path, which is the surprise in most routing incidents. On a Linux host the same logic lives in the kernel with its own metric, and policy routing adds rules that select a table before the lookup, which is how you send one subnet out of a VPN and everything else out of the default gateway. The mistake people make is debugging a routing problem by adding a route, when the existing more specific route was winning the whole time.",
+ "code": """# what the host will actually do with a packet, in order of specificity
+ip route show table main
+ip route get 10.20.4.17            # the kernel's answer, with the chosen next hop
+ip rule show                       # policy rules, consulted before the main table
+ip route show table 100            # a custom table a rule can select
+
+# a router's view: candidates, distance and metric, and the winner
+# show ip route 10.20.4.17
+#   Known via "ospf 1", distance 110, metric 20
+#   * 10.20.4.0/24 via 10.0.0.1
+#   * 10.0.0.0/8   via 10.0.0.2
+#   * 0.0.0.0/0    via 10.0.0.254
+
+# the longest match wins even when the metric is worse
+sudo ip route add 10.20.4.17/32 via 10.0.0.9 metric 500
+ip route get 10.20.4.17            # now goes to 10.0.0.9, the /32
+
+# a blackhole route: more specific than the default, and it drops silently
+sudo ip route add blackhole 10.99.0.0/16
+ip route get 10.99.1.1             # "blackhole", no ICMP, no next hop
+
+# and the check that explains a route you did not expect
+ip route show match 10.20.4.17""",
+})
+
+C.append({
+ "name": "Default routes, metrics and route selection",
+ "lang": "bash",
+ "body": "A default route is a route for everything the table does not know, and it is the entry that makes a host or a small network work at all. The decisions around it are the ones that cause outages: which of two default routes is preferred, and what happens when the preferred one stops working. On a Linux host the answer is metric, and two defaults with the same metric produce a multipath route that the kernel load balances, which is usually not what a host with two uplinks should do. On a router the answer is administrative distance first, then metric, and a floating static route is a default with a deliberately worse distance so it only takes over when the preferred route disappears. Then the part that catches everyone: a route can be present and still not work, because the next hop is unreachable, so a static default does not fail over on its own, and the protocols handle that with hellos, hold timers and BFD. The last piece is the reverse path, since a host with two uplinks often has the forward route right and the return route asymmetric, which works until a stateful firewall sees the reply on the wrong interface. The mistake people make is adding a second default route with the same metric and calling it redundancy, when it is load balancing with an unpredictable hash.",
+ "code": """# two uplinks, one preferred, and the failure that a static route cannot see
+ip route show default
+# default via 10.0.0.1 dev eth0 metric 100
+# default via 10.0.1.1 dev eth1 metric 200      <- only used when the first is removed
+
+# redundancy that actually fails over: the route is removed when the link dies
+sudo ip route replace default via 10.0.0.1 dev eth0 metric 100
+sudo ip route replace default via 10.0.1.1 dev eth1 metric 200
+
+# what happens when the preferred next hop is unreachable but the route remains
+ip neigh show 10.0.0.1
+ping -c1 -W1 10.0.0.1 || sudo ip route del default via 10.0.0.1 dev eth0
+
+# a router's floating static: distance worse than the protocol, so it is a backup
+# ip route 0.0.0.0 0.0.0.0 10.0.1.1 250
+# ip route 0.0.0.0 0.0.0.0 10.0.0.1 1     <- the primary, distance 1
+
+# asymmetric routing, which a stateful firewall turns into dropped packets
+ip route get 10.30.0.5 from 10.0.1.20
+sudo sysctl net.ipv4.conf.all.rp_filter
+
+# and the metric that decides between two routes from the same source
+ip route show proto static | sort -k5""",
+})
+
+C.append({
+ "name": "How a packet travels: ARP, next hop and TTL",
+ "lang": "bash",
+ "body": "Routing decides the next hop, but the packet is delivered on a link by a MAC address, so the layer below has to answer which MAC belongs to that next hop address. That is ARP for IPv4 and neighbour discovery for IPv6, and it is the layer that fails in ways the routing table cannot explain: a stale ARP entry sends traffic to a MAC that has moved, an ARP storm from a loop floods a segment, and a proxy ARP misconfiguration makes one host answer for another. The TTL is the other per packet field that matters, because it is decremented at every hop and a packet that reaches zero is dropped with an ICMP time exceeded, which is how traceroute maps a path and how a routing loop becomes visible instead of a black hole. Then the details that show up in real incidents: the MTU, because a path that carries a smaller MTU than the sender assumes will drop large packets silently when ICMP is blocked, which is why the tunnel overhead breaks one application and not another; and the asymmetry, where the forward and return paths differ and a stateful device sees half a conversation. The mistake people make is debugging an application timeout as a routing problem, when the route is correct, the ARP entry is stale and every packet is going to a MAC address that no longer exists.",
+ "code": """# the neighbour table is the layer under the route, and it goes stale
+ip neigh show
+ip neigh show 10.0.0.1
+sudo ip neigh flush dev eth0
+
+# the path, hop by hop, which is what TTL and ICMP time exceeded give you
+traceroute -n -m 12 10.20.4.17
+mtr -n -r -c 5 10.20.4.17
+
+# the MTU problem: a tunnel or a VPN reduces it, and ICMP is often blocked
+ip link show eth0 | grep mtu
+ping -M do -s 1472 -c1 10.20.4.17      # 1472 + 28 = 1500, no fragmentation allowed
+ping -M do -s 1400 -c1 10.20.4.17      # works if the path MTU is 1428
+
+# and the packet that tells you the truth about where it went
+sudo tcpdump -ni eth0 -c 5 host 10.20.4.17
+sudo tcpdump -ni any 'icmp[icmptype] == 11'    # time exceeded, i.e. a loop or a short TTL
+
+# a stale entry looks exactly like a routing failure
+arping -c 2 -I eth0 10.0.0.1
+ip -s neigh show 10.0.0.1""",
+})
+
+C.append({
+ "name": "BGP: how networks exchange routes",
+ "lang": "bash",
+ "body": "BGP is the protocol that glues networks together, and it is different in kind from the interior protocols: it does not compute a shortest path, it exchanges reachability and then applies policy. A session is established between two peers over TCP 179, one side eBGP when the autonomous systems differ and iBGP when they are the same, and the routes that come in are filtered, ranked and possibly re-advertised. The ranking is an ordered list of attributes, and the order is the thing to know: weight first if the vendor has it, then local preference, then the shortest AS path, then origin, then MED, then eBGP over iBGP, then the oldest route. Local preference is how you say this exit is preferred for everything leaving, and MED is how you hint to a neighbour which entrance to use, which is a request rather than a command because the neighbour applies its own policy first. Then the safety mechanisms that keep a mistake from becoming an outage: prefix filters so you only accept what the peer should send, a maximum prefix limit so a leaked full table does not exhaust memory, and a route map that tags and blocks as needed. The mistake people make is assuming the path BGP chose is the path traffic takes in both directions, when outbound is your local preference and inbound is the other side's, so the two are decided by different people.",
+ "code": """# a session, its state, and the routes it is actually giving you
+vtysh -c "show bgp summary"
+vtysh -c "show bgp neighbor 203.0.113.1"
+vtysh -c "show bgp ipv4 unicast summary"
+
+# the attributes that decide the choice, in the order they are compared
+vtysh -c "show bgp ipv4 unicast 198.51.100.0/24"
+# weight -> local preference -> AS path length -> origin -> MED -> eBGP over iBGP -> oldest
+
+# outbound is your local preference; inbound is the other side's decision
+vtysh -c "show bgp ipv4 unicast" | grep -E "LocalPref|Metric|Path"
+
+# the filters that stop a mistake becoming an outage
+# neighbor 203.0.113.1 prefix-list ONLY-CUSTOMER in
+# neighbor 203.0.113.1 maximum-prefix 5000 90 restart 30
+# neighbor 203.0.113.1 route-map TAG-IN in
+
+# and the check that a route you advertise is actually being accepted
+vtysh -c "show bgp ipv4 unicast neighbors 203.0.113.1 advertised-routes"
+show ip bgp neighbors 203.0.113.1 received-routes | head""",
+})
+
+C.append({
+ "name": "Anycast, and routing as a defence",
+ "lang": "bash",
+ "body": "Anycast is the same address announced from several places, with the routing system delivering each user to the nearest one, and it is the mechanism behind most large public services. It works because BGP prefers the shortest path, so a user in Mumbai reaches the Mumbai announcement and a user in Frankfurt reaches the Frankfurt one, and the failure mode is a routing change that sends everyone to one site. The same property makes it a defence: during a volumetric attack the announcement can be withdrawn from the affected site, or the traffic can be steered into a scrubbing network that announces the prefix, absorbs the volume and forwards the clean traffic. The costs are that a session is not pinned to a site, so a routing change mid connection breaks it unless the service is stateless or the connection is re-established, and that a misconfiguration propagates globally in seconds because BGP has no notion of a change window. Then the operational detail: a health check has to withdraw the announcement when a site is unhealthy, which is the only way the routing layer learns about an application problem, and the TTL on the DNS and the BGP timers together decide how long a bad state lasts. The mistake people make is treating anycast as a load balancer, when it distributes by network topology rather than by load, so one site can receive most of the traffic while another sits idle.",
+ "code": """# anycast: the same prefix announced from several sites, health checked locally
+vtysh -c "show bgp ipv4 unicast 203.0.113.0/24"
+vtysh -c "show bgp summary"
+
+# a health check that withdraws the announcement, which is how routing learns about the app
+#!/bin/sh
+if curl -fsS --max-time 2 http://127.0.0.1:8080/healthz >/dev/null; then
+  vtysh -c "conf t" -c "router bgp 64500" -c "network 203.0.113.0/24"
+else
+  vtysh -c "conf t" -c "router bgp 64500" -c "no network 203.0.113.0/24"
+fi
+
+# where traffic actually lands, from the client side
+for target in 203.0.113.10; do
+  for i in 1 2 3; do traceroute -n -m 8 -q 1 "$target" | tail -1; done
+done
+
+# the timers that decide how long a bad state lasts
+vtysh -c "show bgp neighbor 203.0.113.1" | grep -E "hold time|keepalive"
+
+# and the defence: withdraw, or steer into scrubbing by announcing a more specific
+# from the scrubbing network: network 203.0.113.10/32 (more specific wins longest prefix match)""",
+})
+
+C.append({
+ "name": "Cloud routing: subnets, route tables and gateways",
+ "lang": "bash",
+ "body": "A cloud network is a routing table you configure with an API, and the mental model that makes it predictable is that it is still longest prefix match with a fixed set of gateways as next hops. A VPC has a main route table and per subnet tables, and a subnet uses exactly one table, which is the fact that explains most of the surprises: a subnet associated with a custom table loses the default local route only if you removed it, and a route added to the main table does nothing for a subnet that uses a custom one. The gateways are the entries that matter: the internet gateway for a public subnet, a NAT gateway for outbound only traffic from a private subnet, a transit gateway or a peering connection for another network, and the local route for everything inside the VPC. Then the ordering rules: the most specific route wins, so a peering route to 10.1.0.0/16 beats a default route to the internet gateway, and the same prefix cannot point at two gateways at once. The part people forget is the return path and the security layers, since a route table can be perfectly correct and a security group, a network ACL or a missing route on the other side still drops the packet. The mistake people make is adding a route to the main table for a subnet that uses a custom table, then concluding the cloud is ignoring the route.",
+ "code": """# the route tables, and which subnet uses which
+aws ec2 describe-route-tables --query 'RouteTables[].[RouteTableId,VpcId,Associations[].SubnetId,Routes[]]'
+aws ec2 describe-subnets --query 'Subnets[].[SubnetId,CidrBlock,MapPublicIpOnLaunch]'
+
+# the association that explains the surprise: one table per subnet, and a custom one wins
+aws ec2 describe-route-tables \\
+  --filters Name=association.subnet-id,Values=subnet-0a1b2c3d \\
+  --query 'RouteTables[0].Routes'
+
+# the entries that matter, and what each one is for
+# local              10.0.0.0/16 -> local           inside the VPC, always present
+# 0.0.0.0/0          -> igw-xxxx                    public subnet, inbound and outbound
+# 0.0.0.0/0          -> nat-xxxx                    private subnet, outbound only
+# 10.1.0.0/16        -> pcx-xxxx                    peering, both sides must route
+# 10.2.0.0/16        -> tgw-xxxx                    transit gateway, many VPCs
+# 10.99.0.0/16       -> blackhole                   a route that drops, for a quarantine
+
+# add a route to the table the subnet actually uses, not the main one
+aws ec2 create-route --route-table-id rtb-0custom \\
+  --destination-cidr-block 10.2.0.0/16 --transit-gateway-id tgw-0abcd
+
+# and the other layers that drop a packet with a perfect route table
+aws ec2 describe-security-groups --group-ids sg-0abcd --query 'SecurityGroups[0].IpPermissions'
+aws ec2 describe-network-acls --filters Name=association.subnet-id,Values=subnet-0a1b2c3d""",
+})
+
+C.append({
+ "name": "Overlay networks and encapsulation",
+ "lang": "bash",
+ "body": "An overlay carries one network inside another by wrapping each packet in a new header, and the reason to do it is that the underlay only needs to route the outer address while the inner addressing is yours to design. VXLAN wraps a layer two frame in UDP, which is what most container and virtual machine fabrics use, GENEVE is its more extensible cousin, GRE wraps almost anything and is common for tunnels, and IPsec or WireGuard add encryption on top. Every overlay pays the same three costs. The first is MTU, because the outer headers take bytes away, so a 1500 byte underlay gives you 1450 or less inside and anything that assumes 1500 breaks when it sends a full sized packet. The second is that the outer addresses have to be reachable, so a broken underlay route looks like an application failure with no obvious cause. The third is that troubleshooting now has two layers, and the tooling has to match, which means tcpdump on the physical interface shows the outer packet and you need the tunnel device to see the inner one. Then the control plane, since a fabric needs to know which node holds which address, and that is a separate system to operate. The mistake people make is debugging the overlay for a problem that is an MTU or an underlay route, which is why the first check is always the tunnel interface counters and a ping with the don't fragment bit set.",
+ "code": """# the tunnel, its addresses and its counters
+ip -d link show vxlan0
+ip link show | grep -E "vxlan|geneve|gre|tun"
+ip addr show vxlan0
+
+# the MTU is the first suspect: the outer header is not free
+ip link show eth0 | grep mtu
+ip link show vxlan0 | grep mtu
+ping -M do -s 1450 -c1 10.50.0.1      # 1450 + 8 + 8 + 20 + 14 = 1500
+
+# the underlay has to route the outer addresses, or nothing inside works
+ip route get 192.168.10.21
+ping -c2 192.168.10.21
+
+# two layers to look at, and the tunnel device is the only place the inner packet is visible
+sudo tcpdump -ni eth0 -c 5 udp port 4789
+sudo tcpdump -ni vxlan0 -c 5
+
+# the counters that tell you packets are being dropped at the tunnel
+ip -s link show vxlan0
+ethtool -S vxlan0 2>/dev/null | grep -Ei "drop|error"
+
+# and the control plane, which is its own system
+# for a VXLAN fabric: the FDB entry that maps a MAC to a remote VTEP
+bridge fdb show dev vxlan0 | head""",
+})
+
+C.append({
+ "name": "Routing failover and convergence",
+ "lang": "bash",
+ "body": "Failover is the time between a link or a node failing and traffic taking the other path, and convergence is the process of every router agreeing on the new topology. Both are measured in seconds, and the difference between a good design and a bad one is usually the detection mechanism rather than the routing protocol. A hold timer is a timeout, so the failure is detected after it expires, which is why BFD exists: a lightweight hello exchange that detects a dead path in milliseconds and tells the routing protocol to reconverge. Then the graceful parts, since a planned maintenance is a different problem from an unplanned failure: a graceful restart keeps forwarding while the control plane restarts, and a drain moves the traffic off a node before it goes away, which is the only way a maintenance does not become an outage. On a host the equivalents are link monitoring, a route that is removed when the interface goes down, and a health check that withdraws a route when the service is unhealthy. Then the measurement, because convergence is a number you should know: how long from the failure to the last packet that was dropped, tested deliberately rather than assumed. The mistake people make is tuning hold timers down to speed up detection, which trades a slow failover for a flapping session every time the link is busy.",
+ "code": """# detection first: BFD is what makes convergence fast without flapping
+vtysh -c "show bfd peers"
+vtysh -c "show bfd peers counters"
+
+# the timers that decide how long a dead peer looks alive
+vtysh -c "show bgp neighbor 203.0.113.1" | grep -E "hold time|keepalive"
+sysctl net.ipv4.neigh.eth0.gc_stale_time
+
+# a planned maintenance is a drain, not a failure
+kubectl drain node-3 --ignore-daemonsets --delete-emptydir-data
+pcs node standby db-2
+
+# the host side: the route goes away with the interface, and comes back with it
+ip monitor route &
+sudo ip link set eth1 down && sleep 2 && sudo ip link set eth1 up
+
+# and the measurement, which is the only number that matters
+for i in $(seq 1 200); do
+  curl -s -o /dev/null -w "%{http_code} %{time_total}\\n" --max-time 1 http://10.20.0.5/healthz
+  sleep 0.1
+done | awk '$1 != 200 {fail++} END {print "failed probes:", fail+0}'
+
+# convergence from the routing table's point of view
+vtysh -c "show ip route summary"
+journalctl -u frr --since "10 minutes ago" | grep -Ei "down|up|converg"
+""",
+})
+
+C.append({
+ "name": "OSPF and IS-IS",
+ "lang": "bash",
+ "body": "OSPF and IS-IS are the interior protocols, and they work the same way at the level that matters: every router floods link state to its area, every router builds the same map, and every router computes the shortest path tree from itself to everything else. OSPF runs over IP, IS-IS runs directly on layer two, and the practical difference is mostly operational, since IS-IS is common in large service provider cores and OSPF everywhere else. The design decisions are the same three. Areas break the flooding domain so a change does not force every router to recompute, at the cost of summarisation and a topology that is harder to reason about. The cost metric is what the tree is computed on, and a default of reference bandwidth divided by interface bandwidth means a ten gigabit link and a one gigabit link look the same until somebody changes the reference, which is a classic silent problem. And the adjacency requirements, because a neighbour only forms over a link whose MTU, area and authentication match, so a session that stays in the wrong state is usually a mismatch rather than a fault. Then the operation: hello and dead timers decide detection, and the same BFD that helps BGP helps here. The mistake people make is adding a new link and expecting traffic to use it, when the cost is derived from bandwidth and the new link is slower than the old one.",
+ "code": """# adjacencies, and the state that tells you why one is not forming
+vtysh -c "show ip ospf neighbor"
+vtysh -c "show ip ospf neighbor detail" | grep -E "State|Dead|Address"
+vtysh -c "show isis neighbor"
+
+# the cost, which is derived from bandwidth unless you set it
+vtysh -c "show ip ospf interface eth0"
+vtysh -c "show ip ospf interface eth0" | grep -E "Cost|Hello|Dead|MTU"
+
+# the mismatch that keeps a neighbour down
+ip link show eth0 | grep mtu
+vtysh -c "show ip ospf interface eth0" | grep -i auth
+
+# the topology the router believes in
+vtysh -c "show ip ospf database"
+vtysh -c "show ip ospf route"
+vtysh -c "show isis database"
+
+# the design decision that matters at scale: summarisation between areas
+# area 0.0.0.1 range 10.20.0.0/16
+# area 0.0.0.2 range 10.30.0.0/16
+
+# and the timers, with BFD for fast detection
+vtysh -c "show ip ospf interface eth0" | grep -E "Hello|Dead"
+vtysh -c "show bfd peers"
+""",
+})
+
+C.append({
+ "name": "ECMP and link aggregation",
+ "lang": "bash",
+ "body": "Equal cost multipath is what happens when two or more routes to the same destination have the same preference and the same metric: the router installs all of them and hashes each flow onto one. The word flow is the important one, because the hash is over the packet's fields, usually the five tuple, so a single connection uses a single path and two connections spread. That is why ECMP is good for aggregate throughput and useless for making one slow connection faster, and why a hash that only uses the source and destination address will put every connection between two hosts on the same path, which is the polarisation problem. Link aggregation is the same idea one layer down, several physical links presented as one, and it has the same characteristic: the hash is per flow, so one conversation never exceeds one link's capacity. The failure modes are worth knowing because they look like nothing: an asymmetric hash means one link is saturated and the others idle, a member link that is down but still in the bundle drops every flow hashed to it, and a mismatch in the hashing algorithm between the two ends puts the two directions on different paths. Then the tuning, since the hash fields are configurable on modern hardware and the right choice depends on whether the traffic is many small flows or a few large ones. The mistake people make is buying two links, bonding them, and expecting a single file transfer to go twice as fast.",
+ "code": """# the bundle, its members and its hash policy
+ip -d link show bond0
+cat /proc/net/bonding/bond0 | grep -E "Bonding Mode|Hash Policy|Slave Interface|MII Status|Speed"
+
+# the hash policy decides what counts as a flow
+ip link set bond0 type bond xmit_hash_policy layer3+4
+cat /proc/net/bonding/bond0 | grep "Hash Policy"
+
+# ECMP: several next hops for the same prefix, and the hash that picks one
+ip route show 10.20.0.0/16
+ip route show 10.20.0.0/16 | grep -c "nexthop"
+ip route get 10.20.4.17
+ip route get 10.20.4.18
+
+# per flow, not per packet: one connection stays on one path
+ss -tin dst 10.20.4.17 | head
+
+# the member that is down but still in the bundle drops every flow hashed to it
+ip -br link show | grep -E "eno|ens"
+ethtool eth1 | grep -E "Link detected|Speed"
+
+# and the counters that show an unbalanced hash
+for i in 0 1 2 3; do
+  echo -n "eth$i "; cat /sys/class/net/eth$i/statistics/tx_bytes
+done""",
+})
+
+C.append({
+ "name": "VPC endpoints and PrivateLink",
+ "lang": "bash",
+ "body": "A cloud service is normally reached over its public endpoint, which means the traffic leaves the VPC, crosses the internet or a provider backbone, and comes back, which is a data path you do not control and, for a private subnet with no internet gateway, a path that does not exist at all. Endpoints solve that, and there are two shapes. A gateway endpoint is a route table entry that sends traffic for one service's prefix to the service, and it is the older, simpler form, used for object storage and a couple of others. An interface endpoint is an elastic network interface in your subnet with a private address, backed by a private link to the service, which works for most services and for services that other accounts publish. PrivateLink is the general form: a service provider publishes an endpoint service, a consumer creates an interface endpoint in their own VPC, and the traffic never uses the public internet, which is why it is the usual answer for a regulated integration. The details that cause trouble are DNS, since a private hosted zone has to resolve the service name to the private address or the client keeps using the public one, and the security groups and policies at both ends. The mistake people make is creating an interface endpoint and assuming the SDK will use it, when the name still resolves publicly because the private DNS option was left off.",
+ "code": """# the two shapes, and what each one costs you in configuration
+aws ec2 describe-vpc-endpoints --query 'VpcEndpoints[].[VpcEndpointId,VpcEndpointType,ServiceName,SubnetIds]'
+
+# a gateway endpoint: a route table entry, no interface, no security group
+aws ec2 create-vpc-endpoint \\
+  --vpc-id vpc-0abcd --service-name com.amazonaws.ap-south-1.s3 \\
+  --route-table-ids rtb-0abcd --vpc-endpoint-type Gateway
+
+# an interface endpoint: an ENI in your subnet, a security group, and private DNS
+aws ec2 create-vpc-endpoint \\
+  --vpc-id vpc-0abcd --service-name com.amazonaws.ap-south-1.execute-api \\
+  --vpc-endpoint-type Interface \\
+  --subnet-ids subnet-0a1b2c3d --security-group-ids sg-0abcd \\
+  --private-dns-enabled
+
+# the check that the name actually resolves to the private address
+dig +short api.ap-south-1.amazonaws.com
+nslookup secretsmanager.ap-south-1.amazonaws.com | tail -3
+
+# and the route the packet takes now, which should stay inside the VPC
+ip route get 10.0.1.55
+traceroute -n -m 4 secretsmanager.ap-south-1.amazonaws.com
+
+# the policy at the endpoint, which is a second place access can be denied
+aws ec2 describe-vpc-endpoints --vpc-endpoint-ids vpce-0abcd \\
+  --query 'VpcEndpoints[0].PolicyDocument'""",
+})
+
+C.append({
+ "name": "Blackholes and route propagation",
+ "lang": "bash",
+ "body": "A blackhole route is a route that matches and drops, and it is a tool rather than a fault: pointing a prefix at a discard interface is how you quarantine a compromised subnet, stop a route leak from being used, or make a summary route safe when the more specific routes are gone. Its behaviour differs by platform, which is the part that surprises people: a Linux blackhole route drops silently with no ICMP, while a router's null interface can be configured to send an unreachable, and a cloud route table has an explicit blackhole target that appears when the gateway behind a route is deleted. Route propagation is the other half, because in a cloud network the routes come from attachments rather than from a person typing them: a VPN or a transit gateway propagates what the other side advertises, and the propagated routes compete with the static ones by the same longest prefix match. That is where the incidents come from, since a propagated route to a broad prefix can override a static route to a narrow one only if the prefix is more specific, and a route that disappears when a tunnel flaps takes the path with it. Then the ordering rules worth knowing: a more specific route always wins, static and propagated routes to the same prefix conflict rather than load balance in most clouds, and a blackhole is the way to override a propagated route you do not want. The mistake people make is deleting a route to stop traffic, when a blackhole would keep the table complete and make the drop explicit and reversible.",
+ "code": """# a blackhole on purpose: quarantine a prefix, reversibly
+sudo ip route add blackhole 10.99.0.0/16
+ip route get 10.99.4.4                # blackhole, no next hop, no ICMP
+sudo ip route del blackhole 10.99.0.0/16
+
+# a null route on a router, with an ICMP unreachable instead of silence
+# ip route 10.99.0.0 255.255.0.0 Null0
+# interface Null0
+#  no ip unreachables
+
+# cloud: a route whose gateway was deleted becomes an explicit blackhole
+aws ec2 describe-route-tables \\
+  --query 'RouteTables[].Routes[?State==\`blackhole\`]'
+
+# propagation: what the attachments are advertising, and whether it is beating a static route
+aws ec2 describe-route-tables --route-table-id rtb-0abcd \\
+  --query 'RouteTables[0].Routes[].[DestinationCidrBlock,GatewayId,State,Origin]'
+aws ec2 describe-transit-gateway-route-tables --transit-gateway-route-table-id tgw-rtb-0abcd
+
+# the longest prefix match decides, so a propagated /16 loses to a static /24
+ip route show | sort -k1
+
+# and the way to override a propagated route you do not want, without deleting it
+aws ec2 create-route --route-table-id rtb-0abcd \\
+  --destination-cidr-block 10.99.0.0/16 --gateway-id blackhole""",
+})
+
+C.append({
+ "name": "BGP security: RPKI and route leaks",
+ "lang": "bash",
+ "body": "BGP has no built in authentication of what a network is allowed to announce, so the two failure modes are a hijack, where someone announces a prefix that is not theirs, and a leak, where a network re-announces routes it learned from one provider to another and becomes a transit path by accident. RPKI is the current defence: the address holder publishes a signed route origin authorisation saying this prefix may be originated by this AS, validators produce a table of valid, invalid and not found, and routers can drop invalid announcements. Origin validation only checks the origin, not the full path, so it stops a hijack of the origin and not a leak, which is what ASPA and prefix filters are for. The practical measures are unglamorous: inbound prefix filters so a customer can only announce what they own, a maximum prefix limit so a full table cannot be pushed into a small router, TTL security on the session so a spoofed TCP packet cannot reset it, and monitoring that alerts when the announced prefix count changes by more than a few percent. Then the response plan, because a hijack is measured in minutes and the fix is a call to the upstream plus a more specific announcement, which only works if the contact list is current. The mistake people make is filtering on the way out and not on the way in, when the announcements that hurt you are the ones you accept.",
+ "code": """# what is announced, and whether the origin is authorised
+vtysh -c "show bgp ipv4 unicast 198.51.100.0/24"
+vtysh -c "show bgp ipv4 unicast summary" | head
+
+# RPKI: the validation state per prefix, and dropping the invalid ones
+vtysh -c "show rpki prefix 198.51.100.0/24"
+vtysh -c "show rpki cache"
+# route-map RPKI-IN permit 10
+#  match rpki valid
+# route-map RPKI-IN deny 20
+
+# the filters that stop a leak and a hijack on the way in
+# ip prefix-list CUSTOMER-1041 permit 198.51.100.0/24
+# neighbor 203.0.113.1 prefix-list CUSTOMER-1041 in
+# neighbor 203.0.113.1 maximum-prefix 5000 90 restart 30
+# neighbor 203.0.113.1 ttl-security hops 1
+
+# the monitoring that catches a change in seconds rather than at the next bill
+vtysh -c "show bgp ipv4 unicast summary" | awk '/Total number of prefixes/ {print $NF}'
+
+# and the public view, which is what the rest of the internet sees
+curl -s "https://api.routeviews.org/prefixes/?prefix=198.51.100.0/24" | head -20
+whois -h whois.radb.net 198.51.100.0/24 | grep -E "origin|route"
+""",
+})
+
+PAGE["concepts"] = C
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Two default routes with the same metric called redundancy",
+  "wrong": "A second default route is added with the same metric as the first, so the host installs a multipath route and load balances by hash instead of failing over.",
+  "right": "A higher metric on the backup, or a protocol that removes the route when the path dies, so the second route is only used when the first is gone.",
+  "why": "Same metric means both are equally valid, which is load balancing with an unpredictable hash, not failover. A static route also does not notice that its next hop stopped answering.",
+ },
+ {
+  "title": "Adding a route to the main table for a subnet with a custom table",
+  "wrong": "The route is created in the VPC's main route table, the subnet is associated with a custom table, and the traffic keeps taking the old path.",
+  "right": "Find the table the subnet is actually associated with, add the route there, and check the return path and the security layers as well.",
+  "why": "A subnet uses exactly one route table. A route in a table the subnet does not use is invisible to it, and the mistake looks like the cloud ignoring a correct route.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "How does a router choose between two routes to the same destination?",
+  "a": "Longest prefix match first, so a more specific route wins regardless of metric or order. Among candidates with the same prefix, administrative distance ranks the source, so static beats most protocols, and then the metric ranks two routes from the same source. Only the winner is installed, which is why adding a better path sometimes changes nothing."},
+ {"q": "What is the difference between ECMP and link aggregation?",
+  "a": "Both spread traffic by hashing a flow onto one path, and neither makes a single connection faster. ECMP does it at layer three across equal cost routes, and link aggregation at layer two across member links in one bundle. The hash decides which flows share a path, and a poor hash or a failed member can put everything on one link."},
+ {"q": "How does anycast route a user to the nearest site?",
+  "a": "The same prefix is announced from several sites and BGP picks the shortest path from each user's network, so the nearest announcement wins. It distributes by topology rather than by load, and a routing change can move everyone to one site, which is why a health check has to withdraw the announcement when a site is unhealthy."},
+ {"q": "Why does a tunnel break large packets?",
+  "a": "Because the outer header takes bytes from the MTU, so the usable payload inside a 1500 byte path is smaller, and anything that assumes 1500 breaks when ICMP is blocked so path MTU discovery cannot work. The symptom is a connection that establishes and then hangs on the first large transfer."},
+ {"q": "What does RPKI protect against, and what does it not?",
+  "a": "It validates the origin of an announcement, so a network cannot originate a prefix it does not hold without the announcement being marked invalid. It does not validate the AS path, so it does not stop a route leak where a network re-announces routes it learned elsewhere. Prefix filters, maximum prefix limits and monitoring cover the rest."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "system design", "debugging", "practical"])
