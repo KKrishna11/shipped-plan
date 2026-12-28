@@ -24,3 +24,12 @@ s("transformer-architecture",
   "Attention made sequences parallel, and parallelism made scale possible. Depth buys reasoning, width buys capacity, and the KV cache is what you pay for both at serving time.",
   "A script that reads any Hugging Face model card and prints its serving budget: weights, KV cache per request, and the concurrency that fits one GPU.",
   "The failure is never the architecture. It is a context limit raised without counting the KV cache, a base model served in a chat product, or a head count that does not divide the width.")
+
+s("tokens-embeddings-and-context-windows",
+  "Byte-pair tokenisation, token budgets and truncation, embedding vectors and cosine similarity, chunking, vector search and its recall, and managing a conversation inside the window.",
+  "Every LLM bill, latency number and silent truncation is a token problem. Counting tokens is the cheapest engineering habit in this field.",
+  [("OpenAI tokenizer guide", "https://platform.openai.com/docs/guides/text-generation"),
+   ("Hugging Face tokenizers course", "https://huggingface.co/learn/nlp-course/chapter2/4")],
+  "The model reads integers, not text, and the window is a hard budget. Retrieval beats stuffing, and chunking decides whether retrieval can work at all.",
+  "A retrieval index over your own documents with a measured recall@5 and citations that point at a real section and page.",
+  "The failures are quiet: a character count standing in for a token count, chunks cut mid-clause, an index built with one embedding model and queried with another.")
