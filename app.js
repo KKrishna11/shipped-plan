@@ -530,7 +530,7 @@ function viewDeep(slug) {
   secs.push(["next", "What to read next"]);
   var NUM = {};
   secs.forEach(function (x, i) { NUM[x[0]] = i + 1; });
-  var toc = secs.map(function (x) { return [x[0], NUM[x[0]] + ". " + x[1]]; });
+  var toc = secs.map(function (x) { return [x[0], x[1]]; });   // the <ol> supplies the number, so the text must not repeat it
 
   var h = "";
   h += '<div class="crumbs"><a href="#/contents">Every skill</a><span class="sep">/</span><span>' + esc(p.title) + "</span></div>";
