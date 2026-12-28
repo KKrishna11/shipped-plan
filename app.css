@@ -737,3 +737,27 @@ body.ionly .deep > #interview{padding-top:6px}
 .weak li{font-size:14px;color:#4A4238;margin:2px 0}
 .quiz-again{display:flex;gap:8px;flex-wrap:wrap;margin-top:20px}
 @media (min-width:720px){ .quiz-picks{grid-template-columns:1fr 1fr} }
+
+/* ---------- study plan ---------- */
+.plan-setup{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0 18px;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);padding:12px 0}
+.plan-label{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--soft)}
+.plan-date{font-family:var(--sans,inherit);font-size:15px;padding:7px 9px;border:1px solid var(--rule-strong);background:#FBF7EE;color:var(--ink)}
+.plan-hint{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--soft)}
+.plan-status{margin:0 0 8px;padding:10px 12px;font-size:14.5px;line-height:1.5;border-left:3px solid var(--accent);background:var(--paper-2)}
+.plan-status.ok{border-color:#2F6B3A}
+.plan-meta{font-family:var(--mono);font-size:10px;letter-spacing:.09em;text-transform:uppercase;color:var(--soft);margin:0 0 14px}
+.plan-days{list-style:none;margin:0;padding:0}
+.plan-day{border-top:1px solid var(--rule);padding:10px 0}
+.plan-day.today{border-top:2px solid var(--accent);background:#FBF7EE}
+.plan-day.past{opacity:.85}
+.plan-day-head{display:flex;align-items:baseline;gap:10px}
+.plan-day-no{font-family:var(--mono);font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent)}
+.plan-day-date{font-family:var(--serif);font-size:18px}
+.plan-day-hours{margin-left:auto;font-family:var(--mono);font-size:9.5px;letter-spacing:.09em;color:var(--soft)}
+.plan-items{list-style:none;margin:6px 0 0;padding:0}
+.plan-item{display:flex;align-items:baseline;gap:10px;padding:4px 0}
+.plan-item a{font-size:15px;color:var(--ink);text-decoration:none;border-bottom:1px solid var(--rule)}
+.plan-item a:hover{color:var(--accent);border-color:var(--accent)}
+.plan-item.done a{color:var(--soft);text-decoration:line-through}
+.plan-hours{font-family:var(--mono);font-size:9.5px;letter-spacing:.08em;color:var(--soft)}
+.plan-tick{margin-left:auto;font-family:var(--mono);font-size:8.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--accent);border:1px solid var(--accent);padding:1px 4px}
