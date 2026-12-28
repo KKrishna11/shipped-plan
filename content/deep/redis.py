@@ -96,28 +96,7 @@ SET cache:new "x"
    "lang": "bash"},
   {"name": "Cache aside, and the three ways a cache fails",
    "body": "Cache aside is the default pattern: read the cache, on a miss read the database and write the value back with a TTL. It has three named failures. A stampede, also called a thundering herd, is many requests missing the same key at the same moment, all hitting the database, which is what happens right after a deploy or when a hot key expires: fix it with TTL jitter, a short lock so only one caller rebuilds, and serving stale while the refresh happens. Penetration is repeated misses for keys that do not exist, from a bad actor walking ids or from a bug: fix it with a short negative cache entry and validation before the cache. Avalanche is many keys expiring together, usually because they were all written at the same second, and jitter on the TTL is the fix. The write side is its own decision. Write through updates cache and database in the same request, two writes that can disagree. Write behind (or write back) writes the cache and flushes to the database later, which is fast and loses data on a crash. The safest default is to write the database and delete the cache, then let the next read rebuild, because two concurrent writers can update a cache in the wrong order and a stale value with a long TTL outlives the bug that wrote it.",
-   "code": r'''import json, random, redis
-r = redis.Redis(host="cache.internal", port=6379, decode_responses=True)
-
-def get_product(pid: int):
-    key = f"product:{pid}"
-    cached = r.get(key)
-    if cached is not None:
-        return None if cached == "null" else json.loads(cached)
-    row = db.one("select id, name, price from products where id=%s", pid)
-    if row is None:
-        r.set(key, "null", ex=30)             # negative cache, short TTL
-        return None
-    r.set(key, json.dumps(row), ex=600 + random.randint(0, 120))   # jitter
-    return row
-
-def update_price(pid: int, price: str) -> None:
-    db.exec("update products set price=%s where id=%s", price, pid)
-    r.delete(f"product:{pid}")               # delete, do not update
-
-# the stampede, reproduced: 400 requests, one expired hot key
-# cache aside with no lock: 400 database queries in 30ms
-# with a lock and a 5s stale window: 1 database query, 399 waited 6ms''',
+   "code": 'import json, random, sqlite3, redis\n\nr = redis.Redis(host="cache.internal", port=6379, decode_responses=True)\nconn = sqlite3.connect("shop.db")\n\ndef get_product(pid: int):\n    key = f"product:{pid}"\n    cached = r.get(key)\n    if cached is not None:\n        return None if cached == "null" else json.loads(cached)\n    row = conn.execute("select id, name, price from products where id = ?", (pid,)).fetchone()\n    if row is None:\n        r.set(key, "null", ex=30)             # negative cache, short TTL\n        return None\n    value = {"id": row[0], "name": row[1], "price": row[2]}\n    r.set(key, json.dumps(value), ex=600 + random.randint(0, 120))   # jitter\n    return value\n\ndef update_price(pid: int, price: str) -> None:\n    conn.execute("update products set price = ? where id = ?", (price, pid))\n    conn.commit()\n    r.delete(f"product:{pid}")               # delete, do not update\n\n# the stampede, reproduced: 400 requests, one expired hot key\n# cache aside with no lock: 400 database queries in 30ms\n# with a lock and a 5s stale window: 1 database query, 399 waited 6ms',
    "lang": "python"},
   {"name": "Atomic reads and writes: INCR, Lua and MULTI",
    "body": "One command is atomic, a sequence of them is not. GET then SET from two workers loses one of the writes, which is the classic lost update, and it is why a counter uses INCR or HINCRBY instead of read, add, write. When an operation needs more than one command and a decision between them, MULTI and EXEC queue commands and run them without interleaving, but the block cannot branch on a value it read inside itself, so a conditional update needs WATCH, which is optimistic and must be retried when the watched key changed, or a Lua script, which runs on the server in one round trip and can read, branch and write. Lua is the practical answer. EVAL sends the script body, EVALSHA sends its hash so you stop resending it, and the script must be short and deterministic because the whole server waits while it runs and because a script can be replayed on a replica. Never loop over a large collection inside a script, and never call a time or random function that changes the result.",
@@ -179,24 +158,7 @@ SET idem:charge:k1 '{"charge_id":"ch_8812","status":"captured"}' EX 86400''',
    "lang": "bash"},
   {"name": "Queues, Streams and the job you cannot lose",
    "body": "LPUSH plus BRPOP is the smallest queue in the world and it loses jobs. BRPOP removes the item, then the worker does the work, and if the worker dies in between, the item is gone and nothing recorded that it ever existed. In the list world the fix is a reliable queue: LMOVE takes the job off the queue and puts it on a processing list in one atomic step, and the worker removes it from that list only after the work is done, with a reaper that returns stale entries. Streams make this a feature instead of a convention: XADD appends, consumer groups track what was delivered and not acknowledged, XPENDING lists what is stuck, XAUTOCLAIM hands a stalled message to another consumer, and the stream keeps history you can replay from an id. Use Streams when a lost job is unacceptable, a list when the work is genuinely disposable such as cache warmup or log shipping, and pub/sub only when a message is worthless if nobody is listening, because pub/sub stores nothing at all.",
-   "code": r'''# a list as a reliable queue: hand off atomically, remove only after success
-LPUSH queue:emails '{"id":8812,"to":"a@b.com"}'
-LMOVE queue:emails queue:emails:processing LEFT RIGHT
-# ... send the email ...
-LREM queue:emails:processing 1 '{"id":8812,"to":"a@b.com"}'
-
-# the same job as a stream, with acknowledgements
-XADD jobs * type email id 8812
-XGROUP CREATE jobs workers $ MKSTREAM
-XREADGROUP GROUP workers w1 COUNT 10 BLOCK 5000 STREAMS jobs '>'
-XACK jobs workers 1766891000123-0
-XPENDING jobs workers - + 10          # delivered, never acknowledged
-XAUTOCLAIM jobs workers w2 60000 0-0  # another consumer takes it over
-
-# what a lost job looks like with plain BRPOP
-BRPOP queue:emails 5
-# (worker is killed here, the payload is gone, and the queue is empty)
-LLEN queue:emails        # 0, with one email never sent''',
+   "code": '# a list as a reliable queue: hand off atomically, remove only after success\nLPUSH queue:emails \'{"id":8812,"to":"a@b.com"}\'\nLMOVE queue:emails queue:emails:processing LEFT RIGHT\n# the worker sends the email here, and only then removes the job\nLREM queue:emails:processing 1 \'{"id":8812,"to":"a@b.com"}\'\n\n# the same job as a stream, with acknowledgements\nXADD jobs * type email id 8812\nXGROUP CREATE jobs workers $ MKSTREAM\nXREADGROUP GROUP workers w1 COUNT 10 BLOCK 5000 STREAMS jobs \'>\'\nXACK jobs workers 1766891000123-0\nXPENDING jobs workers - + 10          # delivered, never acknowledged\nXAUTOCLAIM jobs workers w2 60000 0-0  # another consumer takes it over\n\n# what a lost job looks like with plain BRPOP\nBRPOP queue:emails 5\n# (worker is killed here, the payload is gone, and the queue is empty)\nLLEN queue:emails        # 0, with one email never sent',
    "lang": "bash"},
   {"name": "Persistence, replicas and the writes you can lose",
    "body": "RDB writes a point in time snapshot, forked so the main thread keeps serving, on a schedule like 900 seconds or 1 change. AOF appends every write and replays it on start, with appendfsync everysec as the default, which means up to a second of writes can be lost in a crash, where always costs an fsync per write and drops you to hundreds of writes a second on a normal disk. Both can be on, and a restart loads the AOF because it is the more complete record. Replication is asynchronous by default: a replica acknowledges what it received, not what the primary committed, so a failover can lose the last writes, and a client reading a replica can see a value the primary has already changed. WAIT asks for N replicas to acknowledge a write, which narrows the window without closing it. Redis Cluster shards keys across masters by hash slot, 16,384 of them, and a multi key command only works when every key lands in the same slot, which is what hash tags are for. The decision this forces is the important one: if losing a second of writes is unacceptable, then the database is the record and Redis is the cache in front of it.",
@@ -351,17 +313,7 @@ end
 return 0''',
      "lang": "bash"},
     {"text": "Then remove the assumption that the TTL is longer than the work: renew while running, and make the write idempotent so a double run cannot duplicate rows.",
-     "code": r'''# renewal thread: extend only while this worker still owns the token
--- renew.lua
-if redis.call("GET", KEYS[1]) == ARGV[1] then
-  return redis.call("PEXPIRE", KEYS[1], 30000)
-end
-return 0
-
-# and the real guarantee, in the database
-insert into report_runs (day, summary) values ('2026-12-28', '...')
-on conflict (day) do update set summary = excluded.summary;
--- a second run overwrites, it does not duplicate''',
+     "code": '# renewal thread: extend only while this worker still owns the token\n-- renew.lua\nif redis.call("GET", KEYS[1]) == ARGV[1] then\n  return redis.call("PEXPIRE", KEYS[1], 30000)\nend\nreturn 0\n\n# and the real guarantee, in the database\ninsert into report_runs (day, summary) values (\'2026-12-28\', \'daily summary body\')\non conflict (day) do update set summary = excluded.summary;\n-- a second run overwrites, it does not duplicate',
      "lang": "sql"},
     {"text": "Prove it by pausing the holder, which is the failure a TTL cannot prevent.",
      "code": r'''# kill -STOP the worker mid report, so it cannot renew
@@ -380,12 +332,7 @@ LLEN queue:emails      # 0
 # no job record, no retry, no error: the job simply does not exist''',
      "lang": "bash"},
     {"text": "Move to an atomic handoff, so the job lives somewhere until it is done.",
-     "code": r'''LMOVE queue:emails queue:emails:processing LEFT RIGHT
-# ... send ...
-LREM queue:emails:processing 1 '<payload>'
-
-# the reaper that returns jobs from dead workers
-# every minute: jobs older than 10 minutes go back to the head of the queue''',
+     "code": "LMOVE queue:emails queue:emails:processing LEFT RIGHT\n# the worker sends here, then acknowledges\nLREM queue:emails:processing 1 '<payload>'\n\n# the reaper that returns jobs from dead workers\n# every minute: jobs older than 10 minutes go back to the head of the queue",
      "lang": "bash"},
     {"text": "Or use Streams, which track delivery and acknowledgement for you and keep the history.",
      "code": r'''XGROUP CREATE jobs workers $ MKSTREAM
@@ -417,10 +364,8 @@ select count(*), count(distinct job_id) from sent;  # equal''',
 redis-cli INCR stats:sessions:created''',
    "why": "KEYS walks the entire keyspace on the single command thread, so every other client waits for it. The cost grows with the database, which means it is instant in staging with 1,000 keys and a 947ms stall in production with 1.4 million. You find it in SLOWLOG, in INFO commandstats where usec_per_call is in the hundreds of thousands, and in a latency graph that spikes at the same second every night. SCAN is the replacement because it does bounded work per call and lets other commands run in between."},
   {"title": "No maxmemory and no TTL",
-   "wrong": r'''SET cache:product:991 '{"name":"..."}'     # no EX, no ceiling on the instance''',
-   "right": r'''CONFIG SET maxmemory 4gb
-CONFIG SET maxmemory-policy allkeys-lru
-SET cache:product:991 '{"name":"..."}' EX 900''',
+   "wrong": 'SET cache:product:991 \'{"name":"Kettle"}\'     # no EX, no ceiling on the instance',
+   "right": 'CONFIG SET maxmemory 4gb\nCONFIG SET maxmemory-policy allkeys-lru\nSET cache:product:991 \'{"name":"Kettle"}\' EX 900',
    "why": "Without a policy Redis grows until the kernel or the container kills it, and a restart with no persistence gives you a cold cache plus every client hitting the database at once. Without a TTL a key that is never read again still occupies memory for the life of the instance. You find it as used_memory climbing in a straight line with no evicted_keys, then a restart, then a database spike. Set the ceiling, set the policy, put a TTL on every cache key, and alert when memory passes 80 percent of the limit."},
   {"title": "Read, modify, write for a counter",
    "wrong": r'''n = int(r.get("likes:1") or 0)
@@ -783,3 +728,155 @@ VIDEOS = {
   "why": "Builds the append-only file from scratch, which is the only way appendfsync everysec stops being a line in a config file and becomes a number of writes you can lose. A build-along with modest views, and worth the twenty minutes if persistence is the part you keep guessing at.",
  },
 }
+
+# the standard interview concept set, filled in beyond the eight above
+MORE = [
+ {"name": "Pipelining: one round trip instead of a thousand",
+  "body": "Every command is a round trip. On a link with 0.9ms of latency, a thousand GETs cost 900ms of waiting in which the server does almost no work, and the application's latency graph blames Redis for a network cost it can avoid. A pipeline sends a batch of commands without waiting for each reply and then reads them in order, so the same thousand commands cost one round trip. It is not atomic: commands from other clients can run between yours, which is fine for a batch of independent reads and wrong for a read-modify-write. When the group needs to be atomic use MULTI/EXEC, and when the group needs a decision use a Lua script, which runs as one command.",
+  "code": '# one thousand commands, one round trip each\nfor i in $(seq 1 1000); do redis-cli SET key:$i $i > /dev/null; done\n# about a second, because every iteration pays a connection and a round trip\n\n# the same work, sent as a stream and answered at the end\nfor i in $(seq 1 1000); do echo "SET key:$i $i"; done > /tmp/cmds.txt\nredis-cli --pipe < /tmp/cmds.txt\n# All data transferred, every reply read\n# errors: 0, replies: 1000\n\n# from an application the shape is the same: queue the commands, then read every reply\n# python: pipe = r.pipeline(transaction=False)\n#         pipe.get("a"); pipe.get("b"); pipe.incr("c"); a, b, c = pipe.execute()',
+  "lang": "bash"},
+ {"name": "Pub/Sub is not a queue",
+  "body": "PUBLISH delivers a message to whoever is subscribed at that moment and then forgets it. There is no persistence, no acknowledgement and no replay, so a subscriber that reconnects has missed everything in between, and a slow subscriber loses messages rather than falling behind. That is exactly right for cache invalidation, a live dashboard, or fan-out to a few connected servers, and exactly wrong for a job you cannot lose. Streams are the queue: XADD appends to a log that stays, a consumer group tracks a position per consumer, XACK marks a message done, and a consumer that dies leaves its messages in the pending list for another worker to claim. The interview question is not which one is better, it is whether you knew which one you were using.",
+  "code": r'''# fan-out to whoever is listening right now
+SUBSCRIBE cache:invalidate
+# in another client
+PUBLISH cache:invalidate 'product:991'
+# a subscriber that reconnects has missed it: nothing was stored
+
+# a stream keeps the message and tracks who has read it
+XADD jobs * type email id 8812
+XGROUP CREATE jobs workers $ MKSTREAM
+XREADGROUP GROUP workers w1 COUNT 10 BLOCK 5000 STREAMS jobs '>'
+# after the work succeeds
+XACK jobs workers 1766891000000-0
+# a worker that dies leaves its message pending, and another can claim it
+XPENDING jobs workers
+XCLAIM jobs workers w2 60000 1766891000000-0''',
+  "lang": "bash"},
+ {"name": "Cluster: 16,384 slots and the keys that must stay together",
+  "body": "One instance holds one keyspace in one machine's memory. Redis Cluster splits that keyspace into 16,384 hash slots, each key belongs to the slot CRC16(key) mod 16384, and each master owns a range of slots, so a key's home node is a pure function of its name. A client that asks the wrong node gets a MOVED redirect, which is why you want a cluster-aware client rather than one that treats it as a single host. A command that touches several keys only works when all of them are in one slot, which is what a hash tag is for: {user:42}:profile and {user:42}:sessions hash on user:42 and land together. Transactions and Lua cannot span slots, and resharding moves slots between nodes, so keys that must change together need that tag from the first day.",
+  "code": r'''CLUSTER INFO | head -4
+# cluster_state:ok
+# cluster_slots_assigned:16384
+# cluster_known_nodes:6
+
+CLUSTER KEYSLOT user:42              # 12793
+CLUSTER KEYSLOT '{user:42}:profile'  # same slot, because of the hash tag
+CLUSTER KEYSLOT '{user:42}:sessions' # and the same slot again
+
+# without the tag these are in different slots and the command fails
+MGET user:42:profile user:42:sessions
+# CROSSSLOT Keys in request don't hash to the same slot
+
+MGET '{user:42}:profile' '{user:42}:sessions'
+# works: one node owns both keys''',
+  "lang": "bash"},
+ {"name": "Hot keys: the shard that melts while the others idle",
+  "body": "Keys are not evenly popular. One celebrity's profile, one flash-sale counter or one global config key can take most of the traffic, and because a cluster routes by key, adding shards does not help at all: the same key still lands on the same node. The fixes are local to the key. Cache the value inside the process for a second or two so most reads never reach Redis. Split a counter into N keys and sum them on read, which spreads the writes. Replicate a read-heavy value into every application instance instead of asking Redis for it. Find it before you guess: --hotkeys reports the keys sampled under an LFU policy, and command stats show the command that dominates, while an average latency across the cluster hides the one saturated shard.",
+  "code": r'''# requires maxmemory-policy allkeys-lfu or volatile-lfu
+redis-cli --hotkeys
+# 1) "views:post:991"
+#     freq: 41203
+
+redis-cli INFO commandstats | sort -t= -k2 -r | head -4
+# cmdstat_get:calls=18420331,usec=41219433,usec_per_call=2.24
+
+# a counter split into shards, summed by the reader
+for i in $(seq 0 15); do redis-cli INCR "views:{post:991}:$i" > /dev/null; done
+redis-cli MGET "views:{post:991}:0" "views:{post:991}:1" "views:{post:991}:2"''',
+  "lang": "bash"},
+]
+
+MORE2 = [
+ {"name": "Key design: names, cardinality and TTL discipline",
+  "body": "The keyspace is the schema, and the name is the only documentation it has. A key like app:prod:user:42 makes the owner and the environment obvious, gives you a prefix to scan by job type, and stops a staging client from writing into production. Cardinality is the cost: one hash per user is one key with one expiry, while one key per field is fifty keys with fifty expiries that drift apart and fifty round trips. Every key that is not permanent needs a TTL set at write time, not by a cleanup job that runs later. And decide which prefixes may be evicted: a cache prefix under an eviction policy is normal, a queue or a lock under the same policy is data loss waiting for a busy afternoon.",
+  "code": r'''# a hash per entity: one key, one TTL, field-level updates
+HSET app:prod:user:42 name "Asha" plan pro credits 12
+EXPIRE app:prod:user:42 86400
+
+# not this: separate keys that expire at different times and drift apart
+SET app:prod:user:42:name "Asha"
+SET app:prod:user:42:plan pro
+
+# find the keys of one job type without KEYS
+redis-cli --scan --pattern 'app:prod:cache:*' --count 1000 | head
+
+# the rule that keeps a queue alive: only cache keys may be evicted
+CONFIG SET maxmemory-policy volatile-lru
+# and every key that must survive carries no TTL at all''',
+  "lang": "bash"},
+ {"name": "The client is part of the system: pools, timeouts, retries",
+  "body": "A Redis client holds a connection pool, and every command borrows a connection. If the pool is smaller than your concurrency, requests queue inside your application and the latency graph blames Redis for a wait that happened before any command was sent. Set a connect timeout and a command timeout, so a stalled instance fails a request quickly instead of holding a worker until a deploy. Decide about retries per command rather than globally, because a retried INCR increments twice while a retried GET is harmless. Reconnect with backoff instead of a tight loop that turns a blip into a storm. And give Redis a failure mode that suits its job: for a cache, treating an error as a miss is usually better than returning a 500 to a user who could have been served by the database.",
+  "code": r'''import json, sqlite3, redis
+
+conn = sqlite3.connect("shop.db")
+
+def load_product(pid):
+    row = conn.execute("select id, name from products where id = ?", (pid,)).fetchone()
+    return None if row is None else {"id": row[0], "name": row[1]}
+
+pool = redis.ConnectionPool(
+    host="cache.internal", port=6379, db=0,
+    max_connections=50,          # sized to workers, not to traffic
+    socket_connect_timeout=0.2,
+    socket_timeout=0.5,          # a slow command fails instead of hanging
+    decode_responses=True,
+)
+r = redis.Redis(connection_pool=pool)
+
+def cached_product(pid):
+    try:
+        raw = r.get(f"product:{pid}")
+    except redis.RedisError:
+        return load_product(pid)             # a cache that is down is a miss
+    if raw is None:
+        value = load_product(pid)
+        r.set(f"product:{pid}", json.dumps(value), ex=600)
+        return value
+    return json.loads(raw)''',
+  "lang": "python"},
+ {"name": "Redis or memcached: what you are actually choosing",
+  "body": "Memcached is a plain key-value cache: strings only, no persistence, no replication, no scripting, multi-threaded, and it does that one job well. Redis is a data structure server: strings, hashes, lists, sets, sorted sets and streams, with scripts, persistence, replication, cluster and pub/sub, running one thread per shard. Choose memcached when you need a simple blob cache that scales out horizontally and nothing else. Choose Redis when you need a counter, a lock, a queue, a leaderboard, a session store or a rate limiter, or when one dependency is worth more than the last few percent of throughput. The trap in the interview is claiming Redis is always faster: for a pure multiget of small blobs a multi-threaded memcached can match a single-threaded shard, and the honest reason to pick Redis is the structures and the operational surface, not raw speed.",
+  "code": r'''# the same cache value, two servers
+# memcached: set and get on strings, and nothing else
+printf 'set product:991 0 600 27\r\n{"id":991,"name":"Kettle"}\r\nget product:991\r\n' | nc cache 11211
+
+# redis: the same value, plus a counter, a lock and a queue in one place
+redis-cli SET product:991 '{"id":991,"name":"Kettle"}' EX 600
+redis-cli INCR product:991:views
+redis-cli SET lock:report worker-1 NX PX 30000
+redis-cli LPUSH queue:emails '{"id":8812}' ''',
+  "lang": "bash"},
+]
+
+PAGE["concepts"].extend(MORE + MORE2)
+
+PAGE["mistakes"].extend([
+ {"title": "Pipelining a read-modify-write",
+  "wrong": "pipe = r.pipeline(transaction=False)\nvalue = pipe.get(\"counter\").execute()[0]   # read\npipe.set(\"counter\", int(value) + 1).execute()   # another client can land between",
+  "right": "r.incr(\"counter\")                     # one atomic command\n# or a script when the decision is more than an increment\nr.eval(\"local v = tonumber(redis.call('GET', KEYS[1]) or '0')\nif v < tonumber(ARGV[1]) then return redis.call('INCR', KEYS[1]) end\nreturn v\", 1, \"counter\", \"10\")",
+  "why": "A pipeline batches commands to save round trips; it does not make them atomic, so other clients' commands run between your GET and your SET and an update is lost. Use the single atomic command when one exists, MULTI/EXEC when the group is a fixed sequence, and a Lua script when the next command depends on a value you just read."},
+ {"title": "Assuming a multi-key command works in a cluster",
+  "wrong": "MGET user:42:profile user:42:sessions\n# CROSSSLOT Keys in request don't hash to the same slot",
+  "right": "MGET '{user:42}:profile' '{user:42}:sessions'\n# the hash tag puts both keys in one slot",
+  "why": "A cluster routes by the key's hash slot, so a command that touches several keys only runs on one node if they all hash to the same slot. Two keys that look related by name are in different slots unless a hash tag says otherwise. Design the tag in from the start, because adding it later means migrating keys, and a transaction or script can never span slots."},
+ {"title": "Using pub/sub for work that must happen",
+  "wrong": "SUBSCRIBE jobs\n# publisher\nPUBLISH jobs '{\"type\":\"email\",\"id\":8812}'",
+  "right": "XADD jobs * type email id 8812\nXGROUP CREATE jobs workers $ MKSTREAM\n# a worker reads, does the work, then acknowledges",
+  "why": "Pub/sub has no storage and no acknowledgement: a worker that is restarting, or simply slow, never sees the message and nobody knows it was lost. Use pub/sub when losing a message is fine, cache invalidation or a live ticker, and Streams when the work must survive a deploy, a crash or a backlog."},
+])
+
+PAGE["interview"].extend([
+ {"q": "Why is pipelining faster, and what does it not give you?",
+  "a": "It removes the round-trip wait per command: the client writes a batch and reads the replies in order, so a thousand commands cost one network delay instead of a thousand. It does not make the batch atomic, so other clients can interleave; for atomicity use MULTI/EXEC or a Lua script."},
+ {"q": "Pub/Sub or Streams for a job queue?",
+  "a": "Streams. Pub/sub delivers only to current subscribers and stores nothing, so a restarting worker silently misses work. A stream persists the entries, a consumer group tracks each consumer's position, XACK marks completion, and the pending list lets another worker claim a message from a dead consumer."},
+ {"q": "How does a Redis cluster decide which node holds a key?",
+  "a": "CRC16 of the key modulo 16384 gives the hash slot, and each master owns a range of slots. A client asking the wrong node gets a MOVED redirect. Multi-key commands and transactions only work when every key is in one slot, which is what a hash tag like {user:42} enforces."},
+ {"q": "One key is taking most of the traffic. What do you do?",
+  "a": "Find it with --hotkeys or command stats rather than guessing, then spread it: cache the value in the process for a short time, split a counter into N sharded keys and sum on read, or push a read-heavy value to every application instance. Adding cluster nodes does not help, because the key still routes to one node."},
+ {"q": "What should happen to a cache read when Redis is down?",
+  "a": "For a cache, treat the error as a miss and serve from the source of truth, with a timeout short enough that the fallback is not slower than the outage. That is only safe if the database can take the load, so the fallback needs its own protection, a circuit breaker or a rate limit. For a lock or a queue, failing closed is the correct choice instead, because a wrong answer is worse than no answer."},
+ {"q": "Redis or memcached?",
+  "a": "Memcached for a simple string cache that scales out across cores and needs nothing else. Redis when you need structures, a counter, a lock, a queue, a leaderboard or a session store, or persistence and replication. Pick Redis for the data structures and the operational surface, not for a claim that it is always faster."},
+])
