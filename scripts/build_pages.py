@@ -196,7 +196,7 @@ SHELL = """<!doctype html>
 <a class="skip" href="#main">Skip to content</a>
 <header class="topbar">
   <a class="brand" href="../../"><span class="brand-mark" aria-hidden="true"></span><span class="brand-word">Shipped</span></a>
-  <span class="topbar-meta">{cat}</span>
+  <span class="topbar-meta" id="topbar-meta">{cat}</span>
 </header>
 <main id="main" class="shell" tabindex="-1"><p class="lede">{name}…</p></main>
 <footer class="foot">
