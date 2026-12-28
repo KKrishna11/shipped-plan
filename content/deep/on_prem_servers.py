@@ -475,3 +475,463 @@ VIDEOS = {
   "channel": "Packet Pushers", "length": "1:04:05", "views": "1.7K",
   "why": "An hour on the two paths into a machine, which is the technical half of the access question an auditor asks. No video here covers physical access or media destruction, so treat this as the access model and the page as the policy."},
 }
+C = []
+
+C.append({
+ "name": "You are the availability zone",
+ "lang": "bash",
+ "body": "On premises, every guarantee the cloud sells you as a service becomes a decision you make and a procedure you run. There is no managed failover, no automatic replacement of a dead host, no control plane that notices a disk has failed, and no other building to fail over to unless you built one. The first consequence is that redundancy has to be explicit at every layer: two power feeds from different sources, two switches with separate paths, storage that survives a disk, and at least two hosts if a single host dying is allowed to be an outage. The second is that the failure domains are physical: a rack shares a power strip and a top of rack switch, a room shares cooling, a building shares an internet entry, so the question is not whether you have redundancy but whether the redundant halves share anything. The third is that somebody has to be on site, or have a contract that puts someone there within an agreed time, because a disk swap is a pair of hands. Write down the failure domains, the recovery procedure for each, and the person who owns it, and treat that document as the real architecture. The mistake people make is copying a cloud design onto two servers in one rack and calling it highly available, when a single power strip takes both down.",
+ "code": """# the inventory that makes failure domains visible, one row per host
+# host      rack  pdu  switch  storage        role        owner
+# db-1      R1    A    sw1     local raid10   postgres    data
+# db-2      R2    B    sw2     local raid10   postgres    data
+# app-1     R1    A    sw1     nfs-app        api         platform
+# app-2     R2    B    sw2     nfs-app        api         platform
+
+# what a host actually is, from the hardware up
+sudo dmidecode -s system-manufacturer
+sudo dmidecode -s system-product-name
+sudo dmidecode -s system-serial-number
+sudo lscpu | grep -E "Model name|Socket|Core|Thread"
+free -h
+lsblk -o NAME,SIZE,TYPE,MODEL,SERIAL
+
+# the two things that decide whether a rack loss is survivable: power and network paths
+ipmitool chassis power status
+ip -br addr
+ip route show default
+sudo ethtool eth0 | grep -E "Speed|Duplex|Link detected"
+
+# and the check nobody runs: is the second feed actually live
+for psu in 1 2; do ipmitool sdr type "Power Supply" | sed -n "\${psu}p"; done""",
+})
+
+C.append({
+ "name": "Power, cooling and the things that reboot at night",
+ "lang": "bash",
+ "body": "Power is the failure that takes everything at once, so it gets designed rather than hoped for. The minimum is a UPS that carries the load long enough to ride out a dip and shut down cleanly, a PDU with two feeds so each host has two power supplies on different circuits, and a generator if the outage can outlast the battery. The trap is that a UPS is only as good as its battery, and a battery that has never been tested is a battery that fails on the day, so the self test and the load test belong on a calendar. Cooling is the slower failure: a failed air conditioner does not stop a server, it raises the inlet temperature until the CPUs throttle and then the host shuts itself down to protect the hardware, so temperature is a monitored value with an alarm, not a comfort setting. Then the inrush problem, since everything restarting at once after an outage draws more current than the steady state, and a rack that trips the breaker on recovery is a known failure mode. Measure at the PDU, watch the inlet temperature per host, and test the transfer to battery deliberately rather than discovering it during a thunderstorm. The mistake people make is sizing the UPS for the current load and forgetting that it also has to carry the load while the generator starts, which is minutes rather than seconds.",
+ "code": """# what the power path looks like, from the host and from the PDU
+ipmitool sdr type "Power Supply" | head
+ipmitool sensor | grep -Ei "PS[0-9]|Power" | head
+sudo dmidecode -t 39 | grep -E "Name|Max Power|Status"
+
+# the inlet temperature, which is what cooling actually controls
+ipmitool sdr type Temperature | grep -Ei "inlet|ambient|exhaust"
+
+# the UPS and the PDU, over SNMP, because the web UI is not a monitoring system
+snmpwalk -v2c -c "$SNMP_COMMUNITY" "$UPS_HOST" 1.3.6.1.2.1.33.1.2.4   # battery status
+snmpwalk -v2c -c "$SNMP_COMMUNITY" "$UPS_HOST" 1.3.6.1.2.1.33.1.3.3   # output load
+snmpwalk -v2c -c "$SNMP_COMMUNITY" "$PDU_HOST" 1.3.6.1.4.1.318.1.1.12.3.3  # current per outlet
+
+# the test that proves the battery, run in a window with someone watching
+sudo upsmon -c fsd          # simulated, on a test host only
+upsc ups@localhost | grep -E "battery.charge|ups.load|battery.runtime"
+
+# and the recovery problem: everything restarts at once, so stagger it
+# BIOS: restore last power state, not "power on"
+# boot order: network PXE first only where you mean it""",
+})
+
+C.append({
+ "name": "RAID: what each level survives",
+ "lang": "bash",
+ "body": "RAID is about surviving a disk failure, and it is not a backup, which are two different promises. RAID 0 stripes with no redundancy and a single failure loses everything. RAID 1 mirrors, so it survives a disk. RAID 5 stripes with one parity disk, survives one disk and rebuilds slowly, and a large array can fail a second disk during the rebuild, which is why it is a poor choice for large drives. RAID 6 survives two, at the cost of more parity and slower writes. RAID 10 mirrors then stripes, survives one disk per mirror pair, rebuilds fast, and costs half the raw capacity, which is why databases live there. The operational facts matter as much as the level: a rebuild is a long window of degraded performance and elevated risk, a hot spare turns that window into an automatic event rather than one that waits for a person, and a battery backed write cache is what makes write performance acceptable until the battery fails and the policy silently changes. Then the silent corruption that no RAID level catches, which is why a filesystem scrub and checksums matter on top. The mistake people make is counting RAID as a backup, then discovering that a controller failure, a firmware bug or a fat finger deletes the array just as thoroughly as a dead disk.",
+ "code": """# what the array is, and whether it is healthy right now
+cat /proc/mdstat
+sudo mdadm --detail /dev/md0 | grep -E "State|Active|Working|Failed|Rebuild"
+
+# hardware RAID, depending on the controller
+sudo storcli /c0 show
+sudo storcli /c0/vall show
+sudo megacli -LDInfo -Lall -aALL | grep -E "State|Virtual Drive"
+
+# the disks themselves: SMART is the only warning you get before a failure
+for disk in /dev/sd?; do
+  echo "== $disk"
+  sudo smartctl -H "$disk" | grep -E "result|PASSED|FAILED"
+  sudo smartctl -A "$disk" | grep -Ei "Reallocated|Pending|Uncorrectable|Temperature"
+done
+
+# the filesystem layer: checksums and scrubs catch what RAID cannot
+sudo zpool status -x
+sudo zpool scrub tank
+sudo btrfs scrub start -B /mnt/data
+sudo mdadm --action=check /dev/md0      # a read check, not a repair
+
+# a hot spare, so a failure rebuilds without waiting for a person
+sudo mdadm /dev/md0 --add /dev/sde
+# and the rebuild that follows is when a second failure is most likely
+watch -n5 'cat /proc/mdstat'""",
+})
+
+C.append({
+ "name": "Backups: 3-2-1 and the restore you have actually run",
+ "lang": "bash",
+ "body": "The rule is three copies, on two kinds of media, with one off site, and the part that matters is the restore, because a backup nobody has restored is a hypothesis. Start from the two numbers: the recovery point objective, which is how much data you can lose, and the recovery time objective, which is how long you can be down. Those decide the frequency and the medium, not the other way round. Then the properties that survive an incident: an offsite copy that a compromised credential cannot reach, immutability or object lock on the offsite copy so ransomware cannot encrypt it, and encryption with a key that is not on the machine being backed up. Test the restore on a schedule, into a clean environment, and record how long it took, because that number is the RTO you actually have rather than the one in the document. Then the details that bite during a restore: the database needs a consistent snapshot rather than a copy of files mid-write, the backup needs to include the configuration and the keys and the runbooks, and the retention policy has to keep enough history to cover the time it takes to notice a corruption. The mistake people make is checking that the backup job exited zero every night and never once restoring it, so the first restore is during the incident.",
+ "code": """# 3-2-1 with an offsite copy that the source cannot delete
+# local: fast restores. offsite: object storage with immutability. keys: separate.
+
+# a database backup that is consistent rather than a copy of files mid-write
+pg_dump --format=custom --compress=9 --file=/backups/shop-$(date +%F).dump shop
+pg_dumpall --roles-only --file=/backups/roles-$(date +%F).sql
+
+# encrypted, deduplicated, incremental, and pruned
+export RESTIC_REPOSITORY="s3:https://s3.ap-south-1.amazonaws.com/acme-backups/shop"
+export RESTIC_PASSWORD_FILE=/etc/restic/password
+restic backup /var/lib/postgresql /etc /opt/app --tag nightly
+restic forget --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --prune
+restic check --read-data-subset=5%
+
+# the offsite copy is immutable, so a compromised host cannot delete the history
+aws s3api put-object-lock-configuration \\
+  --bucket acme-backups \\
+  --object-lock-configuration '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"COMPLIANCE","Days":35}}}'
+
+# the restore, into a clean host, timed, because the RTO is a measurement
+time restic restore latest --target /restore/shop --include /var/lib/postgresql
+pg_restore --clean --no-owner -d shop_restore /restore/shop/var/lib/postgresql/shop.dump
+
+# and the record that proves it worked
+echo "$(date -Iseconds) restore drill: $(du -sh /restore/shop | cut -f1) in $(cat /tmp/rto_seconds)s" \\
+  >> /var/log/restore-drills.log""",
+})
+
+C.append({
+ "name": "Hardware that lies, and the logs below the OS",
+ "lang": "bash",
+ "body": "A server can be wrong in ways the operating system never reports: a memory module that corrects errors until it cannot, a disk that reallocates sectors quietly, a CPU that throttles because a fan is failing, a power supply that drops under load. The evidence lives below the OS, in the baseboard management controller and in the device firmware logs, and the skill on premises is knowing where to look. ECC memory reports corrected and uncorrected errors through the kernel and through the BMC, and a rising corrected count is a replacement, not a curiosity. SMART attributes on a disk, especially reallocated sectors, pending sectors and the grown defect list, are the warning before the failure. The BMC's system event log records power events, thermal trips and hardware faults with timestamps that survive a reboot, which is the only place to find out why a host restarted at three in the morning. Firmware versions belong in the inventory, because a known bad firmware is a fleet wide risk and a silent one. Then the monitoring: the sensors from the BMC, the kernel messages, and the controller logs, collected on a schedule rather than during the incident. The mistake people make is diagnosing a random reboot from the application logs, when the BMC recorded a thermal shutdown an hour before the first error appeared.",
+ "code": """# the BMC: the system event log survives a reboot and knows why the host went down
+sudo ipmitool sel list | tail -40
+sudo ipmitool sel elist | grep -Ei "critical|thermal|power|fault"
+sudo ipmitool sdr type Temperature | grep -Ei "inlet|cpu|dimm"
+sudo ipmitool sdr type Fan | head
+sudo ipmitool chassis status
+
+# memory: corrected errors are a warning, uncorrected ones are an incident
+sudo dmesg -T | grep -Ei "edac|mce|corrected|uncorrected" | tail -20
+sudo grep -c "" /sys/devices/system/edac/mc/mc*/ce_count 2>/dev/null
+for f in /sys/devices/system/edac/mc/mc*/ce_count; do echo "$f: $(cat $f)"; done
+for f in /sys/devices/system/edac/mc/mc*/ue_count; do echo "$f: $(cat $f)"; done
+
+# disks: the attributes that predict a failure
+for disk in /dev/sd?; do
+  sudo smartctl -A "$disk" | awk -v d="$disk" '/Reallocated_Sector|Current_Pending|Offline_Uncorrectable|Grown/ {print d, $0}'
+done
+
+# firmware and BIOS, which belong in the inventory and on a review schedule
+sudo dmidecode -t bios | grep -E "Vendor|Version|Release Date"
+sudo storcli /c0 show | grep -Ei "Firmware|Version"
+
+# the kernel's own record of a hardware fault
+journalctl -k --since "1 day ago" | grep -Ei "hardware error|thermal|throttl|I/O error"
+""",
+})
+
+C.append({
+ "name": "Network on premises: switches, VLANs and the single cable",
+ "lang": "bash",
+ "body": "On premises the network is yours, which means the redundancy is a cabling and configuration decision rather than a checkbox. The single cable is the classic: two switches, two network cards, and both cards plugged into the same switch, so the redundancy exists in the host and not in the path. The fix is a bond or a team with one link on each switch, and the switches configured for it, with the mode chosen deliberately, because a balance mode that needs switch support will silently fall back to one link if the switch is not configured for it. VLANs separate traffic, and the important part is that the switch port configuration matches the host: a tagged VLAN on the host and an untagged port on the switch is a network that works for one host and not the next. Spanning tree protects against loops and also blocks a path, so a topology change takes seconds during which the network is unavailable, which is why the edge ports that face hosts get portfast or its equivalent. Then the out of band path, a management network and a serial console or a BMC, so a host that has lost its network can still be reached. The mistake people make is testing redundancy by unplugging a cable in a lab and never testing the failure of the switch itself, which is the failure the second path was for.",
+ "code": """# what the host sees, and whether the bond is actually using both links
+ip -br link show
+cat /proc/net/bonding/bond0 | grep -E "Bonding Mode|MII Status|Slave Interface|Speed|Link Failure"
+sudo ethtool eth0 | grep -E "Speed|Duplex|Link detected"
+sudo ethtool -S eth0 | grep -Ei "error|drop|crc" | head
+
+# the VLAN configuration has to match the switch port, tagged or untagged
+ip -d link show eth0 | grep -i vlan
+bridge vlan show
+
+# the switch, over SNMP: port state, errors and the topology it believes in
+snmpwalk -v2c -c "$SNMP_COMMUNITY" "$SWITCH" 1.3.6.1.2.1.2.2.1.8 | grep -v "up(1)" | head
+snmpwalk -v2c -c "$SNMP_COMMUNITY" "$SWITCH" 1.3.6.1.2.1.2.2.1.14 | awk '$NF != 0'
+snmpwalk -v2c -c "$SNMP_COMMUNITY" "$SWITCH" 1.3.6.1.2.1.17.2.15   # STP port state
+
+# the out of band path: reachable when the host is not
+ipmitool -I lanplus -H "$BMC_IP" -U admin -P "$BMC_PASS" chassis status
+
+# the test that proves the path, done in a window: fail one link and watch the bond
+sudo ip link set eth0 down
+cat /proc/net/bonding/bond0 | grep -E "MII Status|Slave Interface"
+sudo ip link set eth0 up""",
+})
+
+C.append({
+ "name": "Monitoring a machine you can touch",
+ "lang": "bash",
+ "body": "On premises, monitoring has two layers and most outages are found by neither until it is too late. The first is the infrastructure layer: power, temperature, fan speed, disk health, RAID state and link status, all of which come from the BMC, the controller and the switch, and all of which predict a failure before it happens. The second is the service layer: is the thing running, is it serving, and is it slow. A monitoring system that only watches the service layer tells you a host died, not that it was about to. The practical setup is an agent on each host exporting node metrics, a collector polling the BMCs and switches over SNMP, and alerts on the handful of values that mean something: inlet temperature, PSU state, RAID degraded, a disk with pending sectors, a fan below threshold, a bond with one link. Then the alert routing, because at three in the morning the person who gets the page is not the person who can walk to the rack, so the runbook has to say who does. Keep the dashboard small enough to read and the alert list short enough that every alert has an action. The mistake people make is monitoring the values that are easy to collect rather than the ones that predict failure, so the dashboard is full of CPU graphs and the first sign of the failing disk is the array.",
+ "code": """# what the host exports, and what the collector polls out of band
+node_exporter --collector.textfile.directory=/var/lib/node_exporter/textfile
+
+# the textfile collector is how you get RAID and SMART into the same place as CPU
+cat > /usr/local/bin/hardware-metrics.sh <<'SH'
+#!/bin/sh
+OUT=/var/lib/node_exporter/textfile/hardware.prom
+{
+  echo "# HELP raid_degraded 1 when any array is not clean"
+  echo "raid_degraded $(grep -c '\[.*_.*\]' /proc/mdstat 2>/dev/null || echo 0)"
+  echo "# HELP smart_pending_sectors sectors waiting for reallocation"
+  total=0
+  for disk in /dev/sd?; do
+    n=$(smartctl -A "$disk" 2>/dev/null | awk '/Current_Pending_Sector/ {print $10}')
+    total=$((total + \${n:-0}))
+  done
+  echo "smart_pending_sectors $total"
+} > "$OUT"
+SH
+chmod +x /usr/local/bin/hardware-metrics.sh
+
+# the BMC and the switch, polled by the monitoring server over SNMP
+snmp_exporter --config.file=/etc/snmp_exporter/snmp.yml
+curl -s "http://mon:9116/snmp?target=$BMC_IP&module=ipmi" | grep -E "temperature|power_supply"
+
+# the alerts that matter, short enough to act on
+# inlet_temperature_celsius > 27 for 10m          -> cooling
+# power_supply_status == 0                        -> hardware
+# raid_degraded == 1                              -> array, paged
+# smart_pending_sectors > 0                       -> disk, ticket today
+# node_bonding_slave_up == 0 for 5m               -> network path
+# up == 0 for 5m                                  -> host or scrape
+
+# and the runbook entry that says who walks to the rack
+grep -A3 "raid_degraded" /etc/alertmanager/runbooks/hardware.md""",
+})
+
+C.append({
+ "name": "Compliance, physical access and the audit trail",
+ "lang": "bash",
+ "body": "The physical layer is in scope for almost every compliance regime, and the evidence is the part that is usually missing: badge logs that prove who entered, a camera record, a visitor log, a destruction certificate for a disk, and a document that says who is allowed in the room. The controls are straightforward and the discipline is not. Access is granted per person, reviewed on a schedule, and revoked when someone leaves, which is the same joiner mover leaver process as the application, and it fails in the same way. Racks are locked, cages where the regime demands it, and the keys are controlled rather than shared. Media that leaves the building is either destroyed with a certificate or wiped to a documented standard, and the record of which serial number went where is the thing an auditor asks for. Then the systems side: console access logged, BMC credentials rotated and not the vendor default, out of band access going through a jump host, and the logs shipped off the machines so they survive the incident. Keep the evidence where the auditor can find it, with retention that matches the regime, because reconstructing a year of badge logs after the fact is not possible. The mistake people make is treating physical security as the facilities team's problem, when the auditor asks the engineering team for the access review and the destruction certificates.",
+ "code": """# the evidence set, and where each piece comes from
+# badge access log      facilities / access control system, exported quarterly
+# visitor log           reception, signed, retained per policy
+# rack keys             controlled issue log, one key per person
+# disk destruction      certificate per serial number, from the vendor
+# console access        jump host session logs, shipped off the host
+# BMC credentials       rotated quarterly, in the vault, never the vendor default
+
+# console and out of band access goes through a jump host that records sessions
+ssh -J jump.example.com admin@db-1
+sudo tlog-rec-session --shell /bin/bash     # session recording, stored centrally
+
+# BMC credentials: rotated, not default, and audited for who used them
+ipmitool -I lanplus -H "$BMC_IP" -U "$BMC_USER" -P "$BMC_PASS" user list
+vault kv put secret/bmc/db-1 username=admin password="$(openssl rand -base64 24)"
+
+# media destruction: the certificate is the artefact, per serial
+# certificate: serial WD-WCC4N1234567, method NIST 800-88 purge, date, operator, witness
+sudo hdparm --security-erase NULL /dev/sdX      # only where the drive supports it
+sudo nvme sanitize /dev/nvme0 -a 2              # crypto erase, if self encrypting
+
+# the access review, which is the same process as the application one
+awk -F, '$3 == "active" {print $1, $2}' /exports/badge-access.csv | sort > /tmp/current.txt
+comm -23 /tmp/current.txt <(sort /exports/staff-list.txt)   # access without employment
+
+# and the retention that makes the audit possible
+find /var/log/console -name "*.tlog" -mtime +365 -delete   # only if the regime allows it""",
+})
+
+C.append({
+ "name": "Hardware lifecycle and refresh",
+ "lang": "bash",
+ "body": "Every server in the room has a date on it, and the date is the end of vendor support, not the day it stops working. A refresh plan starts from that date: the support contract end, the spare parts availability, the firmware that will no longer be released, and the operating system version that the hardware will no longer boot. Working backwards gives the window in which the replacement has to happen, and the window has to be long enough for a procurement, a build, a migration and a rollback. The practical plan has three parts. A capacity forecast, so the replacement is sized for the next three years rather than the last three. A migration path that does not require downtime, which usually means adding the new hosts to the cluster, moving the workload, then removing the old ones, rather than an in place rebuild. And a spares pool, because the failure rate rises as the fleet ages and a four hour vendor response is not a plan for a database host. Keep the whole fleet in one table with the support end date, the owner and the replacement quarter, and review it every quarter rather than discovering the end of support during an incident. The mistake people make is extending the life of the oldest hardware to save a purchase, then paying for it in failures, in unsupported firmware and in the engineer time that keeps it running.",
+ "code": """# the fleet table, which is the whole plan in one place
+# host   model            serial        purchased  support_end  replace_by  owner
+# db-1   PowerEdge R650   ABC1234       2023-04    2028-04      2027-Q4     data
+# db-2   PowerEdge R650   ABC1235       2023-04    2028-04      2027-Q4     data
+# app-1  PowerEdge R640   XYZ9876       2021-09    2026-09      2026-Q2     platform
+
+# what the host can tell you about itself, to keep the table honest
+sudo dmidecode -s system-serial-number
+sudo dmidecode -s system-product-name
+sudo dmidecode -t bios | grep "Release Date"
+sudo smartctl -i /dev/sda | grep -E "Model|Serial|Power_On_Hours"
+
+# the end of support date, from the vendor's own API or a maintained export
+curl -s "https://api.example.com/support/EQUIPMENT?serial=ABC1234" | jq '.end_of_support'
+
+# the ageing signals that predict the refresh, from the fleet rather than one host
+for host in $(cat /etc/fleet/hosts.txt); do
+  ssh "$host" "echo -n \"\$HOSTNAME \"; sudo smartctl -i /dev/sda | awk '/Power_On_Hours/ {print \$10}'"
+done | sort -k2 -n | tail -10
+
+# the migration that avoids downtime: add, move, drain, remove
+kubectl cordon app-3 && kubectl drain app-3 --ignore-daemonsets --delete-emptydir-data
+pcs node standby db-2
+# then remove the host from the cluster, decommission it, and record the date""",
+})
+
+C.append({
+ "name": "Virtualisation and HA clusters",
+ "lang": "bash",
+ "body": "Virtualisation is what turns a rack of servers into a pool, and the high availability part is a specific mechanism rather than a general property. A cluster has a quorum, which is the majority of nodes that must agree for the cluster to be healthy, and a two node cluster needs a witness or a tiebreaker because otherwise a network partition leaves both halves believing they should run the workload. Live migration moves a running virtual machine between hosts with a pause measured in milliseconds, which is how you patch a hypervisor without downtime, and it depends on shared storage or on replicated storage being in sync. HA restart is the other mechanism: when a host fails, the cluster restarts its virtual machines somewhere else, which is minutes of downtime and an automatic event rather than a manual recovery. Fault tolerance, keeping two copies running in lockstep, exists and is expensive and rarely worth it. Then the shared storage question, because a cluster with local disks is not a cluster for the workloads that need to move, and a storage area network is another pair of switches and another failure domain. The mistake people make is building a two node cluster without a witness, then having a maintenance window on one node take the whole cluster down because quorum was lost.",
+ "code": """# the cluster's view of itself: quorum, nodes and where the guests are
+sudo pcs status
+sudo pcs quorum status
+sudo corosync-quorumtool -s
+
+# the witness, which is what makes a two node cluster survivable
+sudo pcs quorum device add model net host=qdevice.local algorithm=ffsplit
+
+# the guests, and the host they run on
+sudo virsh list --all
+sudo virsh domstate db-1-vm
+sudo virsh dominfo db-1-vm | grep -E "State|CPU|Max memory"
+
+# live migration, which is how a hypervisor gets patched without an outage
+sudo virsh migrate --live --verbose db-1-vm qemu+ssh://host-2/system
+watch -n2 'sudo virsh domjobinfo db-1-vm'
+
+# HA restart: the guest comes back somewhere else after a host failure
+sudo pcs resource config
+sudo pcs resource move db-1-vm host-2
+sudo pcs resource clear db-1-vm
+
+# shared storage, without which a migration is a copy
+sudo multipath -ll
+sudo pcs status --full | grep -A5 "Cluster Name"
+
+# the check that catches a bad design before an incident
+# one host down: does quorum hold, and do the guests restart
+sudo pcs node standby host-1 && sudo pcs status && sudo pcs node unstandby host-1""",
+})
+
+C.append({
+ "name": "Disaster recovery site",
+ "lang": "bash",
+ "body": "A disaster recovery site is a second place your service can run from, and the only thing that makes it real is a test that moved traffic to it. The three shapes are cold, where the hardware exists and nothing is running, warm, where the data is replicated and a small footprint is running, and hot, where the site is live and taking traffic. The choice is a cost against a recovery time, and the recovery time is measured from the moment someone declares a disaster to the moment the service answers. Replication decides the recovery point: synchronous gives no data loss and needs low latency, asynchronous gives minutes of loss and tolerates distance, and the decision is a business one. Then the parts that are always forgotten: DNS or global load balancing to move traffic, the certificates and secrets that exist only in the primary site, the third party callbacks and webhooks that point at the old address, and the people, because the team that has to run the failover may be the team affected by the disaster. Test it on a schedule with a real cutover, record the time, and fix what broke. The mistake people make is buying the second site and never failing over, so the first real use of the runbook is during the incident it was written for.",
+ "code": """# the four things a failover actually needs, in order
+# 1. data: replication, and its lag
+psql "$PRIMARY" -c "SELECT client_addr, state, replay_lsn, pg_wal_lsn_diff(sent_lsn, replay_lsn) AS lag_bytes FROM pg_stat_replication;"
+
+# 2. traffic: DNS or a global load balancer, with a TTL short enough to move
+dig +short api.example.com
+aws route53 change-resource-record-sets --hosted-zone-id "$ZONE" --change-batch file://failover.json
+
+# 3. secrets and certificates: the ones that only exist in the primary
+vault kv get -format=json secret/dr/checkout | jq '.data.data | keys'
+openssl x509 -in /etc/ssl/api.pem -noout -enddate
+
+# 4. the runbook, and the drill that proves it
+cat /etc/runbooks/dr-failover.md | head -40
+
+# the drill: a real cutover in a window, timed, with a rollback ready
+date -Iseconds > /tmp/dr-start
+terraform apply -var "active_region=ap-south-1" -auto-approve
+for i in $(seq 1 60); do
+  if curl -fsS https://api.example.com/healthz >/dev/null; then
+    echo "answering after $(( $(date +%s) - $(date -d "$(cat /tmp/dr-start)" +%s) ))s"
+    break
+  fi
+  sleep 5
+done
+
+# and the record, because an untested DR plan is a document
+echo "$(date -Iseconds) failover drill: rto=seconds, data_loss=0, issues=3" >> /var/log/dr-drills.log""",
+})
+
+C.append({
+ "name": "Patching the OS",
+ "lang": "bash",
+ "body": "Patching on premises is a process problem before it is a command, because the hard part is the reboot and the order. Start from an inventory of what version each host runs, because a fleet where nobody knows the kernel versions has already lost. Then the policy: security patches within a defined window, everything else on a scheduled maintenance window, and a documented exception process, because an exception that is not written down is just an unpatched host. The mechanics matter: live patching covers the kernel for a subset of vulnerabilities without a reboot and does not replace the reboot for everything, userland patches usually need a service restart rather than a reboot, and a kernel patch needs a reboot into the new kernel and a check that it actually booted into it. Roll out in waves, one host of each role first, with a health check and a soak period, so a bad patch is one host rather than the fleet. Keep the rollback path, which for a kernel means keeping the previous one installed and knowing how to select it. Then the part people skip: verify after the reboot, because a host that came up without its second network link or with a service that failed to start is patched and broken. The mistake people make is patching everything at once in a single long window, so the first bad patch takes out the whole service and the rollback has to be done under pressure.",
+ "code": """# the inventory first: what version is actually running, per host
+for host in $(cat /etc/fleet/hosts.txt); do
+  ssh "$host" "printf '%s ' \\"\$(hostname)\\"; uname -r; . /etc/os-release && echo \\"\$PRETTY_NAME\\""
+done | sort
+
+# the updates that are available, and which of them are security
+sudo apt-get update -qq
+sudo apt list --upgradable 2>/dev/null | grep -i security | head
+sudo unattended-upgrade --dry-run --debug | grep -E "Packages that will be upgraded"
+
+# live patching covers the kernel for a subset, and does not replace the reboot
+sudo canonical-livepatch status --verbose
+sudo needs-restarting -r || echo "reboot required"
+
+# one host per role first, then soak, then the rest
+HOSTS="app-1 db-1 cache-1"
+for host in $HOSTS; do
+  echo "== patching $host"
+  ssh "$host" "sudo apt-get -y upgrade && sudo reboot" || true
+  sleep 90
+  ssh "$host" "uptime; systemctl --failed --no-pager" || echo "$host did not come back"
+done
+
+# the verification that people skip: did it boot the new kernel, and is it healthy
+ssh app-1 "uname -r; systemctl --failed --no-pager; ip -br link show | wc -l"
+ssh app-1 "curl -fsS localhost:3000/healthz && echo ok"
+
+# the rollback path, which means the previous kernel is still installed
+ssh app-1 "grep -E 'menuentry' /boot/grub/grub.cfg | head -3"
+# and the record, so the next audit has an answer
+echo "$(date -Iseconds) patched app-1 db-1 cache-1, kernel $(ssh app-1 uname -r)" >> /var/log/patching.log""",
+})
+
+C.append({
+ "name": "Inventory and the CMDB",
+ "lang": "bash",
+ "body": "The configuration management database is the answer to what do we have, where is it, who owns it and what depends on it, and on premises it decays faster than anywhere else because the hardware changes by hand. The minimum viable version is a table with the serial number, the asset tag, the rack and unit, the network ports, the owner, the support end date and the role, kept in version control rather than a spreadsheet on someone's laptop. The hard part is keeping it true, and there are two ways: discovery that reconciles reality against the record, and process that refuses to add a host without an entry. Discovery covers the network side well, since a scan finds what is answering and a switch tells you which port it is on, and it covers the hardware side partially, through the BMC and the hypervisor. What discovery cannot infer is ownership and criticality, which is exactly what an incident needs. Then the dependency part, because the useful question during an outage is what breaks if this host goes away, and that is a graph that has to be built from the service catalogue rather than from the rack diagram. The mistake people make is a CMDB that is complete and wrong, which is worse than no inventory because people trust it and stop checking.",
+ "code": """# discovery: what is actually on the network, and on which switch port
+sudo nmap -sn 10.20.0.0/24 -oG - | awk '/Up$/ {print $2}' | sort > /tmp/alive.txt
+snmpwalk -v2c -c "$SNMP_COMMUNITY" "$SWITCH" 1.3.6.1.2.1.17.4.3.1.2 \\
+  | awk '{print $NF, $1}' | sed 's/.*://' | head    # MAC to bridge port
+
+# the record: one row per host, in version control, reconciled by a job
+cat > inventory/hosts.csv <<'CSV'
+host,serial,asset_tag,rack,unit,owner,role,support_end,switch_port
+db-1,ABC1234,AST-1041,R1,20,data,postgres,2028-04-30,sw1:gi1/0/12
+db-2,ABC1235,AST-1042,R2,20,data,postgres,2028-04-30,sw2:gi1/0/12
+CSV
+
+# the reconciliation that finds the drift, which is the only thing that keeps it true
+for host in $(tail -n +2 inventory/hosts.csv | cut -d, -f1); do
+  serial=$(ssh "$host" "sudo dmidecode -s system-serial-number" 2>/dev/null || echo "unreachable")
+  recorded=$(awk -F, -v h="$host" '$1 == h {print $2}' inventory/hosts.csv)
+  if [ "$serial" != "$recorded" ]; then
+    echo "DRIFT $host recorded=$recorded actual=$serial"
+  fi
+done
+
+# the dependency question during an outage: what uses this host
+grep -rl "db-1" /etc/services/ /etc/ansible/host_vars/ 2>/dev/null | head
+
+# and the report an auditor or a capacity review asks for
+awk -F, 'NR > 1 {count[$6]++} END {for (o in count) print o, count[o]}' inventory/hosts.csv
+awk -F, 'NR > 1 && $8 < "2027-01-01" {print $1, $8}' inventory/hosts.csv   # refresh soon""",
+})
+
+PAGE["concepts"] = C
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Counting RAID as a backup",
+  "wrong": "The array survives a disk failure, so nobody keeps an offsite copy, and a controller failure or an accidental delete takes the data with it.",
+  "right": "RAID for availability, backups for recovery: three copies, two media, one offsite and immutable, with a restore that has actually been run.",
+  "why": "RAID protects against a disk dying. It does not protect against a controller, a firmware bug, a delete, a ransomware encryption or a fire in the room, which are the failures that lose the business.",
+ },
+ {
+  "title": "A two node cluster with no witness",
+  "wrong": "Two hypervisors form a cluster with no tiebreaker, and a network blip or a maintenance window on one node leaves the cluster without quorum and the guests down.",
+  "right": "A witness or quorum device for any even numbered cluster, so a partition leaves one side with a majority and the other side stops rather than splitting.",
+  "why": "Quorum is a majority, and two nodes have no majority when they cannot see each other. Without a witness, the safe behaviour is to stop, which is an outage either way.",
+ },
+ {
+  "title": "A DR site that has never taken traffic",
+  "wrong": "The second site replicates, the runbook exists, and the first real failover happens during the disaster, where the DNS record, the certificate and the webhook callbacks turn out to be missing.",
+  "right": "A scheduled cutover with real traffic, timed against the RTO, with the gaps recorded and fixed before the next drill.",
+  "why": "A recovery plan is a set of assumptions. Only a drill tests them, and the things that break are always the ones outside the data path: traffic, secrets, certificates and third parties.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What does highly available mean for two servers in one rack?",
+  "a": "Not much. A rack shares a power strip, a top of rack switch and cooling, so a single rack is one failure domain. Two hosts in it survive one host dying and nothing else. Real redundancy means separate power feeds, separate network paths and, if a site loss matters, a second site, with the failure domains written down."},
+ {"q": "Which RAID level would you choose for a database and why?",
+  "a": "RAID 10 for the write performance and the fast rebuild, accepting that half the raw capacity is the cost. RAID 5 rebuilds slowly and a large array can lose a second disk during the rebuild, which is the window where it matters most. Whichever level, a hot spare shortens the degraded window and the backup is still the recovery mechanism."},
+ {"q": "How do you prove a backup is real?",
+  "a": "Restore it into a clean environment on a schedule and time it. The RTO is the measured restore time, not the number in the document. The offsite copy should be immutable so a compromised host cannot delete it, the key should not live on the machine being backed up, and the backup has to include configuration, keys and runbooks."},
+ {"q": "A host rebooted at 3am with nothing in the application log. Where do you look?",
+  "a": "The baseboard management controller's system event log, which survives the reboot and records thermal trips, power events and hardware faults with timestamps. Then the kernel log for hardware errors and EDAC counts, and the SMART attributes on the disks. The OS log starts after the boot, so it cannot explain why the boot happened."},
+ {"q": "How do you patch a fleet without a long outage?",
+  "a": "Inventory first, then a policy with a security window and a maintenance window, then waves: one host per role, health check, soak, then the rest. Live patching covers some kernel issues without a reboot, userland needs a service restart, and a kernel patch needs a reboot plus a check that it booted the new kernel. Keep the previous kernel for rollback and verify after the reboot."},
+])
+
+INTERVIEW_KINDS.extend(["system design", "practical", "practical", "debugging", "practical"])
