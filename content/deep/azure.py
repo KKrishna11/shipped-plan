@@ -736,3 +736,95 @@ DIAGRAMS = {
   }
  }
 }
+
+# the three standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "Messaging: Service Bus and Event Hubs",
+  "body": "Azure has two messaging products and they answer different questions. Service Bus is a broker for commands and work: queues for point-to-point, topics and subscriptions for publish-subscribe, with sessions for ordered processing per key, peek-lock so a consumer holds a message while working, dead-lettering after a delivery count, scheduled messages and transactions. Event Hubs is a stream for telemetry: partitions, consumer groups, a retention window measured in days, and throughput units or processing units that buy ingress and egress. The choice is about intent. If a message must be processed once by one worker and retried on failure, that is Service Bus. If events are a stream several consumers read at their own pace and may replay, that is Event Hubs. Both are at least once, so consumers deduplicate on a message id either way. The mistake that shows up in production is using Event Hubs as a work queue, which loses the per-message retry and dead-letter semantics, and using Service Bus as a high-volume telemetry pipe, which is expensive and throttles.",
+  "code": r'''from azure.servicebus import ServiceBusClient, ServiceBusMessage
+from azure.eventhub import EventHubProducerClient, EventData
+
+# Service Bus: a command that one worker must complete, with retry and dead-lettering
+with ServiceBusClient.from_connection_string(CONN) as client:
+    with client.get_queue_sender("orders") as sender:
+        sender.send_messages(ServiceBusMessage(
+            body='{"order_id": "ord_01J8X4"}',
+            message_id="ord_01J8X4",                     # the consumer dedupes on this
+            session_id="customer-88",                    # ordered per customer
+            time_to_live=3600))
+
+    with client.get_queue_receiver("orders", max_wait_time=5) as receiver:
+        for msg in receiver:
+            try:
+                handle(msg)
+                receiver.complete_message(msg)            # only now is it gone
+            except Exception:
+                receiver.abandon_message(msg)             # redelivered, then dead-lettered
+
+# Event Hubs: a telemetry stream, partitioned, read by several consumer groups
+producer = EventHubProducerClient.from_connection_string(CONN, eventhub_name="clicks")
+with producer:
+    batch = producer.create_batch(partition_key="session-42")   # order within the partition
+    batch.add(EventData('{"type": "view", "sku": "A1"}'))
+    producer.send_batch(batch)''',
+  "lang": "python"},
+ {"name": "CI/CD with Azure DevOps",
+  "body": "An Azure Pipeline is YAML in the repository: triggers, stages, jobs and steps, with artifacts passed between stages. The properties that matter are the same as anywhere, with Azure's own vocabulary. Service connections authenticate the pipeline to a subscription, and the version to insist on is workload identity federation, which removes the stored secret entirely. Variable groups hold configuration, with the secret values pulled from Key Vault through a variable group rather than typed into the UI. Environments are the deployment target with their own approvals and checks, so production promotion is gated by a person and by a branch policy rather than by a comment in a chat. Stages should build once and promote the same artifact, because rebuilding per environment is how the thing that was tested differs from the thing that shipped. And the agent matters: a Microsoft-hosted agent is clean and slow to start, a self-hosted agent is fast and needs patching, and anything that needs a private network needs the self-hosted one.",
+  "code": r'''trigger:
+  branches: { include: [ main ] }
+
+variables:
+  - group: orders-prod            # secrets come from Key Vault via this group
+  - name: imageTag
+    value: $(Build.BuildId)
+
+stages:
+  - stage: build
+    jobs:
+      - job: build
+        steps:
+          - task: Docker@2
+            inputs: { command: buildAndPush, repository: orders, tags: $(imageTag) }
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: drop
+
+  - stage: deploy_prod
+    dependsOn: build
+    jobs:
+      - deployment: deploy
+        environment: production            # approvals and checks are configured here
+        strategy:
+          canary:
+            increments: [10, 50]
+            preDeploy:
+              steps:
+                - download: current
+                  artifact: drop
+            on:
+              failure:
+                steps:
+                  - script: echo "rolling back to $(PreviousImageTag)"
+''',
+  "lang": "yaml"},
+ {"name": "Hybrid connectivity (ExpressRoute and VPN)",
+  "body": "Two ways to connect a datacentre or office to Azure, and the difference is who carries the traffic. A site-to-site VPN runs IPsec over the public internet: minutes to set up, cheap, encrypted, and subject to whatever the internet does that day. ExpressRoute is a private circuit through a connectivity provider: predictable latency, higher bandwidth, no internet exposure, weeks to provision, and priced by circuit and by egress. Most enterprises run both, with ExpressRoute as the primary path and a VPN as the failover, which is the configuration that survives a circuit cut. In Azure the pieces are a virtual network gateway in a dedicated gateway subnet, a local network gateway describing the on-premises address space, and connections between them. Two details decide whether it works. The address spaces must not overlap, because a gateway cannot route to a range it also owns. And DNS has to resolve the private zones on both sides, which is a private DNS zone linked to the virtual network, not a record in public DNS.",
+  "code": r'''# a gateway subnet, a VPN gateway, and the on-premises range as a local gateway
+az network vnet subnet create -g net -n GatewaySubnet --vnet-name core \
+  --address-prefixes 10.0.255.0/27                    # the name must be exactly GatewaySubnet
+
+az network public-ip create -g net -n vpn-ip --sku Standard --allocation-method Static
+az network vnet-gateway create -g net -n core-vpn --vnet core --public-ip-addresses vpn-ip \
+  --gateway-type Vpn --vpn-type RouteBased --sku VpnGw2 --asn 65515
+
+az network local-gateway create -g net -n onprem --gateway-ip-address 203.0.113.9 \
+  --local-address-prefixes 192.168.0.0/16 172.16.0.0/12
+
+az network vpn-connection create -g net -n onprem-to-core \
+  --vnet-gateway1 core-vpn --local-gateway2 onprem --shared-key "$PSK"
+
+# ExpressRoute as the primary path, the VPN as failover, and private DNS linked to the VNet
+az network vnet-gateway update -g net -n core-er --set "enableBgp=true"
+az network private-dns link vnet create -g net -z internal.acme.com -n core-link \
+  --virtual-network core --registration-enabled true''',
+  "lang": "bash"},
+]
