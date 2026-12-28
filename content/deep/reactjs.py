@@ -146,3 +146,339 @@ PAGE = {
   ('React, escape hatches: refs and effects', 'https://react.dev/learn/escape-hatches'),
  ],
 }
+
+# the standard interview concept set, filled in beyond the eight above
+MORE = [
+ {"name": "Render is pure: what React calls, and when",
+  "body": "React calls your function to get elements, compares the result with the previous tree, and then commits the difference to the DOM. The call itself must be pure: no writes to props, no mutation of values created outside the function, no side effects, because React may call it more than once for the same state. StrictMode runs every component body twice in development to surface exactly that, and concurrent rendering can start a render and throw it away. Side effects belong in event handlers, where they happen once per user action, or in effects, where React controls the timing. The tell in an interview is the follow-up question: why did my fetch fire twice.",
+  "code": r'''// a render may run twice for one state in development, so this is a bug
+function Counter() {
+  const [n, setN] = useState(0);
+  fetch("/api/page-view");            // wrong: one visit, two requests
+  return <button onClick={() => setN(n + 1)}>{n}</button>;
+}
+
+// pure: same props in, same elements out, nothing written outside
+function Total({ lines }) {
+  const total = lines.reduce((sum, l) => sum + l.price * l.qty, 0);
+  return <p>{formatMoney(total)}</p>;
+}
+
+// the side effect lives where it happens exactly once
+function SaveButton({ draft, onSave }) {
+  const [busy, setBusy] = useState(false);
+  async function handleClick() {
+    setBusy(true);
+    try {
+      await onSave(draft);
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <button onClick={handleClick} disabled={busy}>
+      {busy ? "Saving" : "Save"}
+    </button>
+  );
+}'''},
+ {"name": "useRef: a box that survives renders and does not cause one",
+  "body": "useRef returns the same mutable object on every render, with the value under current. Writing to it does not schedule a render, which makes it the right place for things the UI does not display: a DOM node, a timer id, an AbortController, the previous value of a prop. It is the wrong place for anything the screen must reflect, because nothing will re-render when it changes. Refs are also how you reach an element to focus it, scroll it or measure it, and forwardRef is how a component passes a ref down to the DOM node it renders. Do not read or write a ref during render except to initialise it.",
+  "code": r'''function SearchBox({ onSearch }) {
+  const inputRef = useRef(null);
+  const timer = useRef(null);
+
+  function handleChange(e) {
+    const q = e.target.value;
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => onSearch(q), 300);   // debounce
+  }
+
+  useEffect(() => () => clearTimeout(timer.current), []);
+
+  return (
+    <>
+      <input ref={inputRef} onChange={handleChange} aria-label="Search" />
+      <button onClick={() => inputRef.current.focus()}>Focus search</button>
+    </>
+  );
+}
+
+// a child that lets its parent hold the input node
+const Field = forwardRef(function Field(props, ref) {
+  return <input ref={ref} {...props} />;
+});'''},
+ {"name": "useReducer: state that changes in named steps",
+  "body": "When one action changes several fields at once, or the next state depends on the previous one in more than one way, a reducer puts every transition in one function: (state, action) becomes state. The component dispatches an intent and the reducer decides what it means, so the rules live in one testable place instead of being spread across handlers. Dispatch is stable across renders, so it can travel down as a prop or through context without memo. useState is the same idea with a single transition; reach for useReducer when the state is a small machine, for a wizard, a multi-field form, or anything with undo.",
+  "code": r'''const initial = { step: 1, email: "", plan: "pro", error: null };
+
+function reducer(state, action) {
+  switch (action.type) {
+    case "field":
+      return { ...state, [action.name]: action.value, error: null };
+    case "next":
+      return state.email.includes("@")
+        ? { ...state, step: state.step + 1 }
+        : { ...state, error: "Enter a valid email" };
+    case "back":
+      return { ...state, step: Math.max(1, state.step - 1) };
+    default:
+      throw new Error("Unknown action: " + action.type);
+  }
+}
+
+function Checkout() {
+  const [state, dispatch] = useReducer(reducer, initial);
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        dispatch({ type: "next" });
+      }}
+    >
+      <input
+        value={state.email}
+        onChange={(e) =>
+          dispatch({ type: "field", name: "email", value: e.target.value })
+        }
+      />
+      {state.error && <p role="alert">{state.error}</p>}
+      <button type="submit">Continue</button>
+    </form>
+  );
+}'''},
+ {"name": "Custom hooks: logic shared, state not",
+  "body": "A custom hook is a function whose name starts with use and which calls other hooks. Two components calling useLocalStorage get two independent pieces of state from one implementation: the logic is shared, the data is not. That is the difference from a context or a module-level variable, and the reason a custom hook cannot share state between callers. Extract one when two components duplicate an effect or a pair of state variables, and return a tuple for two values or an object once there are more. The rules of hooks apply inside it: call hooks at the top level, never inside a condition or a loop, because React matches them by call order.",
+  "code": r'''function useLocalStorage(key, initial) {
+  const [value, setValue] = useState(() => {
+    const raw = localStorage.getItem(key);
+    return raw === null ? initial : JSON.parse(raw);
+  });
+
+  useEffect(() => {
+    localStorage.setItem(key, JSON.stringify(value));
+  }, [key, value]);
+
+  return [value, setValue];
+}
+
+function useDebounced(value, ms) {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    const id = setTimeout(() => setDebounced(value), ms);
+    return () => clearTimeout(id);
+  }, [value, ms]);
+  return debounced;
+}
+
+function Settings() {
+  const [theme, setTheme] = useLocalStorage("theme", "light");
+  const [q, setQ] = useState("");
+  const query = useDebounced(q, 300);
+
+  return (
+    <>
+      <select value={theme} onChange={(e) => setTheme(e.target.value)}>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+      <input value={q} onChange={(e) => setQ(e.target.value)} />
+      <p>Searching for {query}</p>
+    </>
+  );
+}'''},
+ {"name": "Error boundaries: the render that throws",
+  "body": "An error thrown during render unmounts the whole tree unless a boundary above it catches the error. A boundary is a class component with static getDerivedStateFromError, which returns the state that renders the fallback, and componentDidCatch, where you report the error. There is no hook version, which is why every app has one class in it. Place boundaries at the route level and around any widget that can fail on its own, so one broken panel does not blank the page. They catch errors in render, in lifecycle methods and in constructors. They do not catch errors in event handlers, in async code, or in the boundary itself, so those still need try/catch and a report.",
+  "code": r'''class ErrorBoundary extends React.Component {
+  state = { error: null };
+
+  static getDerivedStateFromError(error) {
+    return { error };
+  }
+
+  componentDidCatch(error, info) {
+    reportError(error, { componentStack: info.componentStack });
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div role="alert">
+          <p>This panel could not load.</p>
+          <button onClick={() => this.setState({ error: null })}>Try again</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function Dashboard() {
+  return (
+    <>
+      <h1>Revenue</h1>
+      <ErrorBoundary>
+        <RevenueChart />
+      </ErrorBoundary>
+    </>
+  );
+}'''},
+ {"name": "useLayoutEffect: measure before the browser paints",
+  "body": "useEffect runs after the browser has painted, which is fine for a subscription or a request and wrong when you must measure an element and correct its position first. useLayoutEffect runs after React has changed the DOM but before the paint, so a measurement and the state update that follows land in the same frame and the user never sees the jump. It blocks paint while it runs, so it is for measurement and layout only, and it does not run on the server, which is why it warns during server rendering. If you are not reading layout, you want useEffect.",
+  "code": r'''function Tooltip({ anchorRef, children }) {
+  const ref = useRef(null);
+  const [left, setLeft] = useState(0);
+
+  useLayoutEffect(() => {
+    const anchor = anchorRef.current.getBoundingClientRect();
+    const width = ref.current.offsetWidth;
+    const max = window.innerWidth - width - 8;
+    setLeft(Math.max(8, Math.min(anchor.left, max)));
+  }, [anchorRef, children]);
+
+  return (
+    <div ref={ref} style={{ position: "fixed", top: 48, left }}>
+      {children}
+    </div>
+  );
+}'''},
+ {"name": "Code splitting: lazy, Suspense and the fallback",
+  "body": "A bundle that ships the whole app delays the first screen. React.lazy takes a dynamic import and gives you a component that fetches its chunk the first time it renders, and Suspense shows a fallback while that chunk is in flight. Split at route boundaries and around heavy widgets, an editor, a chart, an admin panel, not around every small component, because each chunk is another request and another chance to be slow. A named export needs a mapping to default. Frameworks that own routing, Next.js among them, already split per route.",
+  "code": r'''const Reports = React.lazy(() => import("./Reports"));
+
+// a module with a named export needs the mapping
+const Editor = React.lazy(() =>
+  import("./Editor").then((m) => ({ default: m.Editor }))
+);
+
+function App() {
+  const [showEditor, setShowEditor] = useState(false);
+  return (
+    <>
+      <button onClick={() => setShowEditor(true)}>Edit</button>
+      <Suspense fallback={<p>Loading</p>}>
+        <Reports />
+        {showEditor && <Editor />}
+      </Suspense>
+    </>
+  );
+}'''},
+ {"name": "Keeping typing smooth: deferred values and transitions",
+  "body": "Typing into a filter that re-renders five thousand rows feels laggy because the input and the list render in the same pass. useDeferredValue gives you a lagging copy of a value, so the input updates immediately and the expensive list renders from the older value, then catches up. useTransition marks a state update as non-urgent and gives you a pending flag while React works on it. Both let React interrupt the expensive render to keep the urgent one responsive; neither makes the slow component fast, so measure before you reach for them. React 18 also batches updates in promises and timeouts, so three setters in one async function cause one render.",
+  "code": r'''function Filter({ rows }) {
+  const [q, setQ] = useState("");
+  const deferred = useDeferredValue(q);
+  const stale = q !== deferred;
+
+  const shown = rows.filter((r) =>
+    r.name.toLowerCase().includes(deferred.toLowerCase())
+  );
+
+  return (
+    <>
+      <input value={q} onChange={(e) => setQ(e.target.value)} />
+      <p style={{ opacity: stale ? 0.6 : 1 }}>{shown.length} matches</p>
+      <List rows={shown} />
+    </>
+  );
+}
+
+function Tabs({ tabs }) {
+  const [active, setActive] = useState(tabs[0].id);
+  const [isPending, startTransition] = useTransition();
+
+  return (
+    <>
+      {tabs.map((t) => (
+        <button
+          key={t.id}
+          onClick={() => startTransition(() => setActive(t.id))}
+          aria-pressed={t.id === active}
+        >
+          {t.label}
+        </button>
+      ))}
+      {isPending && <p>Loading tab</p>}
+      <Panel id={active} />
+    </>
+  );
+}'''},
+ {"name": "Derived state: compute it, do not store it",
+  "body": "If a value can be worked out from props or state, computing it during render is always correct and never stale. Copying it into state creates a second source of truth that drifts, and the usual repair, an effect that sets it when the source changes, renders one frame behind and can loop. Store what the user did, a selection, a draft, a toggle. Derive the rest: a total from lines, a filtered list from rows and a query, a count from items. When the derivation is expensive, wrap it in useMemo so it recomputes only when its inputs change, which is a cache, not a copy.",
+  "code": r'''// two sources of truth, and a render that is always one frame behind
+function Cart({ items }) {
+  const [count, setCount] = useState(0);
+  useEffect(() => setCount(items.length), [items]);
+  return <p>{count} items</p>;
+}
+
+// one source of truth, derived during render
+function Cart({ items }) {
+  const count = items.length;
+  const total = items.reduce((sum, i) => sum + i.price * i.qty, 0);
+  return (
+    <p>
+      {count} items, {formatMoney(total)}
+    </p>
+  );
+}'''},
+ {"name": "Testing a component the way a user uses it",
+  "body": "Render the component with the props a real parent would pass, find things by the role, label or text a user sees, act with user-event, and assert on what appears on screen. That keeps the test honest when the internals change. Do not shallow render, do not reach into state, and do not snapshot a whole page, because every snapshot is a test that fails on a CSS class. Mock the network at its boundary, a fetch stub or a request handler, not the hooks you wrote. Cover the three states that actually break: loading, error, empty.",
+  "code": r'''import { render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { expect, test, vi } from "vitest";
+import { SearchBox } from "./SearchBox";
+
+test("sends what the user typed", async () => {
+  const onSearch = vi.fn();
+  render(<SearchBox onSearch={onSearch} />);
+
+  await userEvent.type(screen.getByLabelText("Search orders"), "1001");
+  await userEvent.click(screen.getByRole("button", { name: "Search" }));
+
+  expect(onSearch).toHaveBeenCalledWith("1001");
+});
+
+test("shows the error the server returned", async () => {
+  vi.stubGlobal("fetch", () =>
+    Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({}) })
+  );
+  render(<OrderList />);
+  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load");
+}'''},
+]
+
+PAGE["concepts"].extend(MORE)
+
+PAGE["mistakes"].extend([
+ {"title": "Deriving state in an effect",
+  "wrong": "const [total, setTotal] = useState(0);\nuseEffect(() => setTotal(items.reduce((s, i) => s + i.price, 0)), [items]);",
+  "right": "const total = items.reduce((s, i) => s + i.price, 0);",
+  "why": "The effect version renders once with the old total, then again with the new one, so the screen shows a stale number for a frame and any test that reads it right after a change is flaky. It also adds a second source of truth that can be set to something the items do not support. If the computation is expensive, wrap it in useMemo. State is for what the user did, not for what you can calculate."},
+ {"title": "A new object in a context value on every render",
+  "wrong": "<CartContext.Provider value={{ items, add }}>{children}</CartContext.Provider>",
+  "right": "const value = useMemo(() => ({ items, add }), [items, add]);\nreturn <CartContext.Provider value={value}>{children}</CartContext.Provider>;",
+  "why": "Context compares the value by reference. A fresh object literal is a new reference every render, so every consumer re-renders whenever the provider does, even when nothing they use changed, and React.memo below them cannot help. Memoise the value, or split one context per concern so a change to the cart does not wake the theme consumers."},
+ {"title": "Calling a hook after an early return",
+  "wrong": "function Panel({ user }) {\n  if (!user) return <p>Sign in</p>;\n  const [open, setOpen] = useState(false);\n  return <section>{open ? user.name : null}</section>;\n}",
+  "right": "function Panel({ user }) {\n  const [open, setOpen] = useState(false);\n  if (!user) return <p>Sign in</p>;\n  return <section>{open ? user.name : null}</section>;\n}",
+  "why": "React tracks hooks by the order they are called. A render that returns before a hook changes the order for every hook after it, and React throws a hooks-order error as soon as the branch flips. Call every hook unconditionally at the top of the component, then branch in the returned elements."},
+])
+
+PAGE["interview"].extend([
+ {"q": "What is the difference between useEffect and useLayoutEffect?",
+  "a": "useEffect runs after the browser paints; useLayoutEffect runs after the DOM is updated and before the paint, synchronously. Use the layout version only when you must measure an element and correct something in the same frame, such as position or scroll. It blocks paint, so anything that does not read layout belongs in useEffect, and it does not run during server rendering."},
+ {"q": "When would you use useReducer instead of useState?",
+  "a": "When several fields change together, when the next state depends on the previous in more than one way, or when the transitions deserve names. A reducer keeps those rules in one pure function you can test on its own, and dispatch is stable, which makes it easy to pass down. For a single independent value, useState is less code."},
+ {"q": "How do you share logic between components without sharing state?",
+  "a": "A custom hook: a function starting with use that calls other hooks. Each caller gets its own state from the same implementation. If the components must see the same value, the state has to be lifted to a common parent and passed as props, or put in context, because a hook call is per component."},
+ {"q": "What does an error boundary catch, and what does it miss?",
+  "a": "It catches errors thrown during render, in lifecycle methods and in constructors, and renders a fallback instead of unmounting the tree. It does not catch errors in event handlers, in async callbacks, in the boundary itself, or in server-side rendering. Those need try/catch and a reporting call, and the boundary is still the place that keeps one broken widget from blanking the page."},
+ {"q": "Why does React call my component twice in development?",
+  "a": "StrictMode runs each component body, and each effect setup and cleanup, twice to surface impure renders and effects that do not clean up after themselves. It is a development check only. If the second call causes a visible problem, a duplicate request, a doubled counter, the render has a side effect and the fix is to move it into an event handler or an effect with cleanup."},
+ {"q": "A filter over 5,000 rows feels laggy while typing. What do you do?",
+  "a": "Keep the input state urgent and let the list lag: useDeferredValue on the query, or useTransition around the update that renders the list, so React can interrupt the expensive render. Then reduce the work itself: memoise the rows, virtualise the list so only visible rows render, and make sure the filter is not recreating every row on each keystroke."},
+ {"q": "Why should derived values not live in state?",
+  "a": "Because state is a second source of truth. It drifts from the data it was computed from, and the usual repair, an effect that recomputes it, renders one frame late and can loop. Compute it during render, which is always consistent, and reach for useMemo when the computation is expensive."},
+ {"q": "How do you test a React component?",
+  "a": "Render it, query by role, label or text, interact with user-event, and assert on the rendered output, with the network mocked at the fetch boundary. That tests behaviour rather than implementation, so refactors do not break the test. Cover loading, error and empty states, since those are the paths that break in production."},
+])
