@@ -445,47 +445,120 @@ $panel-header-background-color: #1f4e79;""",
 }
 
 COMPANY = [
- {"name": "Sprintlaw, a legal services firm",
-  "what": "Built an internal matter management and document workflow application on Ext JS with a Java backend, used by lawyers to track matters, generate documents and manage client communication.",
-  "why": "The work needed dense data screens, complex forms and role based access, and the team wanted a component set that would not require building a grid from scratch.",
+ {
+  "title": "A legal services firm's matter management system",
+  "context": "Built an internal matter management and document workflow application on Ext JS with a Java backend, used by lawyers to track matters, generate documents and manage client communication.",
+  "flow": [
+   "A lawyer opens the matter list for their practice group",
+   "The grid asks its own store, whose reader maps the response envelope",
+   "Row editing writes into the record and sync sends one save request",
+   "Commit changes clears the modified flags and the list refreshes"
+  ],
   "failures": [
-   {"what": "A matter list screen rendered empty for one practice group and worked for another.",
+   {
+    "what": "A matter list screen rendered empty for one practice group and worked for another.",
     "why": "The store's proxy was shared through a singleton store id across screens, so the last configured reader won. One group's endpoint returned a different envelope and its rootProperty no longer matched.",
-    "fix": "Removed the global store id, gave each screen its own store instance bound through its ViewModel, and set rootProperty and totalProperty explicitly per store."},
-   {"what": "The application took close to ten seconds to load for remote staff.",
+    "fix": "Removed the global store id, gave each screen its own store instance bound through its ViewModel, and set rootProperty and totalProperty explicitly per store."
+   },
+   {
+    "what": "The application took close to ten seconds to load for remote staff.",
     "why": "Deployment shipped the development build, so every browser fetched ext-all.js and the uncompressed theme CSS instead of the built bundle.",
-    "fix": "Moved deployment to sencha app build production, served the bundle with gzip, and added a CI check that fails if the output size crosses a budget."},
-   {"what": "Document generation from a form occasionally produced duplicate records.",
+    "fix": "Moved deployment to sencha app build production, served the bundle with gzip, and added a CI check that fails if the output size crosses a budget."
+   },
+   {
+    "what": "Document generation from a form occasionally produced duplicate records.",
     "why": "The store had autoSync enabled and the toolbar's save handler also called sync, so a fast double click sent two creates before the first returned.",
-    "fix": "Removed autoSync, disabled the button for the duration of the request, and added a client generated request id the server used to ignore a repeated create."},
-  ]},
- {"name": "An internal logistics control tower at a freight operator",
-  "what": "A shipment tracking dashboard on Ext JS classic, with a buffered grid over live shipment positions, a map panel, and filters by lane, carrier and status.",
-  "why": "Operators needed to scan tens of thousands of shipments in one view with filters that update quickly, which is the case the buffered grid exists for.",
+    "fix": "Removed autoSync, disabled the button for the duration of the request, and added a client generated request id the server used to ignore a repeated create."
+   }
+  ],
+  "question": "The work needed dense data screens, complex forms and role based access, and the team wanted a component set that would not require building a grid from scratch."
+ },
+ {
+  "title": "An internal logistics control tower at a freight operator",
+  "context": "A shipment tracking dashboard on Ext JS classic, with a buffered grid over live shipment positions, a map panel, and filters by lane, carrier and status.",
+  "flow": [
+   "An operator opens the dashboard and the buffered grid asks for one page",
+   "Filters on lane, carrier and status are applied on the server",
+   "The grid keeps a few hundred rows in the DOM while the operator scrolls",
+   "A shipment update arrives and the row is patched through the store"
+  ],
   "failures": [
-   {"what": "The shipment grid froze the browser for several seconds on load.",
+   {
+    "what": "The shipment grid froze the browser for several seconds on load.",
     "why": "The grid rendered every row of a 40,000 record result set, because bufferedRenderer was off and the store loaded without a page size.",
-    "fix": "Enabled bufferedRenderer with an explicit page size on the store, and moved filtering server side so the grid only ever held the current result page."},
-   {"what": "A filter panel update did not affect the grid until the screen was reopened.",
+    "fix": "Enabled bufferedRenderer with an explicit page size on the store, and moved filtering server side so the grid only ever held the current result page."
+   },
+   {
+    "what": "A filter panel update did not affect the grid until the screen was reopened.",
     "why": "The filter panel wrote to its own store instance while the grid was bound to the ViewModel's store, so two stores existed and only one was filtered.",
-    "fix": "Deleted the locally created store, bound the panel's controls to the ViewModel and let one store own the filter state."},
-   {"what": "A theme update broke column headers in production but looked correct locally.",
+    "fix": "Deleted the locally created store, bound the panel's controls to the ViewModel and let one store own the filter state."
+   },
+   {
+    "what": "A theme update broke column headers in production but looked correct locally.",
     "why": "A previous developer had overridden generated grid class names with important flagged CSS against an older framework version, and the upgrade changed the DOM structure.",
-    "fix": "Moved the overrides into theme Sass variables compiled by Sencha Cmd against the current version, and deleted the hand written stylesheet."},
-  ]},
+    "fix": "Moved the overrides into theme Sass variables compiled by Sencha Cmd against the current version, and deleted the hand written stylesheet."
+   }
+  ],
+  "question": "Operators needed to scan tens of thousands of shipments in one view with filters that update quickly, which is the case the buffered grid exists for."
+ }
 ]
 
+
 PROJECTS = [
- {"name": "Paged CRUD grid with editing and validation",
-  "blurb": "A model, an ajax store with paging, a grid with row editing, and a form that saves through the store. Break the reader on purpose and add a load warning.",
-  "skills": ["Ext.define and xtypes", "proxies and readers", "grid plugins", "store sync"]},
- {"name": "MVVM dashboard with a filtered child store",
-  "blurb": "One ViewModel with a selection, a child store filtered by it, a formula total, and bindings across three components. Prove two instances stay independent.",
-  "skills": ["ViewModels and formulas", "binding", "lookup and references", "instance isolation"]},
- {"name": "Theme package and a production build with a size budget",
-  "blurb": "Generate a theme, change variables rather than CSS, build production, and add a CI check on bundle size. Record the numbers before and after.",
-  "skills": ["Sencha Cmd", "Sass theming", "build output", "size budgets"]},
+ {
+  "title": "Paged CRUD grid with editing and validation",
+  "brief": "A model, an ajax store with paging, a grid with row editing, and a form that saves through the store. Break the reader on purpose and add a load warning.",
+  "time": "",
+  "stack": "Ext.define and xtypes, proxies and readers, grid plugins, store sync",
+  "steps": [
+   "Define the model with fields and validators",
+   "Configure the ajax store with rootProperty and totalProperty",
+   "Add row editing and a form that saves through the store",
+   "Break the reader on purpose and confirm the load warning fires"
+  ],
+  "done": [
+   "The grid pages through 240 rows with a working toolbar",
+   "Edits mark records dirty and one sync sends one request",
+   "An empty load logs a warning instead of showing a blank grid"
+  ],
+  "learn": ""
+ },
+ {
+  "title": "MVVM dashboard with a filtered child store",
+  "brief": "One ViewModel with a selection, a child store filtered by it, a formula total, and bindings across three components. Prove two instances stay independent.",
+  "time": "",
+  "stack": "ViewModels and formulas, binding, lookup and references, instance isolation",
+  "steps": [
+   "Create a ViewModel with a selection and a child store",
+   "Filter the child store from the selection and add a formula total",
+   "Bind three components to the ViewModel and open the screen twice"
+  ],
+  "done": [
+   "Each tab keeps its own selection and total",
+   "Nothing uses a global component id",
+   "The formula recomputes without a loop"
+  ],
+  "learn": ""
+ },
+ {
+  "title": "Theme package and a production build with a size budget",
+  "brief": "Generate a theme, change variables rather than CSS, build production, and add a CI check on bundle size. Record the numbers before and after.",
+  "time": "",
+  "stack": "Sencha Cmd, Sass theming, build output, size budgets",
+  "steps": [
+   "Generate a theme package and set variables, not CSS overrides",
+   "Run a production build and record the bundle size",
+   "Add a CI check that fails when the bundle grows past the budget"
+  ],
+  "done": [
+   "The theme change comes from compiled Sass",
+   "The production payload is a fraction of the development one",
+   "CI fails on a size regression"
+  ],
+  "learn": ""
+ }
 ]
+
 
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "debugging", "practical", "fundamentals",
@@ -493,36 +566,19 @@ INTERVIEW_KINDS = [
 ]
 
 DIAGRAMS = {
- "Layouts: how a component gets a size": {
-  "svg": chain([
-   {"t": "Viewport", "s": "layout: border", "f": "no layout on the shell, every region collapses"},
-   {"t": "Center region", "s": "layout: fit", "f": "plain panel, child gets no height"},
-   {"t": "Tab panel", "s": "layout: card", "f": "tab body with no fit, grid renders at 0px"},
-   {"t": "Grid", "s": "sized by its parent", "f": "zero height, no error, no log line"},
-  ]),
-  "caption": "Each container hands its child a box. A gap in the chain is an invisible component.",
-  "steps": steps(
-   ("Start at the viewport", "owner of the page box", "the whole window", "a viewport with no layout gives its children nothing"),
-   ("Pass the size down", "border region takes its share", "a center region with a measured box", "region config missing, center never sized"),
-   ("Fit the single child", "fit hands its box to one item", "the tab body sized to the region", "panel without fit, child keeps its natural size"),
-   ("Render the grid", "grid fills what it was given", "a grid with a non zero height", "0px tall grid that looks like a missing component"),
-  ),
+ "concept": {
+  'Layouts: how a component gets a size': {
+   "svg": chain([{'t': 'Viewport', 's': 'layout: border', 'f': 'no layout on the shell, every region collapses'}, {'t': 'Center region', 's': 'layout: fit', 'f': 'plain panel, child gets no height'}, {'t': 'Tab panel', 's': 'layout: card', 'f': 'tab body with no fit, grid renders at 0px'}, {'t': 'Grid', 's': 'sized by its parent', 'f': 'zero height, no error, no log line'}]),
+   "caption": 'Each container hands its child a box. A gap in the chain is an invisible component.',
+   "steps": steps(('Start at the viewport', 'owner of the page box', 'the whole window', 'a viewport with no layout gives its children nothing'), ('Pass the size down', 'border region takes its share', 'a center region with a measured box', 'region config missing, center never sized'), ('Fit the single child', 'fit hands its box to one item', 'the tab body sized to the region', 'panel without fit, child keeps its natural size'), ('Render the grid', 'grid fills what it was given', 'a grid with a non zero height', '0px tall grid that looks like a missing component')),
+  },
+  'Stores, models and proxies: the data layer': {
+   "svg": chain([{'t': 'Grid', 's': 'asks its store', 'f': 'grid built with its own store instance'}, {'t': 'Store', 's': 'paging, sorting, dirty records', 'f': 'autoSync and a save handler both writing'}, {'t': 'Proxy', 's': 'url, verbs, writer', 'f': 'rest proxy pointed at an ajax only endpoint'}, {'t': 'Reader', 's': 'rootProperty and totalProperty', 'f': 'envelope mismatch, store loads zero rows'}]),
+   "caption": 'The grid never talks to the network. Every empty grid question is answered along this line.',
+   "steps": steps(('Ask the store', 'the grid reads records', 'a store with a count', 'count is zero, so the grid is right to be empty'), ('Load through the proxy', 'transport and verbs', 'a request with the right method', 'sync uses POST where the server expects PUT'), ('Parse with the reader', 'maps the envelope to records', 'records plus a total', 'rootProperty mismatch, zero records from a 200'), ('Commit the change', 'clears modified flags', 'clean records after a save', 'flags never cleared, the same row saves twice')),
+  },
  },
- "Stores, models and proxies: the data layer": {
-  "svg": chain([
-   {"t": "Grid", "s": "asks its store", "f": "grid built with its own store instance"},
-   {"t": "Store", "s": "paging, sorting, dirty records", "f": "autoSync and a save handler both writing"},
-   {"t": "Proxy", "s": "url, verbs, writer", "f": "rest proxy pointed at an ajax only endpoint"},
-   {"t": "Reader", "s": "rootProperty and totalProperty", "f": "envelope mismatch, store loads zero rows"},
-  ]),
-  "caption": "The grid never talks to the network. Every empty grid question is answered along this line.",
-  "steps": steps(
-   ("Ask the store", "the grid reads records", "a store with a count", "count is zero, so the grid is right to be empty"),
-   ("Load through the proxy", "transport and verbs", "a request with the right method", "sync uses POST where the server expects PUT"),
-   ("Parse with the reader", "maps the envelope to records", "records plus a total", "rootProperty mismatch, zero records from a 200"),
-   ("Commit the change", "clears modified flags", "clean records after a save", "flags never cleared, the same row saves twice"),
-  ),
- },
+ "company": {},
 }
 
 VIDEOS = {
