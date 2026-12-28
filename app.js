@@ -661,7 +661,204 @@ function viewDeep(slug) {
   main.classList.add("deep-shell");
   document.title = p.title + " — Shipped";
   (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=minutes + " min read";})();
+  if (window.__pendingJump) {
+    var jumpTo = window.__pendingJump;
+    window.__pendingJump = null;
+    setTimeout(function () {
+      var el = document.getElementById(jumpTo);
+      if (!el) return;
+      el.scrollIntoView({ block: "start" });
+      el.classList.add("flash");
+      setTimeout(function () { el.classList.remove("flash"); }, 2400);
+    }, 80);
+  }
   return true;
+}
+
+
+/* ---------- site-wide search ---------- */
+var ROOT = (function () {
+  var sc = document.querySelector('script[src*="app.js"]');
+  var src = sc ? sc.getAttribute("src") : "app.js";
+  return src.replace(/app\.js.*$/, "");
+})();
+var ASSET_V = (function () {
+  var sc = document.querySelector('script[src*="data/deep.js"]');
+  var m = sc && sc.getAttribute("src").match(/[?&]v=([^&]+)/);
+  return m ? m[1] : "";
+})();
+var SEARCH = { rows: null, loading: false, waiting: [], box: null, panel: null, last: "" };
+
+function ensureSearchIndex(cb) {
+  if (SEARCH.rows) { if (cb) cb(); return; }
+  if (SEARCH.loading) { if (cb) SEARCH.waiting.push(cb); return; }
+  SEARCH.loading = true;
+  if (cb) SEARCH.waiting.push(cb);
+  var sc = document.createElement("script");
+  sc.src = ROOT + "data/search.js" + (ASSET_V ? "?v=" + ASSET_V : "");
+  sc.onload = function () {
+    SEARCH.rows = window.SEARCH_INDEX || [];
+    SEARCH.loading = false;
+    var w = SEARCH.waiting; SEARCH.waiting = [];
+    w.forEach(function (f) { try { f(); } catch (e) {} });
+  };
+  sc.onerror = function () { SEARCH.loading = false; SEARCH.rows = []; };
+  document.head.appendChild(sc);
+}
+
+function searchRows(q) {
+  q = String(q || "").trim().toLowerCase();
+  if (q.length < 2 || !SEARCH.rows) return [];
+  var out = [];
+  for (var i = 0; i < SEARCH.rows.length; i++) {
+    var r = SEARCH.rows[i];
+    var ix = r.x.indexOf(q);
+    if (ix < 0) continue;
+    var h = r.h.toLowerCase();
+    var score = 1;
+    if (h === q) score = 6;
+    else if (h.indexOf(q) === 0) score = 5;
+    else if (h.indexOf(q) > -1) score = 4;
+    else if (r.t.toLowerCase().indexOf(q) > -1) score = 3;
+    if (r.a === "what") score += 0.5;
+    out.push({ r: r, score: score, ix: ix });
+  }
+  out.sort(function (a, b) { return b.score - a.score || a.r.t.localeCompare(b.r.t); });
+  return out;
+}
+
+function snippet(r, ix, q) {
+  var start = Math.max(0, ix - 45);
+  var text = r.x.slice(start, start + 150).replace(/\s+/g, " ");
+  return (start > 0 ? "…" : "") + text + "…";
+}
+
+function resultHref(r) {
+  return "#/skill/" + r.s + "|" + r.a;
+}
+
+function mountSearch() {
+  var bar = document.querySelector(".topbar");
+  if (!bar || document.getElementById("site-search")) return;
+  var wrap = document.createElement("div");
+  wrap.className = "topbar-search";
+  var input = document.createElement("input");
+  input.id = "site-search";
+  input.type = "search";
+  input.placeholder = "Search skills and concepts";
+  input.setAttribute("aria-label", "Search every skill and concept");
+  input.setAttribute("autocomplete", "off");
+  input.setAttribute("spellcheck", "false");
+  var panel = document.createElement("div");
+  panel.className = "search-panel";
+  panel.id = "search-panel";
+  panel.hidden = true;
+  wrap.appendChild(input);
+  wrap.appendChild(panel);
+  var meta = bar.querySelector(".topbar-meta");
+  if (meta) bar.insertBefore(wrap, meta); else bar.appendChild(wrap);
+  SEARCH.box = input;
+  SEARCH.panel = panel;
+
+  var timer = null;
+  function paint() {
+    var q = input.value;
+    if (q.trim().length < 2) { panel.hidden = true; panel.innerHTML = ""; return; }
+    if (!SEARCH.rows) {
+      panel.hidden = false;
+      panel.innerHTML = '<p class="search-note">Indexing the 190 pages…</p>';
+      ensureSearchIndex(paint);
+      return;
+    }
+    var rows = searchRows(q).slice(0, 10);
+    if (!rows.length) {
+      panel.hidden = false;
+      panel.innerHTML = '<p class="search-note">Nothing for “' + esc(q) + '”. Try a shorter word.</p>';
+      return;
+    }
+    var seen = {};
+    var html = rows.map(function (x) {
+      var r = x.r;
+      var first = !seen[r.s];
+      seen[r.s] = true;
+      return '<a class="search-hit' + (first ? " first" : "") + '" href="' + esc(resultHref(r)) + '" data-jump="' + esc(r.a) + '">' +
+        '<span class="hit-page">' + esc(r.t) + "</span>" +
+        '<span class="hit-where">' + esc(r.h) + "</span>" +
+        '<span class="hit-snip">' + esc(snippet(r, x.ix, q)) + "</span></a>";
+    }).join("");
+    panel.hidden = false;
+    panel.innerHTML = html + '<a class="search-all" href="#/search/' + encodeURIComponent(q.trim()) + '">See every match for “' + esc(q.trim()) + '”</a>';
+  }
+  SEARCH.paint = paint;
+  input.addEventListener("focus", function () { ensureSearchIndex(paint); if (input.value.trim().length > 1) paint(); });
+  input.addEventListener("input", function () {
+    clearTimeout(timer);
+    timer = setTimeout(paint, 110);
+  });
+  input.addEventListener("keydown", function (e) {
+    if (e.key === "Escape") { panel.hidden = true; input.blur(); }
+    if (e.key === "Enter" && input.value.trim().length > 1) {
+      panel.hidden = true;
+      location.hash = "#/search/" + encodeURIComponent(input.value.trim());
+    }
+  });
+  document.addEventListener("click", function (e) {
+    if (!wrap.contains(e.target)) panel.hidden = true;
+  });
+}
+
+function viewSearch(data, q) {
+  var term = String(q || "");
+  var ready = !!SEARCH.rows;
+  if (!ready) ensureSearchIndex(function () { if (document.getElementById("search-page-q")) viewSearch(data, term); });
+  var rows = ready ? searchRows(term) : [];
+  var pages = [];
+  var byPage = {};
+  rows.forEach(function (x) {
+    if (!byPage[x.r.s]) { byPage[x.r.s] = []; pages.push(x.r.s); }
+    byPage[x.r.s].push(x);
+  });
+  var body = "";
+  if (!ready) {
+    body = '<p class="lede">Indexing the 190 pages. This runs once, in the browser, and the box is live as soon as it finishes.</p>';
+  } else if (term.trim().length < 2) {
+    body = '<p class="lede">Type at least two letters. It searches every skill name, every concept heading, the worked examples, the mistakes, the company sections and the interview questions.</p>';
+  } else if (!rows.length) {
+    body = '<p class="lede">Nothing matches “' + esc(term) + '”. Try a shorter word, or a single term like cache, shard, token.</p>';
+  } else {
+    body = pages.map(function (slug) {
+      var items = byPage[slug];
+      var title = items[0].r.t;
+      return '<section class="search-group"><h2 class="search-group-title"><a href="#/skill/' + slug + '">' + esc(title) + "</a>" +
+        '<span class="search-group-count">' + items.length + (items.length === 1 ? " match" : " matches") + "</span></h2>" +
+        '<ul class="search-list">' + items.slice(0, 8).map(function (x) {
+          return '<li><a class="search-hit" href="' + esc(resultHref(x.r)) + '" data-jump="' + esc(x.r.a) + '">' +
+            '<span class="hit-where">' + esc(x.r.h) + "</span>" +
+            '<span class="hit-snip">' + esc(snippet(x.r, x.ix, term)) + "</span></a></li>";
+        }).join("") + "</ul></section>";
+    }).join("");
+  }
+  var head = '<p class="search-count">' + (!ready || term.trim().length < 2 ? "" : rows.length + " matches in " + pages.length + (pages.length === 1 ? " skill" : " skills")) + "</p>";
+  main.innerHTML = '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Search</span></div>' +
+    '<h1 class="plan-title">Search all 190 skills</h1>' +
+    '<div class="finder search-page-finder"><input id="search-page-q" class="finder-q" type="search" value="' + esc(term) + '" placeholder="Search skills and concepts" aria-label="Search every skill and concept" autocomplete="off"></div>' +
+    head + body;
+  document.title = (term ? "Search: " + term : "Search") + " — Shipped";
+  var box = document.getElementById("search-page-q");
+  if (box) {
+    box.addEventListener("input", function () {
+      clearTimeout(box._t);
+      box._t = setTimeout(function () {
+        var v = box.value.trim();
+        history.replaceState(null, "", location.pathname + location.search + (v ? "#/search/" + encodeURIComponent(v) : "#/search"));
+        viewSearch(data, v);
+        var again = document.getElementById("search-page-q");
+        if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
+      }, 320);
+    });
+    if (!term) box.focus();
+  }
+  (function () { var tm = document.querySelector(".topbar-meta"); if (tm) tm.textContent = "search"; })();
 }
 
 /* ---------- router ---------- */
@@ -678,7 +875,7 @@ function route() {
   main.classList.remove("deep-shell");
   var seg = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   function paint(data) {
-    if (document.body.dataset.skill) {
+    if (document.body.dataset.skill && !seg.length) {
       var ownSlug = document.body.dataset.skill;
       if (window.DEEP && window.DEEP[ownSlug]) return viewDeep(ownSlug);
       if (reloadDeep(ownSlug, route)) return viewSkill(data, ownSlug);
@@ -688,11 +885,15 @@ function route() {
     if (seg[0] === "contents") return viewContents(data);
     if (seg[0] === "stage") return viewStage(data, seg[1]);
     if (seg[0] === "skill" && seg[1]) {
+      var target = seg[1].split("|");
+      seg[1] = target[0];
+      if (target[1]) window.__pendingJump = target[1];
       if (window.DEEP && window.DEEP[seg[1]]) return viewDeep(seg[1]);
       if (reloadDeep(seg[1], route)) return viewSkill(data, seg[1]);
       return viewSkill(data, seg[1]);
     }
     if (seg[0] === "portfolio") return viewPortfolio(data);
+    if (seg[0] === "search") return viewSearch(data, decodeURIComponent(seg[1] || ""));
     return viewHome(data);
   }
   getData().then(paint).catch(function () {
@@ -782,3 +983,4 @@ document.addEventListener("input", function (e) {
 load();
 window.addEventListener("hashchange", route);
 route();
+mountSearch();
