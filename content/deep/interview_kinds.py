@@ -20,3 +20,6 @@ KINDS["tokens-embeddings-and-context-windows"] = ["fundamentals", "fundamentals"
 
 KINDS["function-calling-and-structured-outputs"] = ["fundamentals", "fundamentals", "system design", "system design", "fundamentals",
                                                        "fundamentals", "debugging", "debugging", "system design", "debugging"]
+
+KINDS["fine-tuning-lora-and-qlora"] = ["fundamentals", "fundamentals", "fundamentals", "system design", "fundamentals",
+                                          "system design", "debugging", "debugging", "system design", "debugging"]
