@@ -15,142 +15,7 @@ PAGE = {
   'before': 'Before Prisma, the usual choice was a model-based ORM with decorators and lazy relations, or a query builder with a thin type layer. Both work, and both leave the migration history in a state where nobody can say what ran in production and in what order.',
   'aside': 'What you accept: a generated client to keep in sync, a query engine process or binary between you and the database, and less direct control over the exact SQL than a builder gives you.',
  },
- 'concepts': [
-  {'name': 'The schema file: models, fields and relations',
-   'body': 'schema.prisma declares the datasource, the generator and the models. Each field has a type, and the attributes carry the database detail: @id, @default, @unique, @relation, @@index. Relations are declared on both sides with fields and references, which is how the client knows what to include. Because the file is the single source for types and migrations, a change here is a change to three things at once, and that is the point: they cannot drift.',
-   'lang': 'javascript',
-   'code': """// prisma/schema.prisma
-datasource db {
-  provider = "postgresql"
-  url      = env("DATABASE_URL")
-}
-
-generator client {
-  provider = "prisma-client-js"
-}
-
-model User {
-  id     String  @id @default(uuid())
-  email  String  @unique
-  name   String?
-  orders Order[]
-}
-
-model Order {
-  id        String   @id @default(uuid())
-  userId    String
-  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  totalCents Int
-  placedAt  DateTime @default(now())
-
-  @@index([userId, placedAt])
-}"""},
-  {'name': 'The client: generated types and queries',
-   'body': 'The generated client exposes a model per table with a fixed set of methods: findUnique, findFirst, findMany, create, createMany, update, updateMany, upsert, delete, count, aggregate. Each returns a type derived from the schema, including the nullability of optional fields. select and include narrow or widen the shape, and the result type follows. The client is generated, so a schema change means regenerating before the types exist, which is why the generate step belongs in your install and your CI.',
-   'lang': 'typescript',
-   'code': """import { PrismaClient } from "@prisma/client";
-const prisma = new PrismaClient();
-
-// Typed result, narrowed by select
-const users = await prisma.user.findMany({
-  where: { email: { endsWith: "@example.com" } },
-  select: { id: true, email: true, name: true },
-  orderBy: { email: "asc" },
-  take: 20,
-});
-
-// Optional fields are typed as nullable, because the schema says so
-const first = await prisma.user.findUnique({ where: { email } });
-first?.name?.toUpperCase();"""},
-  {'name': 'Relations and the N+1 trap',
-   'body': 'include fetches a relation in the same request, and the client decides how: often a separate query per relation, joined in memory. That is why a list with an include can still be several queries, and why a loop with a query inside is worse: one per row. The relational API has no lazy loading, which is good, but nothing stops you from writing a map with await inside. The fix is include, or a select with a nested relation and a take, and then looking at the query log to confirm the count.',
-   'lang': 'typescript',
-   'code': """// One request: posts with their last three comments and the author name
-const posts = await prisma.post.findMany({
-  take: 20,
-  orderBy: { publishedAt: "desc" },
-  select: {
-    id: true, title: true,
-    author: { select: { name: true } },
-    comments: { take: 3, orderBy: { createdAt: "desc" }, select: { body: true } },
-  },
-});
-
-// N+1: one query for the list, then one per row
-for (const p of posts) {
-  p.commentCount = await prisma.comment.count({ where: { postId: p.id } });
-}"""},
-  {'name': 'Migrations: dev, deploy and the history',
-   'body': 'prisma migrate dev creates a migration from the schema diff, applies it to your development database and regenerates the client. prisma migrate deploy applies pending migrations in a deploy step, with no prompts and no generation. The migrations folder is the history: SQL files plus a lock file, committed and reviewed. The failure mode that hurts is a migration that needs a data backfill or a rename the diff cannot infer, because a drop and add is what the generator will write unless you edit it. Baseline an existing database before you start, or the first migration will try to create tables that already exist.',
-   'lang': 'bash',
-   'code': """# development: create and apply a migration from the schema diff
-npx prisma migrate dev --name add_order_index
-
-# review what it will do, then commit the SQL file it wrote
-cat prisma/migrations/*/migration.sql
-
-# deploy: apply pending migrations only, never generate
-npx prisma migrate deploy
-
-# an existing database with tables already: mark it as the baseline
-npx prisma migrate resolve --applied 20260101000000_init"""},
-  {'name': 'Transactions: batch, interactive and isolation',
-   'body': 'There are two shapes. A batch transaction takes an array of queries and runs them together: good for independent writes that must all land. An interactive transaction takes a callback with a transaction client, and every query inside must use that client, exactly like any other ORM. The interactive form is where the timeouts live: a default timeout that is generous in development and too long in production, and a callback that holds a connection while it waits on something else. Keep the callback to database work, and set the timeout deliberately.',
-   'lang': 'typescript',
-   'code': """// Batch: independent writes, one transaction
-await prisma.$transaction([
-  prisma.order.create({ data: order }),
-  prisma.audit.create({ data: { action: "order.created" } }),
-]);
-
-// Interactive: read, decide, write, using tx for every statement
-await prisma.$transaction(async (tx) => {
-  const stock = await tx.stock.findUnique({ where: { sku } });
-  if (!stock || stock.available < qty) throw new Error("out of stock");
-  await tx.stock.update({ where: { sku }, data: { available: { decrement: qty } } });
-  return tx.order.create({ data: { ...order, sku } });
-}, { timeout: 5000 });"""},
-  {'name': 'Raw SQL and the escape hatch',
-   'body': 'Some queries do not fit the client: window functions, a lateral join, a recursive CTE, a bulk upsert with a complex conflict clause. $queryRaw with a tagged template keeps values as bound parameters and the result typed with a generic. $queryRawUnsafe takes a string, which is where injection comes from, so it belongs behind a fixed query and never near user input. $executeRaw is the same for statements that return a count rather than rows. Reaching for raw SQL is not a failure; reaching for it silently, in a file nobody reviews, is.',
-   'lang': 'typescript',
-   'code': """import { Prisma } from "@prisma/client";
-
-// Tagged template: parameters are bound, result typed by the generic
-const rows = await prisma.$queryRaw<{ id: string; total: number }[]>`
-  select id, total_cents as total from "Order"
-  where "placedAt" > ${since} and "totalCents" > ${min}
-  order by "placedAt" desc limit 50`;
-
-// A statement with no rows returned
-const changed = await prisma.$executeRaw`
-  update "Order" set "totalCents" = "totalCents" where id = ${id}`;
-
-// Never: prisma.$queryRawUnsafe(`select * from "Order" where id = '${id}'`);"""},
-  {'name': 'Connection pooling, serverless and the query engine',
-   'body': 'Prisma talks to the database through a query engine, so the connection story is not the same as a raw driver. In a long-lived server you size the pool in the connection string and keep one client for the process. In serverless, each concurrent function wants a connection, so a pooler in front of the database is the usual answer, or a driver adapter that talks over HTTP. Creating a client per request is the classic serverless mistake: it opens connections faster than they close, and the database hits its limit under load.',
-   'lang': 'typescript',
-   'code': """// One client for the process, not one per request
-import { PrismaClient } from "@prisma/client";
-
-const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
-export const prisma = globalForPrisma.prisma ?? new PrismaClient({
-  log: [{ emit: "event", level: "query" }],
-});
-if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
-
-// Pool size and timeout live in the URL, which is where the limit is enforced
-// postgresql://user:pass@host/db?connection_limit=10&pool_timeout=10"""},
-  {'name': 'Production: query logs, slow queries and the generated client',
-   'body': 'The generated client is a build artefact, so it has to be generated in CI before the type check and before the build, or a schema change compiles against stale types. In production, subscribe to the query event and log queries over a threshold with their parameters and duration; that is the only way to catch an N+1 that only appears with real data. The query engine also emits warnings for slow queries in the log, which is a good first signal but not a substitute for your own metric.',
-   'lang': 'typescript',
-   'code': """prisma.$on("query", (e) => {
-  const ms = Number(e.duration);
-  if (ms > 100) logger.warn({ ms, query: e.query, params: e.params }, "slow query");
-});
-
-// CI, in this order: generate, type check, test, build
-// npx prisma generate && npx tsc --noEmit && npm test && npm run build"""},
- ],
+ 'concepts': [],
  'worked': [
   {'title': 'A post list that runs two queries, not fifty',
    'problem': 'A blog index shows twenty posts with the author name and the three latest comments. The first version fetched posts, then looped for the author and for the comments: forty-one queries for one page.',
@@ -178,7 +43,7 @@ cat prisma/migrations/*/migration.sql"""},
     {'text': 'Apply it in development, regenerate the client, and run the type check.',
      'code': """npx prisma migrate dev && npx prisma generate && npx tsc --noEmit"""},
     {'text': 'For a zero-downtime deploy, split it: add, backfill, switch reads, then drop.',
-     'code': """-- deploy 1: ADD COLUMN "fullName"; UPDATE ... SET "fullName" = "name"
+     'code': """-- deploy 1: ADD COLUMN "fullName"; UPDATE orders SET "fullName" = "name"
 -- deploy 2: DROP COLUMN "name\""""}],
    'final': 'A migration you wrote rather than accepted, applied in an order that never leaves the old code reading a missing column. The --create-only flag is what makes the review possible.'},
   {'title': 'An interactive transaction that holds stock correctly',
@@ -367,7 +232,7 @@ UPDATE "User" SET "fullName" = "name" WHERE "fullName" IS NULL;"""},
    {'text': 'Write the SQL with the window function and run it with the tagged template.',
     'code': """prisma.$queryRaw`select date_trunc('day', "placedAt") as day, sum("totalCents") as revenue from "Order" where "placedAt" >= ${since} group by 1 order by 1`"""},
    {'text': 'Type the result and convert numeric types at the boundary.',
-    'code': """prisma.$queryRaw<{ day: Date; revenue: bigint }[]>`...`"""},
+    'code': """prisma.$queryRaw<{ day: Date; revenue: bigint }[]>`SELECT date_trunc('day', placed_at) AS day, sum(total_cents) AS revenue FROM orders GROUP BY 1`"""},
    {'text': 'Add the index and check the plan.',
     'code': """@@index([placedAt])   // then EXPLAIN ANALYZE"""},
    {'text': 'Keep the query in one module with a test against seeded data.',
@@ -448,3 +313,717 @@ VIDEOS = {
   'title': 'N+1 Query Problem Explained - Fix Slow ORM Performance', 'channel': 'EasyDev', 'length': '8:05', 'views': '705',
   'why': 'A 705 view video that shows how a performance problem hides inside an ORM call and how measuring the queries exposes it, which is the practice this concept asks for.'},
 }
+C = []
+
+C.append({
+ "name": "The schema file: models, fields and relations",
+ "lang": "prisma",
+ "body": "The schema file is the single source of truth, and it holds three things that are easy to confuse: the data model, the mapping to the database, and the generation input for the client. A model becomes a table, a field becomes a column, and an attribute such as @map or @@map lets the TypeScript name differ from the database name, which is how you keep camelCase in code and snake_case in Postgres without a rename. Relations are declared on both sides, and the side that holds the foreign key carries the fields and the references, while the other side carries the list. Getting that backwards is the most common schema error, and Prisma's error message names the missing opposite field. Types are mapped deliberately: String to text, Int to integer, Decimal for money rather than Float, DateTime with @db.Timestamptz for a timestamp with a zone, and enums for a closed set of values. Then the parts that decide behaviour: @id with @default, @unique for the lookup keys, @@index for the queries you actually run, and @updatedAt for the column that should move on every write. The mistake people make is modelling relations as JSON columns to avoid the relation syntax, which gives up the joins, the referential integrity and the generated types in one decision.",
+ "code": """// schema.prisma: the model, the mapping and the generation input in one file
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum OrderStatus {
+  PLACED
+  PAID
+  SHIPPED
+  CANCELLED
+}
+
+model Customer {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  name      String?
+  createdAt DateTime @default(now()) @map("created_at")
+
+  orders Order[]
+
+  @@map("customers")
+}
+
+model Order {
+  id          String      @id @default(uuid())
+  status      OrderStatus @default(PLACED)
+  totalCents  Int         @map("total_cents")
+  placedAt    DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt   DateTime    @updatedAt @map("updated_at")
+
+  customerId String   @map("customer_id")
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Restrict)
+
+  lines OrderLine[]
+
+  @@index([customerId, placedAt])
+  @@index([status])
+  @@map("orders")
+}
+
+model OrderLine {
+  id         String @id @default(uuid())
+  sku        String
+  quantity   Int
+  unitCents  Int    @map("unit_cents")
+
+  orderId String @map("order_id")
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@unique([orderId, sku])
+  @@map("order_lines")
+}""",
+})
+
+C.append({
+ "name": "The client: generated types and queries",
+ "lang": "typescript",
+ "body": "The client is generated from the schema, and that generation is the whole value: the types are not annotations you maintain, they are the shape of the database, so a query that selects a field that does not exist fails to compile rather than at runtime. That means generate is part of the build, and a stale client is a class of bug where the code compiles against last week's schema. The query API is small and consistent: findUnique for a unique key, findFirst for anything else, findMany with where, select, include, orderBy, take and skip, plus create, createMany, update, updateMany, upsert and delete. The difference between select and include matters for what crosses the wire and for the generated types: select names the fields you want, include adds a relation on top of all the scalar fields, and using select everywhere is how you avoid leaking a password hash into an API response. Prisma returns plain objects, so mapping to a DTO is a deliberate step, not something the ORM does for you. The mistake people make is writing a repository layer that returns the Prisma type straight to the controller, which couples the API contract to the database schema and makes every migration a breaking change for clients.",
+ "code": """import { PrismaClient, Prisma } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+type OrderSummary = {
+  id: string;
+  status: string;
+  totalCents: number;
+  customerEmail: string;
+};
+
+export async function listRecentOrders(customerId: string, limit = 20): Promise<OrderSummary[]> {
+  const rows = await prisma.order.findMany({
+    where: { customerId, status: { in: ["PLACED", "PAID"] } },
+    orderBy: [{ placedAt: "desc" }, { id: "desc" }],
+    take: Math.min(limit, 100),
+    select: {
+      id: true,
+      status: true,
+      totalCents: true,
+      customer: { select: { email: true } },     // only the field the response needs
+    },
+  });
+
+  return rows.map((row) => ({
+    id: row.id,
+    status: row.status,
+    totalCents: row.totalCents,
+    customerEmail: row.customer.email,
+  }));
+}
+
+export async function createOrder(customerId: string, lines: { sku: string; quantity: number; unitCents: number }[]) {
+  const totalCents = lines.reduce((sum, l) => sum + l.quantity * l.unitCents, 0);
+  return prisma.order.create({
+    data: {
+      customerId,
+      totalCents,
+      lines: { create: lines.map((l) => ({ sku: l.sku, quantity: l.quantity, unitCents: l.unitCents })) },
+    },
+    include: { lines: true },
+  });
+}
+
+export async function markPaid(orderId: string): Promise<number> {
+  const result = await prisma.order.updateMany({
+    where: { id: orderId, status: "PLACED" },
+    data: { status: "PAID" },
+  });
+  return result.count;      // 0 means it was already paid or never existed
+}
+
+// a unique constraint violation is a known error, not an exception to swallow
+export async function safeCreate(email: string) {
+  try {
+    return await prisma.customer.create({ data: { email } });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      return prisma.customer.findUniqueOrThrow({ where: { email } });
+    }
+    throw error;
+  }
+}""",
+})
+
+C.append({
+ "name": "Relations and the N+1 trap",
+ "lang": "typescript",
+ "body": "Prisma makes relations look free, and they are not: include does not join by default, it runs a second query for the relation and stitches the results in memory, which is fine for one level and a problem in a loop. The N+1 appears when you call findMany on parents and then, inside a map, call findMany on the children of each parent, which is one query per row. The fixes are the same as anywhere else: fetch the children in one query with an in filter and index them by parent id, or use a single query with include when the relation is small, or use the relation load strategy that makes Prisma issue a join instead of a second query, which exists in recent versions and is worth checking against your version and database. Nested writes are the other half: a create with nested create for the lines is one transaction, which is what you want for an order, and a create followed by a loop of line creates is the same N+1 on the write side. Then the shape of the result: include returns a nested object, select lets you pick a subset, and neither is free, so the query you write is the query you pay for. The mistake people make is adding include to every query because the types make it easy, so a list endpoint pulls ten thousand related rows that the response never uses.",
+ "code": """import { PrismaClient } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+// the trap: one query for orders, then one per order for its lines
+export async function linesPerOrderSlow(customerId: string) {
+  const orders = await prisma.order.findMany({ where: { customerId }, select: { id: true } });
+  const out: Record<string, number> = {};
+  for (const order of orders) {
+    const lines = await prisma.orderLine.findMany({ where: { orderId: order.id } });
+    out[order.id] = lines.length;                    // 1 + N queries
+  }
+  return out;
+}
+
+// the fix: one query for the children, indexed by parent
+export async function linesPerOrderFast(customerId: string) {
+  const orders = await prisma.order.findMany({ where: { customerId }, select: { id: true } });
+  const ids = orders.map((o) => o.id);
+  const grouped = await prisma.orderLine.groupBy({
+    by: ["orderId"],
+    where: { orderId: { in: ids } },
+    _count: { _all: true },
+  });
+  const counts = new Map(grouped.map((g) => [g.orderId, g._count._all]));
+  return Object.fromEntries(ids.map((id) => [id, counts.get(id) ?? 0]));   // 2 queries
+}
+
+// include is a second query per relation, which is fine once and wrong in a loop
+export async function ordersWithCustomer(customerId: string) {
+  return prisma.order.findMany({
+    where: { customerId },
+    include: { customer: { select: { email: true } }, lines: { select: { sku: true, quantity: true } } },
+    take: 50,
+  });
+}
+
+// nested writes are one transaction: an order and its lines land together or not at all
+export async function createWithLines(customerId: string) {
+  return prisma.order.create({
+    data: {
+      customerId,
+      totalCents: 4200,
+      lines: {
+        create: [
+          { sku: "sku-1", quantity: 2, unitCents: 1500 },
+          { sku: "sku-2", quantity: 1, unitCents: 1200 },
+        ],
+      },
+    },
+    include: { lines: true },
+  });
+}""",
+})
+
+C.append({
+ "name": "Migrations: dev, deploy and the history",
+ "lang": "bash",
+ "body": "Prisma has two migration tools and using the wrong one in the wrong place is how schemas drift. In development, migrate dev compares the schema to the database, writes a SQL migration file, applies it and regenerates the client; it is interactive and it may reset the database, so it never runs in production. In deployment, migrate deploy applies the migrations that are already in the folder, in order, with no prompts and no generation of new ones, and that is the only command a pipeline should run. The migrations folder is the history and it belongs in version control: every migration is a SQL file with a timestamp, plus a lock file recording what has been applied. db push skips migrations entirely and forces the schema onto the database, which is fine for a prototype and dangerous for anything with data. When a migration fails halfway, resolve tells Prisma that a migration was applied or rolled back manually, so the history matches reality again. Then the rules that keep it safe: review the generated SQL, because a rename looks like a drop and a create and loses the column's data; make changes additive when the deploy is rolling, since old and new code run together; and run migrate deploy as a separate step before the new application version starts. The mistake people make is running migrate dev against a shared staging database, where a reset deletes everyone's data.",
+ "code": """# development: generate a migration from the schema change and apply it
+npx prisma migrate dev --name add_order_channel
+
+# review what it is going to do before it does it
+npx prisma migrate diff \\
+  --from-migrations prisma/migrations \\
+  --to-schema-datamodel prisma/schema.prisma \\
+  --shadow-database-url "$SHADOW_DATABASE_URL" \\
+  --script
+
+# deployment: apply the existing migrations only, no prompts, no generation
+npx prisma migrate deploy
+
+# the history is in the repo, one folder per migration with its SQL
+# prisma/migrations/20260228093000_add_order_channel/migration.sql
+# prisma/migrations/migration_lock.toml
+
+# a failed migration that you finished by hand: tell Prisma so the history matches
+npx prisma migrate resolve --applied 20260228093000_add_order_channel
+npx prisma migrate resolve --rolled-back 20260301101500_drop_legacy_channel
+
+# the status, which is what you check when a deploy is stuck
+npx prisma migrate status
+
+# a rename is a drop plus an add: make it explicit instead
+# ALTER TABLE orders RENAME COLUMN legacy_channel TO channel;
+npx prisma migrate dev --create-only --name rename_channel
+# then edit the generated SQL, and apply it
+npx prisma migrate dev""",
+})
+
+C.append({
+ "name": "Transactions: batch, interactive and isolation",
+ "lang": "typescript",
+ "body": "There are two transaction shapes and the choice is about whether the statements depend on each other. A batch transaction takes an array of promises and runs them in one transaction, which is enough when you already know every statement up front, and it is the cheaper of the two because the client does not hold a connection between steps. An interactive transaction gives you a callback with a transaction client, which is what you need when a later statement depends on a result from an earlier one, and it holds a connection for the whole callback, so the callback has to be fast and must not make an HTTP call. Both accept an isolation level and a timeout, and the default matters: read committed lets a concurrent write change what you read, which is exactly the oversell case, so a stock reservation wants serializable or an explicit row lock rather than the default. Nested interactive transactions are not supported, and an interactive transaction inside a batch is a deadlock waiting for a connection. Long transactions also block the pool: ten concurrent requests that each hold a connection for two seconds will exhaust a small pool and make everything else wait. The mistake people make is putting a call to a payment provider inside an interactive transaction, so a slow third party holds a database connection and a lock for the length of its latency.",
+ "code": """import { PrismaClient, Prisma } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+// batch: every statement is known up front, one round trip
+export async function placeOrderBatch(customerId: string, totalCents: number) {
+  const [order, audit] = await prisma.$transaction([
+    prisma.order.create({ data: { customerId, totalCents } }),
+    prisma.auditLog.create({ data: { action: "order.placed", actor: customerId } }),
+  ]);
+  return { order, audit };
+}
+
+// interactive: a later statement depends on an earlier result
+export async function reserveStock(orderId: string, sku: string, quantity: number) {
+  return prisma.$transaction(
+    async (tx) => {
+      const updated = await tx.$executeRaw`
+        UPDATE stock SET available = available - ${quantity}, version = version + 1
+        WHERE sku = ${sku} AND available >= ${quantity}
+      `;
+      if (updated === 0) {
+        throw new Error("insufficient stock");
+      }
+      return tx.reservation.create({ data: { orderId, sku, quantity } });
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.Serializable, timeout: 5000 },
+  );
+}
+
+// serializable conflicts surface as P2034 and are meant to be retried
+export async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let i = 1; i <= attempts; i += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      const conflict = error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2034";
+      if (!conflict || i === attempts) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 50 * i));
+    }
+  }
+  throw new Error("unreachable");
+}""",
+})
+
+C.append({
+ "name": "Raw SQL and the escape hatch",
+ "lang": "typescript",
+ "body": "Prisma's query API does not cover everything, and the escape hatch is deliberate: queryRaw for a select, executeRaw for a write, and both are tagged templates where the interpolated values become bound parameters, which is what keeps them safe. The unsafe variants take a string and an array, and they exist for the case where the query itself is built dynamically, which is also the case where an injection lives, so they belong behind a very small allowlist and never behind a user supplied string. The type of a raw result is unknown, so it is on you to declare it, and a raw query that returns a different shape than the type says is a runtime bug the compiler will not catch. Raw is the right tool for a window function, a recursive query, a bulk upsert with ON CONFLICT, a database specific index hint or a performance critical statement the generated SQL handles badly. It is the wrong tool for the ordinary queries, because you lose the generated types, the relation loading and the schema awareness in one step. Inside an interactive transaction the raw calls run on the transaction client, which is how you mix them with the model API in one unit of work. The mistake people make is reaching for queryRawUnsafe to build a dynamic filter, which is exactly the shape of a SQL injection, when the same filter can be built with Prisma.sql fragments that stay parameterised.",
+ "code": """import { PrismaClient, Prisma } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+type DailyRevenue = { day: Date; orders: bigint; net_cents: bigint };
+
+// tagged template: every interpolated value is a bound parameter
+export async function dailyRevenue(since: Date): Promise<DailyRevenue[]> {
+  return prisma.$queryRaw<DailyRevenue[]>`
+    SELECT date_trunc('day', placed_at) AS day,
+           count(*)                    AS orders,
+           sum(total_cents)            AS net_cents
+    FROM orders
+    WHERE placed_at >= ${since} AND status <> 'CANCELLED'
+    GROUP BY 1
+    ORDER BY 1
+  `;
+}
+
+// a dynamic filter that stays parameterised: Prisma.sql fragments, not string building
+export async function searchOrders(status: string | null, minCents: number | null) {
+  const filters: Prisma.Sql[] = [Prisma.sql`1 = 1`];
+  if (status) {
+    filters.push(Prisma.sql`status = ${status}`);
+  }
+  if (minCents !== null) {
+    filters.push(Prisma.sql`total_cents >= ${minCents}`);
+  }
+  const where = Prisma.join(filters, " AND ");
+  return prisma.$queryRaw<{ id: string }[]>`SELECT id FROM orders WHERE ${where} LIMIT 100`;
+}
+
+// a write that returns the affected count, inside a transaction
+export async function expireReservations() {
+  return prisma.$transaction(async (tx) => {
+    const expired = await tx.$executeRaw`
+      UPDATE stock s
+      SET available = available + r.quantity
+      FROM reservations r
+      WHERE r.sku = s.sku AND r.expires_at < now() AND r.confirmed_at IS NULL
+    `;
+    await tx.reservation.deleteMany({ where: { expiresAt: { lt: new Date() }, confirmedAt: null } });
+    return expired;
+  });
+}""",
+})
+
+C.append({
+ "name": "Connection pooling, serverless and the query engine",
+ "lang": "typescript",
+ "body": "Prisma talks to the database through a query engine, and the connection count is the number that decides whether the app works under load. The pool size comes from the connection limit in the URL, defaulting to a small number per process, which is fine on a server with one process and wrong on serverless, where every concurrent function instance creates its own client and its own pool. A hundred concurrent lambdas with a default pool each will exhaust the database's connection limit, and the failure looks like random timeouts rather than a connection error. The fixes are a pooler in front of the database, a transaction mode pooler with the matching parameter so Prisma does not use prepared statements in a way the pooler cannot follow, and a separate direct URL for migrations, which need a real connection. On serverless, an external pooler or a data proxy is the usual answer, and the client should be created once per process outside the handler so a warm instance reuses it. Then the version detail: newer majors move the engine to a different transport and offer a Rust free client, which changes startup time and memory rather than the API. The mistake people make is creating a new PrismaClient inside every request handler, which opens a pool per request and is the most common cause of connection exhaustion in a Prisma application.",
+ "code": """import { PrismaClient } from "@prisma/client";
+
+// one client per process, reused across invocations of a warm serverless function
+const globalForPrisma = globalThis as unknown as { prisma?: PrismaClient };
+
+export const prisma =
+  globalForPrisma.prisma ??
+  new PrismaClient({
+    log: [{ emit: "event", level: "warn" }, { emit: "event", level: "error" }],
+  });
+
+if (process.env.NODE_ENV !== "production") {
+  globalForPrisma.prisma = prisma;      // survive hot reload in development
+}
+
+// .env for a server with one process
+// DATABASE_URL="postgresql://app:pw@db.internal:5432/shop?connection_limit=10&pool_timeout=10"
+
+// .env for serverless behind a transaction mode pooler: the direct URL is for migrations
+// DATABASE_URL="postgresql://app:pw@pooler.internal:6432/shop?pgbouncer=true&connection_limit=1"
+// DIRECT_URL="postgresql://app:pw@db.internal:5432/shop"
+
+export async function handler() {
+  // the pool is per process, so the number of connections is the number of warm instances
+  const [customers, orders] = await Promise.all([
+    prisma.customer.count(),
+    prisma.order.count(),
+  ]);
+  return { customers, orders };
+}
+
+process.on("beforeExit", async () => {
+  await prisma.$disconnect();
+});""",
+})
+
+C.append({
+ "name": "Production: query logs, slow queries and the generated SQL",
+ "lang": "bash",
+ "body": "In production the client is a black box until you turn on the right logging, and the three things worth having are the query event, the error event and the SQL that a query actually produced. The query event gives you the statement, the parameters, the duration and a timestamp, which is enough to find the slow query and the query count per request; the error event gives you the Prisma error code, which is how you distinguish a unique violation from a connection failure without parsing a message. The generated SQL is available by running a query with the query log on in a development environment, or by asking Postgres for it with pg_stat_statements, which is the better source because it aggregates by normalised statement. Then the settings that change behaviour under load: the log level per environment, because debug logging is expensive, and a query timeout, because a query that runs for a minute holds a connection and a lock. Slow query detection belongs in the database rather than in the client, since the database sees every query including the ones that never reach Prisma. The mistake people make is enabling full query logging in production permanently, which costs CPU on every statement and buries the one slow query in a log of ten million fast ones.",
+ "code": """# what Prisma sends, in development, with parameters and timing
+DEBUG="prisma:query" node dist/main.js
+
+# the same information from the database, aggregated, which is what you alert on
+psql "$DATABASE_URL" -c "
+SELECT calls,
+       round(total_exec_time::numeric, 1) AS total_ms,
+       round(mean_exec_time::numeric, 2)  AS mean_ms,
+       rows,
+       left(query, 80) AS query
+FROM pg_stat_statements
+ORDER BY total_exec_time DESC
+LIMIT 10;"
+
+# queries that are slow for a single call rather than in aggregate
+psql "$DATABASE_URL" -c "
+SELECT pid, now() - query_start AS running, left(query, 60) AS query
+FROM pg_stat_activity
+WHERE state = 'active' AND now() - query_start > interval '2 seconds';"
+
+# the error codes worth alerting on, rather than parsing messages
+# P2002 unique constraint   P2003 foreign key   P2025 record not found
+# P2034 transaction conflict, retry it
+# P1001 cannot reach the database   P1008 timeout
+
+# a statement timeout, so a bad query fails instead of holding a connection
+psql "$DATABASE_URL" -c "ALTER ROLE app SET statement_timeout = '5s';"
+psql "$DATABASE_URL" -c "ALTER ROLE app SET lock_timeout = '2s';"
+
+# and the client side limit, so a slow query does not pin the pool
+# DATABASE_URL="postgresql://app:pw@db.internal:5432/shop?pool_timeout=10&connection_limit=10\"""",
+})
+
+C.append({
+ "name": "Seeding",
+ "lang": "typescript",
+ "body": "A seed script makes a fresh database usable: the reference data the application cannot start without, a few rows to develop against, and a deterministic set that tests can assert on. The mistake is treating it as a one time script, because a seed that only works on an empty database is useless the second time it runs. Write it with upserts keyed on something stable, so running it twice leaves the same state, and wrap the whole thing in a transaction so a failure halfway does not leave a half populated database. Keep the seed in the repository and register it so the tooling can call it, which makes it one command in a fresh checkout and one step in CI. Separate the two purposes: reference data that production also needs is a migration, and sample data for development is a seed, because a production deploy should not insert fake customers. Make the sample data deterministic, with fixed ids or fixed seeds for any randomness, so a test that depends on it does not fail intermittently. The mistake people make is seeding through the HTTP API, which makes the seed slow, dependent on the application running, and unable to set the fields the API does not expose.",
+ "code": """import { PrismaClient, OrderStatus } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+async function main() {
+  // reference data the app cannot start without: upsert, so running twice is safe
+  const regions = ["west", "north", "south"];
+  for (const name of regions) {
+    await prisma.region.upsert({
+      where: { name },
+      update: {},
+      create: { name },
+    });
+  }
+
+  // development fixtures: deterministic, so tests can assert on them
+  const customer = await prisma.customer.upsert({
+    where: { email: "seed@example.com" },
+    update: {},
+    create: { email: "seed@example.com", name: "Seed Customer" },
+  });
+
+  const existing = await prisma.order.count({ where: { customerId: customer.id } });
+  if (existing === 0) {
+    await prisma.order.create({
+      data: {
+        customerId: customer.id,
+        status: OrderStatus.PAID,
+        totalCents: 4200,
+        lines: {
+          create: [
+            { sku: "sku-1", quantity: 2, unitCents: 1500 },
+            { sku: "sku-2", quantity: 1, unitCents: 1200 },
+          ],
+        },
+      },
+    });
+  }
+
+  console.log("seeded regions, one customer and one order");
+}
+
+main()
+  .catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    await prisma.$disconnect();
+  });
+
+// package.json: one command for a fresh checkout
+// {
+//   "prisma": { "seed": "tsx prisma/seed.ts" },
+//   "scripts": { "db:seed": "prisma db seed" }
+// }""",
+})
+
+C.append({
+ "name": "Pagination: cursor, skip and take",
+ "lang": "typescript",
+ "body": "Prisma offers two pagination styles and they have the same trade off as raw SQL. Skip and take maps to OFFSET and LIMIT, so page one is cheap and page five thousand makes the database read and discard a quarter of a million rows, and the cost grows with the page number while the response stays the same size. Cursor pagination takes the unique value of the last row you saw, plus a stable sort that ends with that unique field, and asks for the next page after it, which is a seek rather than a scan. The detail that catches people is skip with a cursor: Prisma's cursor is inclusive, so the common pattern is cursor with skip one to exclude the row the cursor points at, and forgetting that repeats the last row on every page. The sort has to be unique and match the cursor, or rows with the same timestamp get skipped or duplicated. What cursor pagination gives up is random access to an arbitrary page, which is fine for a feed and wrong for a report with page numbers, so some endpoints legitimately keep skip and take. Then the count: a total count on every page is its own expensive query, so return it only when the UI needs it. The mistake people make is paginating by createdAt alone, which is not unique, so two orders placed in the same millisecond make a page that drops one of them.",
+ "code": """import { PrismaClient } from "@prisma/client";
+
+const prisma = new PrismaClient();
+
+// offset pagination: simple, and it gets slower with every page
+export async function pageByOffset(page: number, size = 20) {
+  const [rows, total] = await prisma.$transaction([
+    prisma.order.findMany({
+      orderBy: [{ placedAt: "desc" }, { id: "desc" }],
+      skip: page * size,
+      take: size,
+    }),
+    prisma.order.count(),
+  ]);
+  return { rows, total, page, size };
+}
+
+// cursor pagination: seek past the last row, and skip one to exclude the cursor itself
+export async function pageByCursor(cursorId?: string, size = 20) {
+  const rows = await prisma.order.findMany({
+    orderBy: [{ placedAt: "desc" }, { id: "desc" }],
+    take: size + 1,                       // one extra tells you whether there is a next page
+    ...(cursorId ? { cursor: { id: cursorId }, skip: 1 } : {}),
+  });
+
+  const hasMore = rows.length > size;
+  const page = hasMore ? rows.slice(0, size) : rows;
+  return {
+    rows: page,
+    nextCursor: hasMore ? page[page.length - 1].id : null,
+  };
+}
+
+// a stable tiebreaker is not optional: two rows in the same millisecond need the id
+export async function pageByPlacedAt(cursor?: { placedAt: Date; id: string }, size = 20) {
+  const rows = await prisma.order.findMany({
+    where: cursor
+      ? {
+          OR: [
+            { placedAt: { lt: cursor.placedAt } },
+            { placedAt: cursor.placedAt, id: { lt: cursor.id } },
+          ],
+        }
+      : undefined,
+    orderBy: [{ placedAt: "desc" }, { id: "desc" }],
+    take: size,
+  });
+  const last = rows[rows.length - 1];
+  return { rows, nextCursor: last ? { placedAt: last.placedAt, id: last.id } : null };
+}""",
+})
+
+C.append({
+ "name": "Multi-schema and multi-database",
+ "lang": "prisma",
+ "body": "Two different problems get called multi tenancy and Prisma solves them differently. Multi-schema means several Postgres schemas in one database, each model assigned to one with @@schema, which is the shape for a small number of tenants with hard separation inside one database; it needs the multiSchema feature enabled in the generator, and every model and enum has to say which schema it lives in. Multi-database means a client per database, either several datasource URLs with several generated clients, or one client whose datasourceUrl is overridden at construction, which is the shape for a database per tenant or a read replica. The trade offs are real: a schema per tenant multiplies migrations, since every migration has to be applied to every schema, and a database per tenant multiplies operations, since backups, migrations and monitoring now have N targets. The row level approach, one schema with a tenant_id and a policy, is the cheapest to operate and the easiest to leak from, which is why it needs the database to enforce the filter. Whichever you pick, the tenant must come from the authenticated session and never from a request parameter the client chooses. The mistake people make is starting with a database per tenant for a hundred small customers, then discovering that a migration is a hundred deploys and an analytics query is a hundred connections.",
+ "code": """// multi-schema: several Postgres schemas in one database, model by model
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["multiSchema"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+  schemas  = ["public", "tenant_a", "tenant_b"]
+}
+
+model Customer {
+  id    String @id @default(uuid())
+  email String @unique
+
+  @@schema("public")
+}
+
+model Order {
+  id         String @id @default(uuid())
+  customerId String
+  totalCents Int
+
+  @@schema("tenant_a")
+}
+
+// multi-database: one client per database, or one client with an overridden url
+// import { PrismaClient } from "@prisma/client";
+
+// const tenantClients = new Map<string, PrismaClient>();
+
+// export function clientFor(tenantId: string, url: string): PrismaClient {
+//   const existing = tenantClients.get(tenantId);
+//   if (existing) return existing;
+//   const client = new PrismaClient({ datasources: { db: { url } } });
+//   tenantClients.set(tenantId, client);
+//   return client;
+// }
+
+// the tenant comes from the session, never from a request parameter
+// const tenantId = session.tenantId;
+// const db = clientFor(tenantId, tenantUrls[tenantId]);""",
+})
+
+C.append({
+ "name": "Extensions and middleware",
+ "lang": "typescript",
+ "body": "Prisma's client extension mechanism is how you add behaviour without wrapping every call by hand: a query component intercepts model operations, a result component adds computed fields to what comes back, a model component adds new methods, and a client component adds a property to the client itself. The query component is the one people reach for first, and it is the right place for soft deletes, an audit trail, a tenant filter or a timing metric, because it runs for every matching operation rather than for the ones you remembered. It is also the dangerous one: a filter injected in an extension applies to the operations you registered it for and not to raw queries, so a raw statement bypasses the tenant filter silently. The older middleware API is deprecated in favour of extensions, and mixing the two in one codebase is how a rule ends up applied twice. Keep each extension small and named, compose them explicitly, and test the one that enforces security, because a bug there is a data leak rather than a wrong number. The mistake people make is putting a tenant filter in an extension and assuming it covers every query, when the raw escape hatch and any client created without the extension both skip it.",
+ "code": """import { PrismaClient, Prisma } from "@prisma/client";
+
+const base = new PrismaClient();
+
+// a query component that enforces a soft delete filter on the models it names
+export function withSoftDelete(client: PrismaClient) {
+  return client.$extends({
+    name: "soft-delete",
+    query: {
+      order: {
+        async findMany({ args, query }) {
+          args.where = { ...args.where, deletedAt: null };
+          return query(args);
+        },
+        async findFirst({ args, query }) {
+          args.where = { ...args.where, deletedAt: null };
+          return query(args);
+        },
+      },
+    },
+  });
+}
+
+// a result component: a computed field, not a column
+export function withOrderTotal(client: ReturnType<typeof withSoftDelete>) {
+  return client.$extends({
+    name: "order-total",
+    result: {
+      order: {
+        lineTotal: {
+          needs: { totalCents: true },
+          compute(order) {
+            return (order.totalCents / 100).toFixed(2);
+          },
+        },
+      },
+    },
+  });
+}
+
+// a query component that times every operation it can see
+export function withTiming(client: ReturnType<typeof withOrderTotal>) {
+  return client.$extends({
+    name: "timing",
+    query: {
+      $allModels: {
+        async $allOperations({ model, operation, args, query }) {
+          const started = Date.now();
+          try {
+            return await query(args);
+          } finally {
+            const ms = Date.now() - started;
+            if (ms > 200) {
+              console.warn("slow prisma query", model, operation, ms);
+            }
+          }
+        },
+      },
+    },
+  });
+}
+
+export const db = withTiming(withOrderTotal(withSoftDelete(base)));
+
+async function demo() {
+  const orders = await db.order.findMany({ take: 5 });
+  console.log(orders.length);
+  // a raw query bypasses every extension above: it has to enforce its own filters
+  const raw = await db.$queryRaw<{ n: bigint }[]>`SELECT count(*) AS n FROM orders WHERE deleted_at IS NULL`;
+  console.log(raw[0].n);
+}
+void demo;""",
+})
+
+C.append({
+ "name": "Version upgrades",
+ "lang": "bash",
+ "body": "A Prisma upgrade is three things at once: a new client, a new schema parser and a new migration engine, so it is worth treating as a project rather than a dependency bump. The order that works is: read the upgrade guide for every major version you cross, pin the CLI and the client to the same version because a mismatch produces confusing generation errors, run the migration diff to see whether the new engine would change anything, regenerate the client, then run the test suite against a real database rather than a mock. The changes that break most often are in the generated types, which get stricter, in the defaults for relations and referential actions, and in the engine itself, since newer majors changed the engine transport and introduced a Rust free client option with a different startup profile. Do the upgrade on a branch with a restored copy of production data, because a migration generated by the new engine can differ from one generated by the old one even when the schema did not change. Keep the migration folder untouched during the upgrade, and treat any newly generated migration as something to review rather than commit. The mistake people make is upgrading the client without the CLI, or the other way round, and then debugging the resulting errors as if they were application bugs.",
+ "code": """# one version for the cli, the client and the engine, and a branch to do it on
+npm install prisma@6 @prisma/client@6
+npx prisma -v            # the CLI, the client and the engine versions must agree
+
+# what would the new engine do to the schema, before you touch the migrations
+npx prisma migrate diff \\
+  --from-migrations prisma/migrations \\
+  --to-schema-datamodel prisma/schema.prisma \\
+  --shadow-database-url "$SHADOW_DATABASE_URL" \\
+  --script
+
+# a copy of production, restored, is the only place a migration should be tried first
+pg_restore --clean --no-owner -d shop_upgrade /backups/shop-latest.dump
+DATABASE_URL="postgresql://app:pw@localhost:5432/shop_upgrade" npx prisma migrate deploy
+
+# regenerate, typecheck, and run the suite against the real database
+npx prisma generate
+npx tsc --noEmit
+DATABASE_URL="postgresql://app:pw@localhost:5432/shop_upgrade" npm test
+
+# the schema as the database sees it, which is how you catch drift after an upgrade
+npx prisma db pull --print
+
+# and the lock file, so every environment gets the same versions
+git diff --stat package-lock.json prisma/migrations""",
+})
+
+PAGE["concepts"] = C
+
+PAGE["mistakes"].extend([
+ {
+  "title": "A new PrismaClient per request",
+  "wrong": "The client is constructed inside the request handler or the route module, so every request opens its own pool and the database connection limit is reached under load.",
+  "right": "One client per process, created at module scope, reused across requests, and disconnected on shutdown; on serverless, a pooler in front with a direct URL for migrations.",
+  "why": "A Prisma client owns a connection pool. Creating one per request multiplies connections by concurrency, and the failure looks like random timeouts rather than a connection error.",
+ },
+ {
+  "title": "Cursor pagination without skip one",
+  "wrong": "The next page is fetched with cursor set to the last row's id and no skip, so the row the cursor points at appears again at the top of every page.",
+  "right": "Cursor plus skip one to exclude the cursor row, a sort that ends with the unique field, and one extra row fetched to know whether a next page exists.",
+  "why": "Prisma's cursor is inclusive by design. Without skip one, the boundary row is returned twice and the pagination silently duplicates data.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What does migrate dev do that migrate deploy does not?",
+  "a": "migrate dev compares the schema to the database, writes a new migration file, applies it and regenerates the client, and it may reset the database, so it is a development command. migrate deploy only applies the migrations already in the folder, in order, with no prompts and no generation, which is what a pipeline runs before the new application version starts."},
+ {"q": "Why is include not free?",
+  "a": "Because by default it is a second query for the relation, not a join, so a list of parents with include costs one query per relation level. In a loop that becomes N+1. The fixes are batching the children with an in filter and grouping in memory, using groupBy for counts, or using the relation load strategy that makes Prisma issue a join where the version and database support it."},
+ {"q": "How do you keep a raw query safe?",
+  "a": "Use the tagged template form, where interpolated values become bound parameters, and build dynamic filters with Prisma.sql fragments joined together rather than string concatenation. The unsafe variants exist for queries that cannot be expressed any other way, and they belong behind an allowlist with no user supplied string reaching them."},
+ {"q": "What breaks first in a serverless deployment?",
+  "a": "Connections. Each function instance creates its own client and its own pool, so concurrency multiplies connections until the database refuses them. The fixes are a transaction mode pooler with the matching parameter, a connection limit of one per instance, a direct URL for migrations, and a client created outside the handler so warm instances reuse it."},
+ {"q": "When would you use a schema per tenant and when a database per tenant?",
+  "a": "A schema per tenant when there are few tenants and hard separation inside one database is enough, accepting that every migration runs once per schema. A database per tenant when tenants need their own backups, versions or region, accepting that operations now have N targets. For many small tenants, a shared table with a tenant column and a database enforced filter is usually the right cost."},
+])
+
+INTERVIEW_KINDS.extend(["practical", "practical", "practical", "debugging", "system design"])
