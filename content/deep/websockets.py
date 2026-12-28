@@ -18,7 +18,7 @@ PAGE = {
  },
  "concepts": [
   {"name": "The handshake: HTTP that upgrades",
-   "body": "The connection begins as an ordinary HTTP GET with Connection: Upgrade and Upgrade: websocket, plus a Sec-WebSocket-Key. The server replies 101 with a Sec-WebSocket-Accept derived from that key, which proves it understood the protocol rather than echoing a proxy's response. After the 101, the bytes on the wire are frames. This matters operationally: a WebSocket connection passes through anything that understands HTTP upgrade, needs the same TLS and hostname as the page, and cannot carry custom headers on each message because there are no more messages, only frames.",
+   "body": r"""The connection begins as an ordinary HTTP GET with Connection: Upgrade and Upgrade: websocket, plus a Sec-WebSocket-Key. The server replies 101 with a Sec-WebSocket-Accept derived from that key, which proves it understood the protocol rather than echoing a proxy's response. After the 101, the bytes on the wire are frames. This matters operationally: a WebSocket connection passes through anything that understands HTTP upgrade, needs the same TLS and hostname as the page, and cannot carry custom headers on each message because there are no more messages, only frames. Operationally that means three things: the connection needs the same TLS and hostname as the page, it passes through anything that understands an HTTP upgrade, and it cannot carry a custom header per message because after the 101 there are no more messages, only frames. The mistake people make is trying to add an Authorization header to each frame as if it were a request, which is a sign the protocol needed designing rather than the transport extending.""",
    "code": r'''GET /ws/prices HTTP/1.1
 Host: api.example.com
 Upgrade: websocket
@@ -33,31 +33,53 @@ Connection: Upgrade
 Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=''',
    "lang": "http"},
   {"name": "Frames, not messages: what the wire actually carries",
-   "body": "A WebSocket frame has a fin bit, an opcode, a length and a payload. A message may span several frames, which is what fragmentation is for, and control frames (ping, pong, close) can be interleaved. The protocol gives you no message semantics beyond that: no correlation id, no reply-to, no schema, no error channel. Libraries give you a message callback and it is easy to forget that a large message arrives as fragments, that a ping may arrive in the middle of one, and that a close frame carries a code you should read. Every application protocol on top of WebSockets is something you designed, even when you did not notice designing it.",
-   "code": r'''# the frame header, in one line of the RFC
-# 1 bit fin | 3 bits reserved | 4 bits opcode | 1 mask | 7 bits len | ...
-# opcode 0x1 text, 0x2 binary, 0x8 close, 0x9 ping, 0xA pong, 0x0 continuation
+   "body": r"""A WebSocket frame has a fin bit, an opcode, a length and a payload. A message may span several frames, which is what fragmentation is for, and control frames (ping, pong, close) can be interleaved. The protocol gives you no message semantics beyond that: no correlation id, no reply-to, no schema, no error channel. Libraries give you a message callback and it is easy to forget that a large message arrives as fragments, that a ping may arrive in the middle of one, and that a close frame carries a code you should read. Every application protocol on top of WebSockets is something you designed, even when you did not notice designing it. The practical consequence is that your code owns the reassembly, the ordering of a fragmented message and the meaning of a close code, and a library that hands you a message callback is hiding all three. The mistake people make is assuming one frame is one logical message, which holds until a payload grows past the buffer size and arrives in pieces that the handler parses separately.""",
+   "code": r'''# the frame header: fin(1) rsv(3) opcode(4) mask(1) len(7) [extended len] [mask key] [payload]
+# opcodes: 0x0 continuation, 0x1 text, 0x2 binary, 0x8 close, 0x9 ping, 0xA pong
+import json
 
-# so a message is a message only because your code reassembles it
+
 def on_message(ws, message):
     msg = json.loads(message)
     if msg.get("type") == "subscribe":
         ws.subscriptions.add(msg["channel"])''',
    "lang": "python"},
   {"name": "Server push and the stateful connection",
-   "body": "The reason to use WebSockets is that the server can send without being asked, which means the server holds a mapping from connection to subscriber. That mapping is real state with a lifetime: it exists from the handshake until the close frame or the socket dies, and it must be cleaned up either way. In a request-response service the state is in the database and the server is interchangeable. Here the server knows who is connected to it, and that knowledge is not shared with its peers unless you share it. Most WebSocket incidents come from treating this state as if it were stateless.",
-   "code": r'''class Hub:
-    def __init__(self): self.by_channel: dict[str, set[Conn]] = defaultdict(set)
+   "body": r"""The reason to use WebSockets is that the server can send without being asked, which means the server holds a mapping from connection to subscriber. That mapping is real state with a lifetime: it exists from the handshake until the close frame or the socket dies, and it must be cleaned up either way. In a request-response service the state is in the database and the server is interchangeable. Here the server knows who is connected to it, and that knowledge is not shared with its peers unless you share it. Most WebSocket incidents come from treating this state as if it were stateless. The state has a lifetime that starts at the handshake and ends at the close frame or at the socket dying, and both endings need the same cleanup or the registry leaks connections that no longer exist. The mistake people make is treating the hub as if it were stateless, so a restart loses every subscription and a client that stays connected receives nothing until it reconnects, which looks like a client bug and is a server one.""",
+   "code": r'''from collections import defaultdict
+
+
+class Conn:
+    """One open socket. send() is the only thing the hub needs from it."""
+    def __init__(self, ws):
+        self.ws = ws
+        self.channels = set()
+    async def send(self, payload):
+        await self.ws.send_str(payload)
+
+
+class Hub:
+    def __init__(self):
+        self.by_channel = defaultdict(set)
+
     def join(self, conn, channel):
         self.by_channel[channel].add(conn)
+        conn.channels.add(channel)
+
     def leave(self, conn):
-        for subs in self.by_channel.values(): subs.discard(conn)
-    def publish(self, channel, payload):
+        for channel in conn.channels:
+            self.by_channel[channel].discard(conn)
+        conn.channels.clear()
+
+    async def publish(self, channel, payload):
         for conn in list(self.by_channel[channel]):
-            conn.send(payload)   # a dead conn must be removed here''',
+            try:
+                await conn.send(payload)
+            except ConnectionResetError:
+                self.leave(conn)     # a dead conn is removed where the write fails''',
    "lang": "python"},
   {"name": "Scaling: sticky sessions, fan-out and the broker",
-   "body": "One server holds one set of connections, so a client on server A cannot receive a message produced on server B. The fix is a publish-subscribe layer between the producers and the servers: each server subscribes to a channel and forwards frames to its own connections. Redis pub/sub, NATS, Kafka and Postgres LISTEN/NOTIFY all get used, with different durability. Sticky sessions are the other half: a client that reconnects must land somewhere it can resume, or at least land somewhere that will tell it what it missed. Load balancers need idle timeouts longer than the heartbeat interval, and connection draining on deploy, or every deploy drops every client at once.",
+   "body": r"""One server holds one set of connections, so a client on server A cannot receive a message produced on server B. The fix is a publish-subscribe layer between the producers and the servers: each server subscribes to a channel and forwards frames to its own connections. Redis pub/sub, NATS, Kafka and Postgres LISTEN/NOTIFY all get used, with different durability. Sticky sessions are the other half: a client that reconnects must land somewhere it can resume, or at least land somewhere that will tell it what it missed. Load balancers need idle timeouts longer than the heartbeat interval, and connection draining on deploy, or every deploy drops every client at once. The shape that works is a publish-subscribe layer between the producers and the socket servers, each server forwarding only to its own connections, with a load balancer whose idle timeout is longer than the heartbeat and a drain on deploy. The mistake people make is sticky sessions as the only answer, which keeps one client on one server but does nothing for a message produced on a different one.""",
    "code": r'''# each server forwards broker messages to its own sockets
 async def broker_loop(server_id, broker, hub):
     async for msg in broker.subscribe("prices.*"):
@@ -67,28 +89,37 @@ async def broker_loop(server_id, broker, hub):
 await broker.publish(f"prices.{symbol}", json.dumps(tick))''',
    "lang": "python"},
   {"name": "Reconnection, heartbeats and backoff",
-   "body": "A WebSocket connection will drop: laptops sleep, phones change network, load balancers recycle, deploys restart the server. The client must assume it will drop and reconnect, with exponential backoff and jitter so that a server restart does not bring ten thousand clients back in the same second. The server must notice dead connections, because a socket whose peer vanished looks open until something is written to it; that is what ping and pong are for. And the application must decide what happens to the messages in between: a resumable cursor, a sequence number with a replay, or an explicit refetch on reconnect. Without that decision you get a client that reconnects and silently shows stale data.",
-   "code": r'''# client: backoff with jitter, and a resume point
-let attempt = 0, lastSeq = 0;
+   "body": r"""A WebSocket connection will drop: laptops sleep, phones change network, load balancers recycle, deploys restart the server. The client must assume it will drop and reconnect, with exponential backoff and jitter so that a server restart does not bring ten thousand clients back in the same second. The server must notice dead connections, because a socket whose peer vanished looks open until something is written to it; that is what ping and pong are for. And the application must decide what happens to the messages in between: a resumable cursor, a sequence number with a replay, or an explicit refetch on reconnect. Without that decision you get a client that reconnects and silently shows stale data. The client needs backoff with jitter and a resume point, the server needs a heartbeat that removes sockets that stopped answering, and the application needs a decision about the gap between them. The mistake people make is a fixed reconnect delay, because a server restart then brings every client back in the same second and the reconnect storm takes the new instances down as they come up.""",
+   "code": r'''// client: a heartbeat the app can see, backoff with jitter, and a resume point
+let attempt = 0;
+let lastSeq = 0;
+let beat = null;
+
 function connect() {
-  const ws = new WebSocket(`wss://api.example.com/ws?since=${lastSeq}`);
-  ws.onmessage = e => { const m = JSON.parse(e.data); lastSeq = m.seq; render(m); };
-  ws.onclose = () => {
-    const delay = Math.min(30000, 500 * 2 ** attempt++) * (0.5 + Math.random());
-    setTimeout(connect, delay);
+  const sock = new WebSocket(`wss://api.example.com/ws?since=${lastSeq}`);
+  sock.onopen = () => {
+    attempt = 0;
+    beat = setInterval(() => {
+      if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ type: "ping" }));
+    }, 20000);
   };
-  ws.onopen = () => { attempt = 0; };
+  sock.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.type === "pong") return;          // the app-level heartbeat answer
+    lastSeq = msg.seq;
+    render(msg);
+  };
+  sock.onclose = () => {
+    clearInterval(beat);
+    const ceiling = Math.min(30000, 500 * 2 ** attempt++);
+    setTimeout(connect, ceiling * (0.5 + Math.random()));
+  };
 }
-# server: a heartbeat that removes sockets that stopped answering
-async def heartbeat(conn):
-    while True:
-        await asyncio.sleep(20)
-        if not conn.pong_since_last: await conn.close(code=1001); return
-        conn.pong_since_last = False
-        await conn.ping()''',
-   "lang": "python"},
+
+connect();''',
+   "lang": "js"},
   {"name": "Backpressure and slow consumers",
-   "body": "A socket has a send buffer. When the client cannot read fast enough, the buffer fills, and the server's write either blocks or queues in memory. A fan-out to ten thousand connections where one client is on a train with bad signal is a memory leak with a deadline. The tools are a bounded per-connection queue, a policy for what to drop (oldest tick, or coalesce to the latest value), and a way to slow the producer, which for a market data feed usually means dropping intermediate values rather than buffering them. Closing a hopelessly slow consumer with a specific code is better than an unbounded queue that eventually takes the process down.",
+   "body": r"""A socket has a send buffer. When the client cannot read fast enough, the buffer fills, and the server's write either blocks or queues in memory. A fan-out to ten thousand connections where one client is on a train with bad signal is a memory leak with a deadline. The tools are a bounded per-connection queue, a policy for what to drop (oldest tick, or coalesce to the latest value), and a way to slow the producer, which for a market data feed usually means dropping intermediate values rather than buffering them. Closing a hopelessly slow consumer with a specific code is better than an unbounded queue that eventually takes the process down. The tools are a bounded per-connection queue, a policy for what a slow consumer loses (the oldest tick, or every value except the latest) and a metric that counts the drops, because a queue without a drop counter is a leak with a schedule. The mistake people make is an unbounded queue in the belief that nothing is lost, when the loss just moves to the process's memory and arrives as an out-of-memory kill.""",
    "code": r'''class Conn:
     def __init__(self):
         self.queue = asyncio.Queue(maxsize=64)
@@ -103,7 +134,7 @@ async def heartbeat(conn):
         self.queue.put_nowait(msg)''',
    "lang": "python"},
   {"name": "WebSockets against SSE, long polling and HTTP/2",
-   "body": "The choice is about direction and about infrastructure. Server-Sent Events is a single HTTP response that streams text events: one direction, automatic reconnection with Last-Event-ID built into the browser, and it works through every proxy that does not buffer. Long polling is the fallback that always works and costs a round trip per message. WebSockets are the right answer when the client also sends continuously, and they are the wrong answer when you only need push, because you pay the stateful connection for nothing. HTTP/2 with streaming gives multiplexed server push over one connection without a special protocol, which is often enough for internal tools. A useful rule: if you would otherwise poll, try SSE first; if the client talks back at a high rate, use WebSockets.",
+   "body": r"""The choice is about direction and about infrastructure. Server-Sent Events is a single HTTP response that streams text events: one direction, automatic reconnection with Last-Event-ID built into the browser, and it works through every proxy that does not buffer. Long polling is the fallback that always works and costs a round trip per message. WebSockets are the right answer when the client also sends continuously, and they are the wrong answer when you only need push, because you pay the stateful connection for nothing. HTTP/2 with streaming gives multiplexed server push over one connection without a special protocol, which is often enough for internal tools. A useful rule: if you would otherwise poll, try SSE first; if the client talks back at a high rate, use WebSockets. The rule that settles most cases: if the client only receives, use SSE and keep the stateless server; if the client also sends at a high rate, use a socket and accept the state you now own. The mistake people make is choosing WebSockets for a notification feed, then rebuilding reconnection, resume and fan-out by hand, all of which the browser already does for an event stream.""",
    "code": r'''# SSE: one response, events forever, browser reconnects for you
 @app.get("/events")
 async def events(request: Request):
@@ -113,7 +144,7 @@ async def events(request: Request):
     return StreamingResponse(gen(), media_type="text/event-stream")''',
    "lang": "python"},
   {"name": "Security: origin, auth and per-message authorization",
-   "body": "The browser does not apply the same-origin policy to WebSockets, so any page can open a connection to your endpoint and the server sees no Origin restriction unless it checks. Cookies are sent on the handshake, which makes cross-site WebSocket hijacking possible when the server trusts the cookie alone. Authenticate on the handshake (a ticket in the query string, a cookie plus an Origin check, or a subprotocol token), and then authorize every message, because the connection outlives the token that opened it. A connection that stays open for eight hours with the permissions it had at minute one is a privilege escalation waiting for a role change. Also cap message size, rate limit per connection, and never trust a channel name from the client without checking the subscriber may see it.",
+   "body": r"""The browser does not apply the same-origin policy to WebSockets, so any page can open a connection to your endpoint and the server sees no Origin restriction unless it checks. Cookies are sent on the handshake, which makes cross-site WebSocket hijacking possible when the server trusts the cookie alone. Authenticate on the handshake (a ticket in the query string, a cookie plus an Origin check, or a subprotocol token), and then authorize every message, because the connection outlives the token that opened it. A connection that stays open for eight hours with the permissions it had at minute one is a privilege escalation waiting for a role change. Also cap message size, rate limit per connection, and never trust a channel name from the client without checking the subscriber may see it. That means an Origin allowlist, a short-lived single-use ticket for the handshake, an authorization check on every subscription and every message, a size cap and a rate limit per connection. The mistake people make is treating the cookie that opened the connection as the permission for everything the connection does afterwards, which is exactly the gap a role change or a revocation needs to close.""",
    "code": r'''async def accept(ws, request):
     if request.headers.get("origin") not in ALLOWED_ORIGINS: return await ws.close(1008)
     user = verify_ticket(request.query_params["ticket"])   # short lived, single use
@@ -124,27 +155,259 @@ async def events(request: Request):
         if not can_read(user, msg["channel"]):     # checked per message
             await ws.send(json.dumps({"type": "error", "code": "forbidden"})); continue''',
    "lang": "python"},
- ],
+  {"name": "The message protocol: an envelope with a type and an id",
+   "body": """Once the connection is open, every message is a protocol you designed, whether or not you noticed designing it. The envelope is the decision that saves the project: a type, an id, a reply-to for answers, a payload and a version. A type lets the client dispatch instead of guessing. An id lets the client acknowledge and lets the server drop a duplicate. A reply-to gives you request and response over a socket, which is what you need the first time a feature has to ask a question and wait. Leave it out and that first feature becomes a special case, then a second one, and the client ends up parsing strings. Version the envelope too, because the moment you deploy a new client while an old one is still connected you are running two protocols on one socket.""",
+   "code": r'''// client: one envelope for everything, and a pending map for the answers
+const pending = new Map();
+let nextId = 1;
+const sock = new WebSocket("wss://api.example.com/ws");
+
+function send(type, payload) {
+  const id = String(nextId++);
+  sock.send(JSON.stringify({ v: 1, type, id, payload }));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error("timeout")); }, 5000);
+    pending.set(id, { resolve, timer });
+  });
+}
+
+sock.onmessage = (event) => {
+  const msg = JSON.parse(event.data);
+  if (msg.reply_to && pending.has(msg.reply_to)) {
+    const { resolve, timer } = pending.get(msg.reply_to);
+    clearTimeout(timer);
+    pending.delete(msg.reply_to);
+    resolve(msg.payload);
+  }
+};''',
+   "lang": "js"},
+  {"name": "Ordering, acknowledgement and the delivery you actually get",
+   "body": """While the connection is open, a WebSocket delivers bytes in order on that connection, and after it closes it delivers nothing. There is no acknowledgement, no replay and no exactly-once: if the process dies between reading a message and writing its effect, the message is gone, and if the client resends it you may apply it twice. So the application supplies the guarantees it needs. A sequence number per channel lets a reconnecting client ask for everything after the last message it applied. An ack lets the server release a message it queued. An idempotency key on anything with an effect makes a resend an update rather than a duplicate. The sentence to keep is: the socket gives you ordering, and you build the rest. Ordering also stops at the broker in a fan-out, so the producer assigns the sequence number, not each server.""",
+   "code": r'''import itertools, json
+
+
+class Channel:
+    def __init__(self, name):
+        self.name = name
+        self.counter = itertools.count(1)
+        self.buffer = {}          # seq -> payload, kept until the client acks it
+        self.last_acked = 0
+
+    def publish(self, payload):
+        seq = next(self.counter)
+        self.buffer[seq] = payload
+        return json.dumps({"channel": self.name, "seq": seq, "payload": payload})
+
+    def ack(self, seq):
+        for old in [s for s in self.buffer if s <= seq]:
+            del self.buffer[old]
+        self.last_acked = max(self.last_acked, seq)
+
+    def replay_from(self, seq):
+        return [self.buffer[s] for s in sorted(self.buffer) if s > seq]''',
+   "lang": "python"},
+  {"name": "Deploying: draining, idle timeouts and the load balancer",
+   "body": """A socket lives longer than any timeout written for request-response traffic, so everything in front of it has to be told. An idle timeout shorter than your heartbeat interval closes connections you believe are healthy. A deploy that kills the process drops every client in the same second, and without jitter they all come back in the same second too. That is why you drain: stop accepting new connections, send a close frame with a code that means go away and come back, then let the old instance finish while clients reconnect elsewhere. Check three numbers before the first real deploy: the load balancer idle timeout, the heartbeat interval, which must be shorter, and the drain window, which must be longer than the client's backoff.""",
+   "code": r'''import asyncio, signal
+
+
+async def drain(server, hub, seconds=30):
+    """Stop accepting, tell clients to reconnect, then close what is left."""
+    server.close()                                    # no new handshakes
+    for conn in list(hub.connections):
+        await conn.send('{"type": "reconnect", "reason": "deploy"}')
+        await conn.close(code=1012)                   # 1012 = service restart
+    await asyncio.wait_for(server.wait_closed(), timeout=seconds)
+
+
+async def main():
+    hub = Hub()
+    server = await start_server(hub)
+    loop = asyncio.get_running_loop()
+    stop = loop.create_future()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, stop.set_result, None)
+    await stop
+    await drain(server, hub)''',
+   "lang": "python"},
+  {"name": "Testing a socket, and how to break it on purpose",
+   "body": """A WebSocket feature is stateful and time dependent, so the tests are shaped differently from HTTP ones. Test the protocol handlers as functions with a fake connection, which covers dispatch and validation without a socket. Test the reconnect path by closing the connection from the server side and asserting the client comes back with the right cursor. Test the fan-out with several real connections in one process, which is cheap because a socket to localhost is not a browser. Then break it deliberately: kill the server mid-message, add latency and loss with tc netem, and open a few hundred connections on one instance to see where the descriptors or the memory go. In the browser the network panel shows frames, which is how you tell the server never sent it from the client never handled it.""",
+   "code": r'''import asyncio, json, websockets
+
+
+async def test_resumes_after_drop():
+    base = "ws://127.0.0.1:8000/ws?channel=prices"
+    async with websockets.connect(base) as ws:
+        first = json.loads(await ws.recv())
+        assert first["seq"] == 1
+
+    # the connection is closed here; a reconnecting client asks for what it missed
+    async with websockets.connect(base + "&since=1") as ws:
+        replay = json.loads(await ws.recv())
+        assert replay["seq"] == 2''',
+   "lang": "python"},
+  {"name": "Text, binary and the compression question",
+   "body": """A text frame carries UTF-8 and a binary frame carries bytes, and the choice is about cost, not style. JSON in a text frame is readable in the network panel and pays for it on every message: repeated field names, numbers as strings, no schema. On a feed of ten thousand messages a second that is the difference between a comfortable link and a saturated one, which is why binary encodings show up in market data and games. permessage-deflate compresses at the protocol level and costs CPU per message and memory per connection, so it helps on large repetitive payloads and hurts on small frequent ones. Measure before choosing, and keep JSON for control messages even when the data plane is binary, because the control path is where you want to read the bytes.""",
+   "code": r'''// one tick as 20 bytes instead of a JSON object per message
+const buf = new ArrayBuffer(20);
+const view = new DataView(buf);
+view.setUint32(0, symbolId, true);        // little endian
+view.setFloat64(4, price, true);
+view.setFloat64(12, tsMillis, true);
+sock.send(buf);                           // binary frame, opcode 0x2
+
+sock.binaryType = "arraybuffer";
+sock.onmessage = (event) => {
+  const v = new DataView(event.data);
+  render(v.getUint32(0, true), v.getFloat64(4, true), v.getFloat64(12, true));
+};''',
+   "lang": "js"},
+  {"name": "The client's half: bufferedAmount, close codes and readyState",
+   "body": """The browser API gives the application one backpressure signal, bufferedAmount: how many bytes are queued on a socket that is not draining. Ignore it and a client on a slow link grows that buffer in the tab's memory, which on a phone ends with the tab killed rather than an error. The rest of the client contract is small and worth knowing. readyState is connecting, open, closing or closed. Close codes say why: 1000 normal, 1001 going away, 1006 abnormal with no frame received, 1012 service restart. onclose always fires, including when the handshake failed, and it fires after the socket is already dead, so nothing can be sent from it. The mistake is sending on every render without checking either, which throws in the console and quietly drops the message.""",
+   "code": r'''function sendSafely(sock, payload, limit = 1_000_000) {
+  if (sock.readyState !== WebSocket.OPEN) return false;
+  if (sock.bufferedAmount > limit) return false;     // the link is behind us
+  sock.send(payload);
+  return true;
+}
+
+sock.onclose = (event) => {
+  if (event.code === 1000) return;                   // we closed it on purpose
+  if (event.code === 1006) console.warn("dropped with no close frame");
+  scheduleReconnect(event.code === 1012 ? 0 : 500);   // 1012: the server is restarting
+};''',
+   "lang": "js"},
+  {"name": "Capacity: what one host can hold",
+   "body": """Every connection costs a file descriptor, a socket buffer pair, a TLS record buffer and your own per-connection state, and in most stacks the last one is the largest. So the number to know is not a headline figure, it is memory per connection in your runtime: kilobytes in a compact server, tens of kilobytes with a framework that keeps a task and a queue per connection. The work is then ordinary: raise the descriptor limit for the service rather than for the shell that starts it, size the buffers, run one process per core, and measure with a load tool that opens real connections instead of estimating. A host that dies at eight thousand connections when you planned for fifty thousand usually died from memory per connection, not from CPU.""",
+   "code": r'''# what the process may open, and what it has open now
+ulimit -n
+ls /proc/$(pgrep -f "uvicorn app:app" | head -1)/fd | wc -l
+
+# raise it for the service, not for the shell that happens to start it
+sudo tee /etc/security/limits.d/websockets.conf >/dev/null <<'CONF'
+appuser soft nofile 200000
+appuser hard nofile 200000
+CONF
+
+# open real connections and watch memory per connection
+k6 run --vus 5000 --duration 2m ws_load_test.js
+ps -o rss= -p $(pgrep -f "uvicorn app:app" | head -1)''',
+   "lang": "bash"},
+  {"name": "Presence, rooms and who is actually online",
+   "body": """Presence looks trivial and is not. Online is a guess: a connection exists, but the person may have walked away, and a socket that died without a close frame looks alive until the heartbeat fails. So presence is derived from the connection registry plus a heartbeat with a short expiry, and it is eventually consistent by nature. Two servers can disagree for a few seconds, and no product decision should depend on the exact instant. Rooms are the same registry with a key: a channel, a document, a conversation. Authorize the join and not only the connection, because a client that can name a room will try to join it. Then publish join and leave through the broker, or the other instances never learn that someone arrived.""",
+   "code": r'''import time
+from collections import defaultdict
+
+
+class Presence:
+    def __init__(self, ttl=45):
+        self.ttl = ttl
+        self.rooms = defaultdict(dict)      # room -> user_id -> last_seen
+
+    def join(self, room, user_id):
+        self.rooms[room][user_id] = time.time()
+
+    def touch(self, room, user_id):
+        if user_id in self.rooms[room]:
+            self.rooms[room][user_id] = time.time()
+
+    def leave(self, room, user_id):
+        self.rooms[room].pop(user_id, None)
+
+    def online(self, room):
+        cutoff = time.time() - self.ttl
+        return [u for u, seen in self.rooms[room].items() if seen >= cutoff]''',
+   "lang": "python"},
+ 
+  {"name": "Observability: the numbers a socket server owes you",
+   "body": r"""A socket server has no request log to read, so the metrics are the only account of what happened. The set worth having: open connections by instance, connection churn (opens and closes per minute, with close codes), messages in and out per second, the per-connection queue depth and the drop count, the p95 time from publish to send, and the number of subscriptions per channel. Those answer the questions that actually arrive: is the fleet balanced, is something reconnecting in a loop, is one channel fanning out to everything, and is a slow consumer being dropped rather than buffered.""",
+   "code": r'''import time
+
+
+class Metrics:
+    def __init__(self):
+        self.connections = 0
+        self.opens = 0
+        self.closes = {}
+        self.sent = 0
+        self.dropped = 0
+        self.queue_depth_max = 0
+        self.publish_latency = []          # seconds, publish -> send
+
+    def snapshot(self):
+        latency = sorted(self.publish_latency)[-100:]
+        p95 = latency[int(len(latency) * 0.95)] if latency else 0.0
+        return {
+            "connections": self.connections,
+            "opens": self.opens,
+            "closes_by_code": dict(self.closes),
+            "messages_sent": self.sent,
+            "dropped_slow_consumers": self.dropped,
+            "queue_depth_max": self.queue_depth_max,
+            "publish_to_send_p95_ms": round(p95 * 1000, 1),
+        }
+
+    def on_close(self, code):
+        self.connections -= 1
+        self.closes[code] = self.closes.get(code, 0) + 1
+
+    def on_send(self, published_at):
+        self.sent += 1
+        self.publish_latency.append(time.monotonic() - published_at)
+        if len(self.publish_latency) > 1000:
+            self.publish_latency = self.publish_latency[-500:]''',
+   "lang": "js"},
+  {"name": "QUIC and WebTransport: what replaces the socket next",
+   "body": r"""A WebSocket runs over TCP, so a lost packet stalls every later message until it is retransmitted, which is exactly the wrong behaviour for a price tick or a position update. QUIC moves the transport to userspace over UDP, with streams that are independent of each other and no head-of-line blocking between them, and WebTransport exposes that to the browser: several streams on one connection, plus unreliable datagrams for the messages where the newest value matters more than the lost one. The costs are operational: UDP has to be allowed through every firewall on the path, the tooling and the load balancers are younger, and the fallback to a WebSocket still has to exist. Use it when latency under loss is the product, not because it is newer.""",
+   "code": r'''// browser side: one connection, independent streams, and datagrams for ticks
+const transport = new WebTransport('https://api.example.com:4433/prices');
+await transport.ready;
+
+// a reliable stream for control messages, which must not be lost
+const control = await transport.createBidirectionalStream();
+const writer = control.writable.getWriter();
+await writer.write(new TextEncoder().encode(JSON.stringify({ type: 'subscribe', channel: 'prices' })));
+
+// datagrams for the values where only the latest one matters
+const tickWriter = transport.datagrams.writable.getWriter();
+await tickWriter.write(new TextEncoder().encode(JSON.stringify({ symbol: 'ACME', price: 412.5 })));
+
+transport.closed.then(() => console.log('transport closed, reconnect with backoff'));''',
+   "lang": "js"},],
  "worked": [
   {"title": "Fan out a price feed to forty thousand connections",
    "problem": "A market data dashboard opens a WebSocket per tab. One process holds the sockets and also receives the feed, and as the connection count grew the process started losing sockets during busy periods and holding gigabytes of queued ticks.",
    "steps": [
     {"text": "Separate the two jobs. The feed consumer reads the market feed and publishes to a broker; the WebSocket servers subscribe and fan out to their own sockets. Now a slow server cannot slow the feed.",
-     "code": r'''# consumer: one process, no sockets
-async def consume():
+     "code": r'''import json
+
+# consumer: one process, no sockets. feed and broker are handed in.
+async def consume(feed, broker):
     async for tick in feed:
-        await broker.publish(f"prices.{tick.symbol}", encode(tick))
+        await broker.publish(f"prices.{tick.symbol}", json.dumps(tick.payload))
 
 # server: many processes, each with its own sockets
-async def fanout(hub):
+async def fanout(broker, hub):
     async for msg in broker.subscribe("prices.*"):
-        hub.publish_local(msg.channel, msg.payload)'''},
+        await hub.publish(msg.channel, msg.payload)'''},
     {"text": "Coalesce per connection instead of buffering. A tick that has been superseded is worthless, so keep the latest value per symbol and drop the rest.",
-     "code": r'''class Conn:
-    latest: dict[str, bytes] = {}
+     "code": r'''import asyncio
+
+
+class Conn:
+    """Keeps only the newest payload per symbol, so a slow client cannot queue ticks."""
+    def __init__(self):
+        self.latest = {}
+        self.dirty = asyncio.Event()
+
     def offer(self, symbol, payload):
         self.latest[symbol] = payload        # last writer wins, bounded by symbol count
-        self.dirty.set()'''},
+        self.dirty.set()
+
+    def drain(self):
+        batch, self.latest = self.latest, {}
+        self.dirty.clear()
+        return batch'''},
     {"text": "Add a heartbeat and a load balancer idle timeout longer than it, so dead sockets are reaped by the server and not only by the proxy.",
      "code": r'''# ping every 20s, LB idle timeout 60s, close on two missed pongs'''.replace("# ","# ")},
    ],
@@ -153,21 +416,45 @@ async def fanout(hub):
    "problem": "Clients reconnect after a deploy and rebuild their view from scratch, which is a burst of REST calls on every deploy and a visible gap in the chart. The server already assigns a sequence number to each published message.",
    "steps": [
     {"text": "Keep a short ring buffer per channel, keyed by sequence, long enough to cover a normal deploy. This is not a durable log; it is a resume window.",
-     "code": r'''class Ring:
-    def __init__(self, size=5000): self.buf, self.size = deque(maxlen=size), size
+     "code": r'''from collections import deque
+
+
+class Ring:
+    """The last N messages on a channel, so a reconnect can be replayed."""
+    def __init__(self, size=5000):
+        self.buf = deque(maxlen=size)
+        self.size = size
+
     def since(self, seq):
         return [m for m in self.buf if m.seq > seq]'''},
     {"text": "Accept a since parameter on the handshake, replay what the buffer has, and tell the client explicitly when it has fallen behind so it refetches rather than silently missing data.",
-     "code": r'''async def handshake(ws, since):
+     "code": r'''async def handshake(ws, since, ring):
     gap = ring.since(since)
     if since and (not gap or gap[0].seq != since + 1):
         await ws.send_json({"type": "resync", "reason": "buffer_missed"})
-    for m in gap: await ws.send_json(m)'''},
+        return
+    for m in gap:
+        await ws.send_json({"type": "message", "seq": m.seq, "payload": m.payload})'''},
     {"text": "On the client, treat resync as a normal path: refetch the snapshot, then continue from the new sequence. A reconnect that resumes and a reconnect that resyncs should both be tested.",
-     "code": r'''ws.onmessage = e => {
-  const m = JSON.parse(e.data);
-  if (m.type === "resync") return refetchSnapshot().then(() => lastSeq = snapshotSeq);
-  lastSeq = m.seq; render(m);
+     "code": r'''const state = { lastSeq: 0 };
+
+function render(payload) {
+  document.getElementById("prices").textContent = JSON.stringify(payload);
+}
+
+async function refetchSnapshot() {
+  const res = await fetch("/api/prices/snapshot");
+  return res.json();
+}
+
+sock.onmessage = (event) => {
+  const m = JSON.parse(event.data);
+  if (m.type === "resync") {
+    refetchSnapshot().then((snap) => { state.lastSeq = snap.seq; render(snap.body); });
+    return;
+  }
+  state.lastSeq = m.seq;
+  render(m.payload);
 };'''},
    ],
    "final": "A deploy costs a reconnect and a few hundred replayed frames per client instead of a full snapshot, and the case where the buffer missed is handled visibly instead of producing a quietly wrong chart."},
@@ -241,7 +528,27 @@ user = consume_ticket(ticket)   # 60s TTL, single use, bound to the user'''},
    "a": "Treat the connection as something that will be lost and make the client resilient: exponential backoff with jitter, a resume point, and a visible resync path. Then make the deploy graceful: stop accepting new connections on the old instances, send a close with a code that means going away, let clients reconnect to the new pool, and give the old instances a drain window longer than the backoff. Without jitter, every client returns in the same second and the new pool falls over."},
   {"q": "What does backpressure look like in a WebSocket server, and why is it easy to miss?",
    "a": "The send call returns before the bytes are on the wire, so the buffer grows inside the runtime or the socket, not in your queue, and everything looks fine until memory climbs. You see it as latency for that one client, then as memory growth for the process. The fix is to write through a bounded queue per connection and to watch the drain, so the pressure surfaces in a metric you own rather than in the runtime's buffer. It is easy to miss because the failing client is silent and the server keeps accepting messages for it."},
- ],
+  {"q": "How would you design the message protocol on top of a socket?",
+   "a": "As an envelope: a version, a type, an id, a reply-to for answers, and a payload. The type gives dispatch, the id gives acknowledgement and deduplication, and the reply-to turns a socket into something that can do request and response. I would version it on day one, because a deploy leaves old clients connected, and I would keep one envelope for control and data so there is only one parser to harden."},
+  {"q": "What delivery guarantees does a WebSocket give you, and what do you add?",
+   "a": "Ordering on one connection while it is open, and nothing after it closes. No ack, no replay, no exactly-once. I add a per-channel sequence number assigned by the producer so a reconnecting client can ask for what it missed, an ack so the server can release queued messages, and an idempotency key on anything with a side effect so a resend is an update rather than a duplicate."},
+  {"q": "How do you test a WebSocket feature?",
+   "a": "Three layers. Handlers as plain functions with a fake connection, so the protocol logic is tested without a socket. A reconnect test that closes the connection server side and asserts the client resumes from the right cursor. A fan-out test with several real localhost connections. Then break it on purpose with tc netem for latency and loss, and a few hundred connections to see where memory goes."},
+  {"q": "When would you send binary frames instead of JSON text?",
+   "a": "When the message rate or the payload size makes the overhead of JSON the cost that matters: repeated field names, numbers as strings, parse time on every message. Binary encodings like protobuf or a packed struct cut all three. I would keep JSON for control messages, where being able to read the bytes in the network panel is worth more than the bytes saved, and measure both before switching the data plane."},
+  {"q": "What does bufferedAmount tell you, and what do you do with it?",
+   "a": "It is the bytes queued on the socket that the peer has not drained yet, which is the only backpressure signal the browser gives you. I check it before sending: if it is over a threshold I drop the update, coalesce it into the next one, or slow the producer, rather than queue it in the tab. On a phone the alternative is a killed tab with no error, which is much harder to diagnose than a dropped frame."},
+  {"q": "How many connections can one host hold, and what limits it?",
+   "a": "Memory per connection in my stack, and the file descriptor limit. Descriptors and buffers are small; a framework that keeps a task and a queue per connection is where tens of kilobytes each come from. So I raise the descriptor limit for the service, keep the per-connection state small, run one process per core, and measure with a load tool that opens real connections rather than estimating from a benchmark."},
+  {"q": "How do you implement presence, and why is it approximate?",
+   "a": "A registry of room to user with a last-seen time, updated by the heartbeat, and a short expiry so a connection that died without a close frame disappears on its own. It is approximate because two instances can disagree for a few seconds and a person who is connected may not be looking. Join and leave go through the broker so every instance knows, and the UI says last seen rather than claiming certainty."},
+  {"q": "A client reports that messages stop arriving but the connection still shows as open. What do you look at?",
+   "a": "Whether the connection is really alive or half open: if the heartbeat interval is longer than a proxy's idle timeout, the path closed it and neither side noticed. Then whether the client stopped draining, which shows as a growing bufferedAmount. Then whether the client is still subscribed, since a reconnect without resubscribing leaves an open socket receiving nothing."},
+ 
+  {"q": "What do you monitor on a WebSocket service?",
+   "a": r"""Open connections by instance, connection churn with close codes, messages in and out per second, per-connection queue depth and the drop count, publish-to-send p95, and subscriptions per channel. Those answer whether the fleet is balanced, whether something is reconnecting in a loop, whether one channel is fanning out to everything, and whether slow consumers are being dropped rather than buffered."""},
+  {"q": "What does WebTransport give you that a WebSocket does not?",
+   "a": r"""Independent streams over QUIC, so a lost packet does not stall every later message, and unreliable datagrams for updates where the newest value matters more than the lost one. The costs are operational: UDP has to be allowed on the path, the load balancers and tooling are younger, and a WebSocket fallback still has to exist. I would use it when latency under loss is the product."""},],
  "practice": [
   {"task": "Take one polling endpoint in a service you own and replace it with SSE, then measure what the change removed: requests per minute, reconnection code, and server state.",
    "good": "The client gets updates with fewer requests and no new connection-management code, because the browser handles reconnection and the last event id. If the change needed a fan-out layer, the endpoint was not one-way and WebSockets were the right tool."},
@@ -356,7 +663,7 @@ assert recv(b, timeout=2)["symbol"] == "AAPL"'''},
    "done": ["A documented connection ceiling per instance with the workload shape", "The first bottleneck named: descriptors, memory or fan-out CPU", "An alert threshold below the ceiling"],
    "learn": "WebSocket capacity is not a single number. It depends on message rate, queue policy and how many slow consumers you tolerate, so the number is only useful with the shape attached."},
  ]
-INTERVIEW_KINDS = ["fundamentals", "fundamentals", "system design", "practical", "debugging", "practical", "system design", "practical", "system design", "debugging"]
+INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'system design', 'fundamentals', 'fundamentals', 'system design', 'fundamentals', 'practical', 'system design', 'debugging', 'system design', 'fundamentals', 'practical', 'practical', 'practical', 'practical', 'system design', 'debugging', 'practical', 'fundamentals']
 
 DIAGRAMS = {"concept": {
   "The handshake: HTTP that upgrades": {
@@ -404,3 +711,13 @@ VIDEOS = {
   "WebSockets against SSE, long polling and HTTP/2": {"id": "ASF6snvxZUE", "title": "WebSockets vs SSE vs long polling", "channel": "Code with Lucian", "length": "11:34", "views": "5,284", "why": "The comparison is the point: direction of traffic, reconnection, and what each one costs in server state. Small channel, clear tradeoff table."},
   "Security: origin, auth and per-message authorization": {"id": "T776x_LkuSE", "title": "WebSocket security: authentication and authorization", "channel": "Arpan Pathak", "length": "15:56", "views": "2,822", "why": "Covers cross-site WebSocket hijacking and why the handshake cookie is not enough, which is the failure that shows up in real audits. Small channel."},
 }
+
+
+# What kind of question each interview item is, in order, so this page does not
+# depend on the shared kinds file for its own questions.
+KINDS = [
+ "fundamentals", "fundamentals", "system design", "fundamentals", "fundamentals",
+ "system design", "fundamentals", "practical", "system design", "debugging",
+ "system design", "fundamentals", "practical", "practical", "practical",
+ "practical", "system design", "debugging",
+]
