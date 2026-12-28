@@ -17,7 +17,7 @@ PAGE = {
  },
  'concepts': [
   {'name': 'CIDR blocks and subnets: the arithmetic that has to be right',
-   'body': 'A VPC has a CIDR block, for example 10.0.0.0/16, which is 65,536 addresses. Each subnet takes a slice of it, and the slice cannot overlap another subnet or another connected network. AWS reserves five addresses in every subnet, so a /28 gives eleven usable addresses rather than sixteen. A subnet belongs to exactly one availability zone, which is why a resilient design has at least two subnets per tier. The arithmetic is unglamorous and it is the thing people get wrong, because an overlap with an on-premises range is discovered months later when a VPN is set up.',
+   'body': r"""A VPC has a CIDR block, for example 10.0.0.0/16, which is 65,536 addresses. Each subnet takes a slice of it, and the slice cannot overlap another subnet or another connected network. AWS reserves five addresses in every subnet, so a /28 gives eleven usable addresses rather than sixteen. A subnet belongs to exactly one availability zone, which is why a resilient design has at least two subnets per tier. The arithmetic is unglamorous and it is the thing people get wrong, because an overlap with an on-premises range is discovered months later when a VPN is set up. The habit that prevents the painful version is a one-page range plan before the first subnet: the VPC range, one row per subnet per zone, and the on-premises and partner ranges written next to it, because the overlap that hurts is the one with a network you do not own. The mistake people make is sizing for today, since a VPC cannot be resized and the secondary CIDR that fixes it has to be planned for before the cluster is built on top of the first range.""",
    'lang': 'bash',
    'code': """# Plan the ranges before creating anything, and check them for overlap
 # 10.0.0.0/16   VPC
@@ -32,7 +32,7 @@ aws ec2 create-subnet --vpc-id vpc-0a1b2c3d --cidr-block 10.0.1.0/24 \\
 # An overlap is not rejected at creation: it breaks later, at the VPN
 aws ec2 describe-vpcs --query 'Vpcs[].[VpcId,CidrBlock]' --output table"""},
   {'name': 'Route tables, the internet gateway and NAT',
-   'body': 'A route table is a list of destination prefixes with a target. A subnet is public when its route table sends 0.0.0.0/0 to an internet gateway, and private when it sends 0.0.0.0/0 to a NAT gateway or has no default route at all. The internet gateway is a VPC-level object; the NAT gateway lives in a public subnet and is what lets private instances make outbound connections without accepting inbound ones. The most common mistake is a private subnet whose route table points at a NAT gateway that sits in a subnet with no route to the internet, which produces a timeout that looks like a firewall.',
+   'body': r"""A route table is a list of destination prefixes with a target. A subnet is public when its route table sends 0.0.0.0/0 to an internet gateway, and private when it sends 0.0.0.0/0 to a NAT gateway or has no default route at all. The internet gateway is a VPC-level object; the NAT gateway lives in a public subnet and is what lets private instances make outbound connections without accepting inbound ones. The most common mistake is a private subnet whose route table points at a NAT gateway that sits in a subnet with no route to the internet, which produces a timeout that looks like a firewall. Read the table first, in other words, before you change a security group, because a timeout with no rejection is usually a missing route rather than a blocked port. The mistake people make is assuming that creating a NAT gateway makes a subnet private-capable, when the subnet's own route table still has to point at it, and that a NAT gateway in a subnet with no route to the internet is silently useless.""",
    'lang': 'bash',
    'code': """# A private subnet's default route goes to the NAT gateway, not the IGW
 aws ec2 create-route --route-table-id rtb-0priv --destination-cidr-block 0.0.0.0/0 \\
@@ -46,7 +46,7 @@ aws ec2 create-route --route-table-id rtb-0pub --destination-cidr-block 0.0.0.0/
 aws ec2 describe-route-tables --route-table-ids rtb-0priv \\
   --query 'RouteTables[].Routes[].[DestinationCidrBlock,GatewayId,NatGatewayId,State]' --output table"""},
   {'name': 'Security groups and network ACLs: two different questions',
-   'body': 'A security group is attached to a resource and is stateful: if you allow the request in, the response goes out without a rule. A network ACL is attached to a subnet and is stateless: you need an inbound rule and an outbound rule for the reply, including the ephemeral port range. Security groups are the tool you use daily, because they can reference another security group, which lets you say "the app tier may reach the database" without naming addresses. A network ACL is a coarse boundary for a whole subnet, and the usual production incident is a NACL that blocks the return traffic on ports 1024-65535.',
+   'body': r"""A security group is attached to a resource and is stateful: if you allow the request in, the response goes out without a rule. A network ACL is attached to a subnet and is stateless: you need an inbound rule and an outbound rule for the reply, including the ephemeral port range. Security groups are the tool you use daily, because they can reference another security group, which lets you say "the app tier may reach the database" without naming addresses. A network ACL is a coarse boundary for a whole subnet, and the usual production incident is a NACL that blocks the return traffic on ports 1024-65535. The design that makes the question answerable is a chain of group references, load balancer to application to database, so who can reach the database is one rule rather than a list of addresses that drifts. The mistake people make is adding a NACL for compliance and testing only the request, so the reply on the ephemeral ports is dropped and the symptom is a connection that hangs after the handshake rather than one that fails.""",
    'lang': 'bash',
    'code': """# Allow the load balancer's group to reach the app, by group reference
 aws ec2 authorize-security-group-ingress --group-id sg-0app \\
@@ -56,7 +56,7 @@ aws ec2 authorize-security-group-ingress --group-id sg-0app \\
 aws ec2 create-network-acl-entry --network-acl-id acl-0a1b2c3d --rule-number 200 \\
   --protocol tcp --rule-action allow --cidr-block 10.0.0.0/16 --port-range From=1024,To=65535 --egress"""},
   {'name': 'VPC peering, Transit Gateway and private connectivity',
-   'body': 'Two VPCs talk over a peering connection, which is a point-to-point link that does not route transitively: if A peers with B and B peers with C, A cannot reach C. That property is why peering works for a handful of VPCs and stops working at twenty. A Transit Gateway is a hub that routes between many VPCs and on-premises networks through one attachment each, at the cost of another object to operate. Direct Connect and Site-to-Site VPN bring an on-premises network in, and both need non-overlapping ranges and a route table entry to be reachable. The choice is a graph problem: count the connections you will need in two years.',
+   'body': r"""Two VPCs talk over a peering connection, which is a point-to-point link that does not route transitively: if A peers with B and B peers with C, A cannot reach C. That property is why peering works for a handful of VPCs and stops working at twenty. A Transit Gateway is a hub that routes between many VPCs and on-premises networks through one attachment each, at the cost of another object to operate. Direct Connect and Site-to-Site VPN bring an on-premises network in, and both need non-overlapping ranges and a route table entry to be reachable. The choice is a graph problem: count the connections you will need in two years. The decision is a graph question, so draw the graph: how many VPCs will need to talk in two years, and does each pair need its own link. The mistake people make is adding peering connections one at a time until the mesh is unmanageable, then discovering that a shared VPC in the middle does not forward traffic and that the migration to a Transit Gateway is a change to every route table at once.""",
    'lang': 'bash',
    'code': """# A peering connection needs an accepter, then routes on BOTH sides
 aws ec2 create-vpc-peering-connection --vpc-id vpc-0aaa --peer-vpc-id vpc-0bbb
@@ -69,7 +69,7 @@ aws ec2 create-route --route-table-id rtb-0aaa --destination-cidr-block 10.1.0.0
 aws ec2 create-transit-gateway-vpc-attachment --transit-gateway-id tgw-0a1b2c3d --vpc-id vpc-0aaa \\
   --subnet-ids subnet-0aaa subnet-0bbb"""},
   {'name': 'VPC endpoints: keeping traffic off the internet',
-   'body': 'By default, an instance in a private subnet that calls S3 goes out through the NAT gateway to the public S3 endpoint. A gateway endpoint puts a route for the service prefix into the route table, so the traffic stays inside the AWS network and the NAT gateway is not billed for it. An interface endpoint puts an elastic network interface in your subnet for services that do not support gateway endpoints, and it costs per hour and per gigabyte. Endpoint policies narrow what the endpoint can reach, which is the part teams skip: an endpoint that allows every bucket has moved the problem rather than solved it.',
+   'body': r"""By default, an instance in a private subnet that calls S3 goes out through the NAT gateway to the public S3 endpoint. A gateway endpoint puts a route for the service prefix into the route table, so the traffic stays inside the AWS network and the NAT gateway is not billed for it. An interface endpoint puts an elastic network interface in your subnet for services that do not support gateway endpoints, and it costs per hour and per gigabyte. Endpoint policies narrow what the endpoint can reach, which is the part teams skip: an endpoint that allows every bucket has moved the problem rather than solved it. The pattern that pays for itself is a gateway endpoint for S3 and DynamoDB with a policy limited to the buckets the account owns, which removes most NAT traffic in a typical workload. The mistake people make is creating the endpoint and leaving the policy open to every resource, which moves the traffic inside the network without narrowing who can reach what, and then wondering why the security review still fails.""",
    'lang': 'bash',
    'code': """# A gateway endpoint for S3, with a policy that limits it to one bucket
 aws ec2 create-vpc-endpoint --vpc-id vpc-0a1b2c3d --service-name com.amazonaws.ap-south-1.s3 \\
@@ -79,7 +79,7 @@ aws ec2 create-vpc-endpoint --vpc-id vpc-0a1b2c3d --service-name com.amazonaws.a
 aws ec2 describe-route-tables --route-table-ids rtb-0priv \\
   --query 'RouteTables[].Routes[].[DestinationPrefixListId,GatewayId]' --output table"""},
   {'name': 'DNS inside a VPC: resolver, private zones and the flags',
-   'body': 'Every VPC has a resolver at the base of its range plus two, and two attributes decide whether DNS works at all: enableDnsSupport and enableDnsHostnames. Turn the first off and nothing resolves; turn the second off and instances get no DNS name, which breaks endpoints that return hostnames. A private hosted zone answers names only for the VPCs associated with it, which is how internal service names stay internal. The failure that costs the most time is an interface endpoint whose private DNS is enabled, so the public name now resolves to a private address, and a security group that does not allow it.',
+   'body': r"""Every VPC has a resolver at the base of its range plus two, and two attributes decide whether DNS works at all: enableDnsSupport and enableDnsHostnames. Turn the first off and nothing resolves; turn the second off and instances get no DNS name, which breaks endpoints that return hostnames. A private hosted zone answers names only for the VPCs associated with it, which is how internal service names stay internal. The failure that costs the most time is an interface endpoint whose private DNS is enabled, so the public name now resolves to a private address, and a security group that does not allow it. The order to check is fixed: the two VPC attributes, then the private hosted zone association, then whether an interface endpoint has taken over the public name. The mistake people make is debugging the application when the resolver is answering from a public zone, or enabling private DNS on an endpoint without allowing the endpoint's address in the security group, so the name resolves to something the client is not permitted to reach.""",
    'lang': 'bash',
    'code': """# Both attributes have to be on, or name resolution fails in ways that look like apps
 aws ec2 modify-vpc-attribute --vpc-id vpc-0a1b2c3d --enable-dns-support
@@ -88,7 +88,7 @@ aws ec2 modify-vpc-attribute --vpc-id vpc-0a1b2c3d --enable-dns-hostnames
 # An interface endpoint with private DNS takes over the service's public name
 aws ec2 describe-vpc-endpoints --query 'VpcEndpoints[].{svc:ServiceName,dns:PrivateDnsEnabled}' --output table"""},
   {'name': 'Flow logs and Reachability Analyzer: proving the path',
-   'body': 'VPC flow logs record accepted and rejected traffic per network interface, with source, destination, ports and the action. They are the only way to answer whether a packet arrived, as opposed to whether the application saw it, and the field that matters most in practice is the action: REJECT tells you a security group or ACL dropped it, and no record at all tells you the packet never got that far. Reachability Analyzer takes a source and a destination and evaluates the route tables, security groups and ACLs to tell you whether a path exists and which component blocks it, which is faster than changing things to see what happens.',
+   'body': r"""VPC flow logs record accepted and rejected traffic per network interface, with source, destination, ports and the action. They are the only way to answer whether a packet arrived, as opposed to whether the application saw it, and the field that matters most in practice is the action: REJECT tells you a security group or ACL dropped it, and no record at all tells you the packet never got that far. Reachability Analyzer takes a source and a destination and evaluates the route tables, security groups and ACLs to tell you whether a path exists and which component blocks it, which is faster than changing things to see what happens. The discipline is to answer was it rejected or did it never arrive before changing anything, because those two answers lead to different tables. The mistake people make is enabling flow logs after the incident and reading them as a complete record, when they only cover the interfaces and the window they were configured for, and they do not show what the application did with a packet that did arrive.""",
    'lang': 'bash',
    'code': """# Flow logs to CloudWatch, with the fields worth querying
 aws ec2 create-flow-logs --resource-type VPC --resource-ids vpc-0a1b2c3d \\
@@ -98,7 +98,7 @@ aws ec2 create-flow-logs --resource-type VPC --resource-ids vpc-0a1b2c3d \\
 # Was it rejected, or did it never arrive? Filter by the interface and the port
 # fields: 2=srcaddr 3=dstaddr 4=srcport 5=dstport 6=protocol 7=packets 12=action"""},
   {'name': 'Designing a two-tier VPC and knowing where the load balancer sits',
-   'body': 'The shape that survives contact with production: two or more availability zones, a public subnet per zone holding the load balancer and the NAT gateway, a private subnet per zone holding the application, and a private subnet per zone for the database with no route out at all. The load balancer is the only thing with a public address, the application accepts traffic only from the load balancer security group, and the database accepts traffic only from the application security group. That single chain of group references is what makes the design auditable: to answer who can reach the database, you read one rule.',
+   'body': r"""The shape that survives contact with production: two or more availability zones, a public subnet per zone holding the load balancer and the NAT gateway, a private subnet per zone holding the application, and a private subnet per zone for the database with no route out at all. The load balancer is the only thing with a public address, the application accepts traffic only from the load balancer security group, and the database accepts traffic only from the application security group. That single chain of group references is what makes the design auditable: to answer who can reach the database, you read one rule. The property worth stating out loud is that each tier accepts traffic from exactly one source, so an audit is a walk down a chain rather than an inventory of addresses. The mistake people make is putting the load balancer and the application in the same subnet because it is simpler, which removes the boundary the design existed for and lets an application instance be reached directly from the internet path.""",
    'lang': 'bash',
    'code': """# The chain, expressed as group references rather than addresses
 # internet -> sg-alb (443 from 0.0.0.0/0)
@@ -108,7 +108,116 @@ aws ec2 create-flow-logs --resource-type VPC --resource-ids vpc-0a1b2c3d \\
 aws ec2 describe-security-groups --group-ids sg-0db \\
   --query 'SecurityGroups[].IpPermissions[].UserIdGroupPairs[].GroupId' --output text
 # one group id: the application. That is the whole answer."""},
- ],
+  {'name': 'Longest prefix wins: how a packet picks a route',
+   'body': 'A route table is not a list of alternatives, it is a set of prefixes and the most specific one wins. The local route for the VPC range is always present and cannot be deleted, so traffic between two subnets in the same VPC never touches a gateway. Longest prefix match explains the surprises: a route for 10.1.0.0/16 over a peering connection loses to a route for 10.1.5.0/24 over a NAT gateway, and a route propagated from a VPN can quietly beat the default route for exactly the range you care about. When two routes carry the same prefix, one static and one propagated, the static one wins. The mistake is adding a broad route and assuming it will be the one used.',
+   'lang': 'bash',
+   'code': r'''# read the table with the prefix length in view, because the longest match wins
+aws ec2 describe-route-tables --route-table-ids rtb-0priv --output json \
+  | jq -r '.RouteTables[].Routes[] | [(.DestinationCidrBlock // .DestinationIpv6CidrBlock),
+      (.GatewayId // .NatGatewayId // .VpcPeeringConnectionId // .TransitGatewayId // "local"),
+      .Origin, .State] | @tsv' \
+  | sort -t/ -k2 -n
+
+# the local route is always there and cannot be removed:
+# 10.0.0.0/16   local   CreateRouteTable   active'''},
+  {'name': 'Address space: where the addresses actually run out',
+   'body': 'Addresses run out in the subnets people forget. A /24 in a subnet that runs EKS with the default VPC CNI gives roughly 250 pod addresses minus overhead, because pods take addresses from the subnet, so a cluster that is comfortable at twenty nodes fails to schedule at sixty. AWS reserves five addresses in every subnet, and load balancer nodes, endpoint interfaces and NAT gateways each take one. Plan the VPC as a /16 or larger, keep one subnet per tier per zone, and leave half the range empty for a second cluster or a second environment. A VPC cannot be resized, but a secondary CIDR can be associated, which is the escape hatch worth knowing before you need it.',
+   'lang': 'bash',
+   'code': r'''# what is actually free, per subnet, right now
+aws ec2 describe-subnets --filters Name=vpc-id,Values=vpc-0a1b2c3d \
+  --query 'Subnets[].[CidrBlock,AvailabilityZone,AvailableIpAddressCount]' --output table
+
+# growing a VPC without rebuilding it: a secondary CIDR block
+aws ec2 associate-vpc-cidr-block --vpc-id vpc-0a1b2c3d --cidr-block 100.64.0.0/16'''},
+  {'name': 'IPv6: dual stack and the egress-only gateway',
+   'body': 'An IPv6 VPC is dual stack: subnets get an IPv6 range and resources can hold a global unicast address, which is public by definition, so there is no NAT for it. Outbound-only IPv6 goes through an egress-only internet gateway, which is stateful like a NAT gateway and refuses unsolicited inbound connections. The consequence people miss is that a security group rule for 0.0.0.0/0 says nothing about ::/0, so an instance can be reachable over IPv6 while the IPv4 rule looks tight, or unreachable over IPv6 while IPv4 works. If you enable IPv6, every rule, target group and allowlist needs both families, and the audit has to ask for both.',
+   'lang': 'bash',
+   'code': r'''# give the VPC an IPv6 range and each subnet a /64
+aws ec2 associate-vpc-cidr-block --vpc-id vpc-0a1b2c3d --amazon-provided-ipv6-cidr-block
+aws ec2 associate-subnet-cidr-block --subnet-id subnet-0priv \
+  --ipv6-cidr-block 2600:1f18:1a2b:3c00::/64
+
+# outbound IPv6 without inbound: an egress-only internet gateway
+aws ec2 create-egress-only-internet-gateway --vpc-id vpc-0a1b2c3d
+aws ec2 create-route --route-table-id rtb-0priv --destination-ipv6-cidr-block ::/0 \
+  --egress-only-internet-gateway-id eigw-0a1b2c3d
+
+# the IPv4 rule does not cover IPv6: the same path needs its IPv6 side
+aws ec2 authorize-security-group-ingress --group-id sg-0app \
+  --ip-permissions 'IpProtocol=tcp,FromPort=8080,ToPort=8080,Ipv6Ranges=[{CidrIpv6=2600:1f18:1a2b:3c00::/64}]'
+'''},
+  {'name': 'Shell access without a bastion: Session Manager',
+   'body': 'A bastion host is a public subnet, an open port, a key pair and an audit problem. Session Manager replaces it: the instance runs an agent, an IAM policy grants ssm:StartSession, and the connection is made outbound from the instance to the service, so there is no inbound port at all. Port forwarding over the same session reaches a private database without a public address. Three things break it: a private subnet with no route to the SSM endpoints and no interface endpoints for ssm, ssmmessages and ec2messages; an instance profile missing the managed policy; and an AMI with no agent installed.',
+   'lang': 'bash',
+   'code': r'''# no inbound port: the instance dials out and you connect through the service
+aws ssm start-session --target i-0a1b2c3d4e5f
+
+# a private database, reached through that instance, still with no public address
+aws ssm start-session --target i-0a1b2c3d4e5f \
+  --document-name AWS-StartPortForwardingSessionToRemoteHost \
+  --parameters '{"host":["db.internal"],"portNumber":["5432"],"localPortNumber":["5432"]}'
+
+# what a private subnet needs for the agent to work at all
+aws ec2 describe-vpc-endpoints --filters Name=vpc-id,Values=vpc-0a1b2c3d \
+  --query 'VpcEndpoints[?contains(ServiceName, `ssm`)].ServiceName' --output text'''},
+  {'name': 'What the network costs, and in which direction',
+   'body': 'VPC networking is billed per gigabyte in places people never look: NAT gateway data processing, cross availability zone traffic between instances and between an endpoint and a subnet in another zone, interface endpoints per hour and per gigabyte, and inter region peering. Traffic inside one zone is free, which is why a chatty service and its database belong in the same zone when the design allows it, and why a nightly job that pulls a terabyte across zones is a line item rather than a rounding error. The ordering that fixes most bills: put the chatty pair in one zone, use a gateway endpoint for S3 and DynamoDB, and watch the NAT byte metric monthly.',
+   'lang': 'bash',
+   'code': r'''# the metric that explains most NAT gateway bills
+START=$(date -u -d '28 days ago' +%Y-%m-%dT00:00:00Z)
+END=$(date -u +%Y-%m-%dT00:00:00Z)
+aws cloudwatch get-metric-statistics --namespace AWS/NATGateway \
+  --metric-name BytesOutToDestination --dimensions Name=NatGatewayId,Value=nat-0a1b2c3d \
+  --start-time "$START" --end-time "$END" --period 86400 --statistics Sum \
+  --query 'sort_by(Datapoints,&Timestamp)[].[Timestamp,Sum]' --output table'''},
+  {'name': 'Many accounts: shared subnets and centralised egress',
+   'body': 'Once an organisation has twenty accounts, twenty NAT gateways is twenty bills and twenty places where traffic can leave. The pattern is a network account that owns the VPC and shares subnets into the workload accounts with AWS RAM, plus one egress path that all outbound traffic is routed through, often with an inspection layer in the middle. The trade is blast radius against coupling: one egress path is one thing to secure and one thing to break, and the accounts using it can neither see nor change it. The honest answer in an interview includes that failure mode, because when central egress is down, every account is down with it.',
+   'lang': 'bash',
+   'code': r'''# the network account shares a subnet into a workload account
+aws ram create-resource-share --name prod-private-subnets \
+  --resource-arns arn:aws:ec2:ap-south-1:111122223333:subnet/subnet-0priv
+
+# the workload account accepts the invitation, then launches into that subnet
+aws ram get-resource-share-invitations \
+  --query 'resourceShareInvitations[].resourceShareInvitationArn' --output text
+aws ec2 create-network-interface --subnet-id subnet-0priv --groups sg-0app'''},
+  {'name': 'PrivateLink: exposing one service instead of a network',
+   'body': 'Peering joins two networks and hands each side the other routes. PrivateLink exposes one service. The provider puts a Network Load Balancer in front of it and creates an endpoint service, the consumer creates an interface endpoint in their own subnets, and traffic arrives as if the service were local. Three properties follow: the consumer address space never has to avoid yours, the provider never sees the consumer network, and access is granted per endpoint service, which is what makes it the right tool for a SaaS or for one shared internal API across accounts. The cost is hourly per endpoint per zone, so it suits a few services rather than a whole network.',
+   'lang': 'bash',
+   'code': r'''# provider: an NLB in front of the service, then an endpoint service
+aws elbv2 create-load-balancer --name orders-nlb --type network \
+  --subnets subnet-0priv subnet-0privb
+aws ec2 create-vpc-endpoint-service-configuration \
+  --network-load-balancer-arns arn:aws:elasticloadbalancing:ap-south-1:111122223333:loadbalancer/net/orders-nlb/abc123 \
+  --no-acceptance-required
+
+# consumer: an interface endpoint in their own subnets
+aws ec2 create-vpc-endpoint --vpc-id vpc-0consumer --vpc-endpoint-type Interface \
+  --service-name com.amazonaws.vpce.ap-south-1.vpce-svc-0a1b2c3d \
+  --subnet-ids subnet-0consumer subnet-0consumerb'''},
+  {'name': 'The load balancer type decides the subnet',
+   'body': 'The load balancer choice changes the network more than it changes the application. An Application Load Balancer is layer 7, needs two subnets in different zones, and takes an address in each; internet facing puts it in public subnets, internal keeps a private API private. A Network Load Balancer is layer 4, can hold a static elastic IP per zone, and is what PrivateLink and fixed-IP allowlists require. A Gateway Load Balancer puts appliances in the path. All of them scale by adding nodes in the subnets you name, which is why an ALB in a /28 runs out of addresses before it runs out of capacity.',
+   'lang': 'bash',
+   'code': r'''# an internet facing ALB: two public subnets, two zones
+aws elbv2 create-load-balancer --name web --type application --scheme internet-facing \
+  --subnets subnet-0pub subnet-0pubb --security-groups sg-0alb
+
+# an internal ALB: same shape, no public address at all
+aws elbv2 create-load-balancer --name api-internal --type application --scheme internal \
+  --subnets subnet-0priv subnet-0privb --security-groups sg-0alb'''},
+ 
+  {"name": "Network segmentation: the flat VPC you inherited",
+   "body": r"""Most inherited VPCs are flat: one subnet, everything in it, and a security group that allows the range because that was the only way to make it work. Segmentation is the work of putting boundaries where the blast radius is, in this order: the database in its own subnet with no route out, the application in its own subnet reachable only from the load balancer, and anything that inspects traffic, such as a firewall appliance, in its own subnet so the path is explicit rather than implied. The migration is incremental, one tier at a time, with the old path kept until the new one is proven, because a flat network that is switched off in one change is an outage with a security justification.""",
+   "code": r'''# the check that tells you how flat a VPC really is
+aws ec2 describe-instances --filters Name=vpc-id,Values=vpc-0a1b2c3d \
+  --query 'Reservations[].Instances[].[InstanceId,SubnetId,Tags[?Key==`Name`]|[0].Value]' \
+  --output table
+
+# then one tier at a time: the database moves to a subnet with no default route
+aws ec2 describe-route-tables --filters Name=association.subnet-id,Values=subnet-0db \
+  --query 'RouteTables[].Routes[].[DestinationCidrBlock,GatewayId,NatGatewayId]' --output table
+# a database subnet should show only the local route''',
+   "lang": "js"},],
  'worked': [
   {'title': 'The instance that could not install its packages',
    'problem': 'A service moves to a private subnet and the deploy fails. The health check times out, and the instance log shows the package manager unable to resolve the registry. The subnet is private by design and the security groups are unchanged.',
@@ -211,7 +320,25 @@ aws ec2 describe-security-groups --group-ids sg-0db \\
    'a': 'Site-to-Site VPN over the internet, or Direct Connect for a dedicated circuit, terminated at a virtual private gateway or a Transit Gateway. The work is in the addressing: ranges must not overlap, and the on-premises routes have to be propagated or entered explicitly on both sides. For many VPCs, a Transit Gateway with the VPN attached once is the difference between one connection and one per VPC.'},
   {'q': 'What do flow logs not tell you?',
    'a': 'They do not tell you what the application did with the packet, only that it was accepted or rejected at the interface. They also do not capture everything by default: some traffic such as DHCP and instance metadata is excluded, and they are sampled in the sense that aggregation is per interval rather than per packet. So a REJECT is strong evidence about a rule, and an absence of records needs corroboration before you conclude the traffic never left.'},
- ],
+  {'q': 'Two routes cover the same destination. Which one is used?',
+   'a': 'The most specific prefix wins, regardless of order or of which one was added last. If the prefixes are identical, a static route beats a propagated one. The local route for the VPC range is always the most specific match for in-VPC traffic and cannot be deleted, which is why two subnets in the same VPC talk without any gateway at all.'},
+  {'q': 'Our EKS cluster stopped scheduling pods. What in the network explains it?',
+   'a': 'Address exhaustion in the node subnets. With the default VPC CNI each pod takes an address from the subnet, so a /24 fills up long before the cluster looks full. I would read AvailableIpAddressCount per subnet, check whether anything else took addresses (load balancer nodes, endpoints), and either add a secondary CIDR or move to prefix delegation so pods take /28 blocks instead of single addresses.'},
+  {'q': 'What changes when you turn on IPv6 in a VPC?',
+   'a': 'Every address is public, so there is no NAT: outbound only traffic needs an egress-only internet gateway, and inbound is decided entirely by security groups. Every rule, target group and allowlist now needs both families, because a 0.0.0.0/0 rule says nothing about ::/0. And the audit changes, because an instance can be reachable over IPv6 while its IPv4 rules look tight.'},
+  {'q': 'How do you give an engineer shell access to a private instance with no bastion?',
+   'a': 'Session Manager. The agent on the instance connects outbound to the SSM endpoints, an IAM policy grants StartSession, and there is no inbound port or key pair. Port forwarding over the same session reaches a private database. The usual breakage is a private subnet with no route or endpoints for ssm, ssmmessages and ec2messages, or an instance profile without the managed policy.'},
+  {'q': 'Why is our NAT gateway bill larger than our compute bill?',
+   'a': 'Because NAT charges per gigabyte processed, and something chatty is going through it: S3 or DynamoDB traffic that should use a gateway endpoint, cross zone calls, or a job pulling large files repeatedly. I would read BytesOutToDestination per day, find the top destination prefixes in flow logs, and move S3 and DynamoDB to gateway endpoints first, since that is usually most of the volume.'},
+  {'q': 'How would you structure networking across twenty AWS accounts?',
+   'a': 'A network account that owns the VPCs and shares subnets into workload accounts with RAM, one central egress path so outbound traffic leaves in one place where it can be inspected, and Transit Gateway for account to account routing instead of a mesh of peerings. The trade is that central egress is a shared failure: when it is down every account is down, so it needs its own redundancy and its own on-call.'},
+  {'q': 'When would you use PrivateLink instead of peering?',
+   'a': 'When I want to expose one service rather than join two networks. PrivateLink means the consumer address space never has to avoid mine, I never see their network, and I grant access per endpoint service, which suits a SaaS or one shared internal API. Peering is for two networks that genuinely need to route to each other. The cost is per endpoint per zone, so it fits a few services, not a whole network.'},
+  {'q': 'Which load balancer would you pick, and what does that decide about subnets?',
+   'a': 'Application Load Balancer for HTTP and HTTPS, because it routes on path and host and terminates TLS; Network Load Balancer when I need a static IP per zone, layer 4 throughput, or PrivateLink behind it. Either way it needs at least two subnets in different zones, public for internet facing and private for internal, and its nodes consume addresses in those subnets, so a tiny subnet limits the load balancer before it limits the app.'},
+ 
+  {"q": "How would you segment a flat VPC you inherited?",
+   "a": r"""One tier at a time, starting with the database: its own subnet, no default route, reachable only from the application's security group. Then the application in its own subnet, reachable only from the load balancer, and anything that inspects traffic in its own subnet so the path is explicit. Each move keeps the old path until the new one is proven, because turning off a flat network in one change is an outage with a security justification."""},],
  'practice': [
   {'task': 'Design the address plan and subnet layout for a VPC hosting a web app, a worker and a database, across two availability zones.',
    'good': 'One /16 for the VPC, a /24 per subnet, six subnets: public and private per zone for the app tier, and a database subnet per zone with no default route. Ranges chosen to avoid the on-premises 10.0.0.0/8 overlap by using 10.20.0.0/16, and a note on the five reserved addresses per subnet. The load balancer in the public subnets, NAT gateway in one public subnet per zone for zone independence.'},
@@ -328,8 +455,7 @@ PROJECTS = [
   'learn': 'The network drifts by one change at a time, and the audit is what turns drift into a list you can act on.'},
 ]
 
-INTERVIEW_KINDS = ["fundamentals", "fundamentals", "practical", "system design", "system design",
-                   "debugging", "practical", "system design", "practical", "debugging"]
+INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'practical', 'system design', 'system design', 'debugging', 'practical', 'system design', 'practical', 'debugging', 'fundamentals', 'debugging', 'fundamentals', 'practical', 'debugging', 'system design', 'system design', 'practical', 'system design']
 
 DIAGRAMS = {"concept": {
   'CIDR blocks and subnets: the arithmetic that has to be right': {
