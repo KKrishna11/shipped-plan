@@ -199,7 +199,8 @@ function viewHome(data) {
         " areas, " + data.counts.distinct + " distinct skills, each with its own page. The order below is the site's own argument: " +
         "where to start, what depends on what, and what you build to prove each one.</p>" +
       coverageLine(data.counts) +
-      '<div class="hero-actions"><a class="btn" href="#/contents">See every skill</a>' +
+      '<div class="hero-actions"><a class="btn" href="#/roles">Pick your role</a>' +
+        '<a class="btn ghost" href="#/contents">See every skill</a>' +
         '<a class="btn ghost" href="#/tracks">Browse by track</a>' +
         '<a class="btn ghost" href="#/interview">Interview bank</a>' +
         '<a class="btn ghost" href="#/portfolio">Your portfolio</a></div>' +
@@ -726,6 +727,77 @@ function viewDeep(slug) {
 
 
 
+
+/* ---------- role paths ---------- */
+var TIERS = [["core", "Core"], ["important", "Important"], ["good", "Good to know"]];
+
+function roleBySlug(slug) {
+  var list = window.ROLES || [];
+  for (var i = 0; i < list.length; i++) if (list[i].slug === slug) return list[i];
+  return null;
+}
+
+function hoursLabel(h) {
+  var n = Math.round(h * 2) / 2;
+  return (n % 1 === 0 ? n.toFixed(0) : n.toFixed(1)) + "h";
+}
+
+function viewRoles() {
+  var roles = window.ROLES || [];
+  var cards = roles.map(function (r) {
+    return '<a class="role-card" href="#/roles/' + esc(r.slug) + '">' +
+      '<span class="role-name">' + esc(r.name) + "</span>" +
+      '<span class="role-blurb">' + esc(r.blurb) + "</span>" +
+      '<span class="role-meta"><span><b>' + r.core + "</b> core</span>" +
+      "<span><b>" + r.skills.length + "</b> skills</span>" +
+      "<span><b>" + hoursLabel(r.hours) + "</b> to cover</span></span></a>";
+  }).join("");
+  main.innerHTML = '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Role paths</span></div>' +
+    '<h1 class="plan-title">Pick the job, get the path</h1>' +
+    '<p class="lede">Each role is built from the same 190 skills, but not the same depth: the core skills you cannot skip, the ones a good candidate also has, and the ones that come up in the interview. Every concept links to the place on its page.</p>' +
+    '<div class="role-grid">' + cards + "</div>" +
+    '<p class="small">Hours are reading plus practice, estimated from each page&rsquo;s own length.</p>';
+  document.title = "Role paths — Shipped";
+  (function () { var tm = document.querySelector(".topbar-meta"); if (tm) tm.textContent = roles.length + " roles"; })();
+}
+
+function viewRole(data, slug) {
+  var r = roleBySlug(slug);
+  if (!r) return viewRoles();
+  var byTier = {};
+  r.skills.forEach(function (s) { (byTier[s.tier] = byTier[s.tier] || []).push(s); });
+
+  var sections = TIERS.filter(function (t) { return byTier[t[0]] && byTier[t[0]].length; }).map(function (t) {
+    var list = byTier[t[0]];
+    var hours = list.reduce(function (n, s) { return n + s.hours; }, 0);
+    var rows = list.map(function (s) {
+      var cons = (s.concepts || []).map(function (c) {
+        return '<a class="rc-link" href="#/skill/' + s.slug + "|" + c.id + '">' + esc(c.name) + "</a>";
+      }).join("");
+      return '<li class="rc"><div class="rc-head"><a class="rc-skill" href="#/skill/' + s.slug + '">' + esc(s.title) + "</a>" +
+        '<span class="rc-hours">' + hoursLabel(s.hours) + "</span></div>" +
+        (cons ? '<div class="rc-concepts">' + cons + "</div>" : "") + "</li>";
+    }).join("");
+    return '<section class="tier tier-' + t[0] + '"><header class="tier-head">' +
+      '<h2 class="tier-name">' + esc(t[1]) + '</h2><span class="tier-meta">' + list.length +
+      (list.length === 1 ? " skill · " : " skills · ") + hoursLabel(hours) + "</span></header>" +
+      '<ul class="rc-list">' + rows + "</ul></section>";
+  }).join("");
+
+  var readOfRole = r.skills.filter(function (s) { return isRead(s.slug); }).length;
+  main.innerHTML = '<div class="crumbs"><a href="#/roles">Role paths</a><span class="sep">/</span><span>' + esc(r.name) + "</span></div>" +
+    '<header class="role-head"><p class="eyebrow">Role path</p>' +
+    '<h1 class="plan-title">' + esc(r.name) + "</h1>" +
+    '<p class="lede">' + esc(r.blurb) + "</p>" +
+    '<p class="role-stats"><span><b>' + r.skills.length + "</b> skills</span><span><b>" + r.core + "</b> core</span>" +
+    "<span><b>" + hoursLabel(r.hours) + "</b> estimated</span><span><b>" + readOfRole + "</b> pages read</span></p></header>" +
+    '<div class="role-actions"><a class="btn" href="#/roles">All roles</a>' +
+    '<a class="btn ghost" href="#/contents">Every skill</a></div>' +
+    sections;
+  document.title = r.name + " — role path — Shipped";
+  (function () { var tm = document.querySelector(".topbar-meta"); if (tm) tm.textContent = r.skills.length + " skills"; })();
+}
+
 /* ---------- interview bank: every tagged question on the site ---------- */
 var IB_KIND_LABEL = { fundamentals: "fundamentals", practical: "practical", debugging: "debugging", "system design": "system design" };
 
@@ -1143,6 +1215,7 @@ function route() {
     if (seg[0] === "search") return viewSearch(data, decodeURIComponent(seg[1] || ""));
     if (seg[0] === "tracks") return viewTracks(data);
     if (seg[0] === "interview") return viewInterview();
+    if (seg[0] === "roles") return seg[1] ? viewRole(data, seg[1]) : viewRoles();
     return viewHome(data);
   }
   getData().then(paint).catch(function () {
