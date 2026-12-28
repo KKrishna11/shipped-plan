@@ -77,7 +77,7 @@ VIDEOS = {
             "why": "The only careful explanation of leader, followers and the in-sync replica set that decides whether a write survives a broker dying. Few views, correct content.",
         },
         "The controller and KRaft": {
-            "id": "6YL0L4lb9iM", "title": "The Apache Kafka Control Plane – ZooKeeper vs. KRaft",
+            "id": "6YL0L4lb9iM", "title": "The Apache Kafka® Control Plane – ZooKeeper vs. KRaft",
             "channel": "Confluent, an IBM Company", "length": "12:02", "views": "36K",
             "why": "Draws the control plane rather than describing it: what ZooKeeper used to hold, what the KRaft quorum holds instead, and why dropping a second system changed operations more than it changed the log.",
         },
