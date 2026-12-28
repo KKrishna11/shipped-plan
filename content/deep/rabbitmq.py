@@ -15,111 +15,14 @@ PAGE = {
   'before': 'Before a broker, the usual answer was a database table polled by workers, or direct calls with retries. A table gives you storage and no routing; direct calls give you neither storage nor the ability to add a consumer without changing the producer.',
   'aside': 'What you accept: operating a broker (or paying for a managed one), a per-message overhead higher than a log-based system, and a delivery guarantee that is only as strong as the durable flags and confirms you actually set.',
  },
- 'concepts': [
-  {'name': 'Exchanges, queues and bindings',
-   'body': 'A producer never publishes to a queue: it publishes to an exchange with a routing key, and bindings decide which queues get a copy. That indirection is the point, because it lets routing change without touching the producer. A queue holds messages until a consumer takes them, and it has its own depth, consumers and policies. The default exchange routes by queue name, which is convenient for a demo and a trap in production because it bypasses the routing model entirely.',
-   'lang': 'python',
-   'code': """import pika
-conn = pika.BlockingConnection(pika.ConnectionParameters("localhost"))
-ch = conn.channel()
-
-ch.exchange_declare(exchange="orders", exchange_type="topic", durable=True)
-ch.queue_declare(queue="orders.billing", durable=True)
-ch.queue_bind(queue="orders.billing", exchange="orders", routing_key="order.*")
-
-ch.basic_publish(exchange="orders", routing_key="order.placed",
-                 body=payload,
-                 properties=pika.BasicProperties(delivery_mode=2))   # persistent"""},
-  {'name': 'Exchange types: direct, topic, fanout, headers',
-   'body': 'A direct exchange matches the routing key exactly, which is the right choice for a fixed set of event types. A topic exchange matches a pattern with dot-separated words and wildcards, which is how you route by hierarchy like order.placed.eu. A fanout exchange ignores the key and copies to every bound queue, which is the cheapest way to broadcast. A headers exchange matches on message headers, rarely needed and slower. Choosing topic when direct would do adds nothing but a pattern to debug. Whatever the type, the topology is code: exchanges, queues and bindings belong in a declaration step in the deploy, because a binding clicked into production by hand disappears the next time the environment is rebuilt.',
-   'lang': 'python',
-   'code': """ch.exchange_declare(exchange="events", exchange_type="topic", durable=True)
-ch.queue_declare(queue="eu-orders", durable=True)
-ch.queue_bind(queue="eu-orders", exchange="events", routing_key="order.*.eu")
-
-# order.placed.eu   -> matches
-# order.placed.us   -> does not
-# order.refunded.eu -> matches
-
-# A fanout exchange: every bound queue gets a copy, routing key ignored
-ch.exchange_declare(exchange="broadcast", exchange_type="fanout", durable=True)"""},
-  {'name': 'Acknowledgements, redelivery and prefetch',
-   'body': 'A consumer acknowledges a message after processing it. Without an ack, the message stays unacked; if the consumer connection drops, it is requeued. That gives at-least-once delivery, so a crash between the work and the ack produces a duplicate. Prefetch (basic_qos) caps how many unacked messages a consumer holds, which is the fairness control: with prefetch 1, work spreads evenly; with no limit, one consumer can take a thousand messages and process them slowly while others idle.',
-   'lang': 'python',
-   'code': """ch.basic_qos(prefetch_count=10)   # fair dispatch and bounded memory
-
-def on_message(ch, method, properties, body):
-    try:
-        handle_once(body)         # idempotent: redelivery is normal
-        ch.basic_ack(delivery_tag=method.delivery_tag)
-    except Exception:
-        ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)   # to the DLX
-
-ch.basic_consume(queue="orders.billing", on_message_callback=on_message)
-ch.start_consuming()"""},
-  {'name': 'Durability: queues, messages and publisher confirms',
-   'body': 'Three separate things must be true for a message to survive a broker restart: the queue is durable, the message is published as persistent, and the publish was confirmed. A durable queue with a transient message loses the message; a persistent message to a non-durable queue loses the queue. Publisher confirms are how the producer learns that the broker took responsibility, and without them a publish is fire and forget, which is fine for metrics and wrong for orders.',
-   'lang': 'python',
-   'code': """ch.queue_declare(queue="orders.billing", durable=True)   # 1. durable queue
-ch.confirm_delivery()                                     # 3. confirms on
-
-ch.basic_publish(exchange="orders", routing_key="order.placed", body=payload,
-                 properties=pika.BasicProperties(delivery_mode=2))   # 2. persistent
-# With confirm_delivery, a publish that the broker did not accept raises,
-# so the producer can retry instead of assuming success."""},
-  {'name': 'Dead lettering, TTL and retry queues',
-   'body': 'A queue can be configured with a dead letter exchange: a message that is rejected without requeue, or that expires, or that exceeds the queue length limit, is republished there. That is how you build a retry ladder: a work queue, a delay queue with a TTL that dead letters back to the work queue, and a final dead letter queue for messages that keep failing. Without it, a nacked message either loops forever or disappears, and neither is a policy you chose.',
-   'lang': 'python',
-   'code': """# A delay queue: messages expire after 30s and dead letter back to the work queue
-ch.queue_declare(queue="orders.retry.30s", durable=True, arguments={
-    "x-message-ttl": 30000,
-    "x-dead-letter-exchange": "",
-    "x-dead-letter-routing-key": "orders.billing",
-})
-
-# The work queue sends failures to the retry queue instead of requeueing
-ch.queue_declare(queue="orders.billing", durable=True, arguments={
-    "x-dead-letter-exchange": "orders.dlx",
-    "x-dead-letter-routing-key": "orders.retry.30s",
-})"""},
-  {'name': 'Clustering, quorum queues and high availability',
-   'body': 'A RabbitMQ cluster shares exchanges and bindings, not queues: a classic mirrored queue replicates a queue to other nodes, and quorum queues use a Raft-based replicated log instead. Quorum queues are the default recommendation for anything that must survive a node loss, at the cost of more disk and a leader per queue. A cluster is not a load balancer either: a queue lives on one node, so its throughput is that node throughput, and the clients should connect to the node hosting the queue or let the library find it.',
-   'lang': 'python',
-   'code': """# A quorum queue: replicated, survives a node loss, more disk
-ch.queue_declare(queue="payments", durable=True, arguments={
-    "x-queue-type": "quorum",
-})
-
-# What the cluster looks like from the outside
-# rabbitmqctl cluster_status
-# rabbitmqctl list_queues name type messages consumers
-# rabbitmqctl list_queues name slave_pids synchronised_slave_pids   # classic mirrors"""},
-  {'name': 'Flow control, memory alarms and the publisher that must slow down',
-   'body': 'RabbitMQ pushes back when it is in trouble: a memory or disk alarm blocks publishers, and a queue that cannot keep up slows its consumers through credit-based flow control. That is correct behaviour and it looks like a hang from the application side, because publishes stop returning. The producer needs a timeout and a bounded buffer, and someone needs an alarm on the alarm: a broker in flow control with no dashboard is a mystery outage. A queue length limit with a dead letter overflow is the other half, because an unbounded queue is what reaches the watermark in the first place.',
-   'lang': 'python',
-   'code': """# Producer side: never publish without a timeout and a bound
-params = pika.ConnectionParameters("broker", blocked_connection_timeout=10,
-                                   heartbeat=30, socket_timeout=10)
-# A publish that blocks means the broker is in a memory or disk alarm.
-# rabbitmqctl status | grep -i alarm
-# rabbitmqctl list_queues name messages_ready messages_unacknowledged"""},
-  {'name': 'The management UI and the numbers that matter',
-   'body': 'The management plugin gives you queues, connections, channels and rates, and four numbers tell most of the story: ready (waiting), unacked (in flight), incoming and deliver rates. Ready growing with a stable deliver rate means consumers cannot keep up. Unacked growing means consumers are stuck or prefetch is too high. A queue with consumers and no deliver rate means a consumer is blocked on something else. Message rates matter more than totals, because a total hides whether the queue is draining.',
-   'lang': 'bash',
-   'code': """# The four numbers, per queue
-rabbitmqctl list_queues name messages_ready messages_unacknowledged consumers
-
-# Rates come from the management API
-curl -s -u guest:guest http://localhost:15672/api/queues/%2F/orders.billing \\
-  | jq '{ready: .messages_ready, unacked: .messages_unacknowledged,
-         in: .message_stats.publish_details.rate, out: .message_stats.deliver_get_details.rate}'"""},
- ],
+ 'concepts': [],
  'worked': [
   {'title': 'Routing order events without touching the producer',
    'problem': 'Three consumers need order events: billing needs all of them, the EU service needs only EU orders, and an audit service needs everything. Adding a consumer currently means changing the publisher.',
    'steps': [
     {'text': 'Publish to a topic exchange with a hierarchical routing key.',
-     'code': """basic_publish(exchange="orders", routing_key="order.placed.eu", ...)"""},
+     'code': """basic_publish(exchange="orders", routing_key="order.placed.eu", body=body,
+              properties=BasicProperties(delivery_mode=2, message_id=order_id))"""},
     {'text': 'Bind each queue with the pattern it needs.',
      'code': """order.*      -> billing
 order.*.eu   -> eu-service
@@ -136,7 +39,8 @@ order.*.eu   -> eu-service
      'code': """# queue durable? message persistent? confirms on?
 rabbitmqctl list_queues name durable messages"""},
     {'text': 'Find the gap: the queue was durable, the messages were not.',
-     'code': """basic_publish(..., properties=BasicProperties(delivery_mode=1))   # transient"""},
+     'code': """basic_publish(exchange="orders", routing_key="order.placed", body=body,
+              properties=BasicProperties(delivery_mode=1))   # transient"""},
     {'text': 'Fix all three, and make the ack follow the work.',
      'code': """queue_declare(durable=True); BasicProperties(delivery_mode=2); confirm_delivery()"""},
     {'text': 'Test it: restart the broker with messages in the queue.',
@@ -150,9 +54,9 @@ rabbitmqctl list_queues name durable messages"""},
     {'text': 'Set a prefetch so no consumer holds more than it can work.',
      'code': """basic_qos(prefetch_count=10)"""},
     {'text': 'Measure throughput again and watch the spread between consumers.',
-     'code': """-- unacked per consumer: 10 / 10 instead of 1000 / 3"""},
+     'code': """rabbitmqctl list_consumers"""},
     {'text': 'Consider a separate queue for the slow work instead of one queue for both.',
-     'code': """-- different queues, different consumers, different prefetch"""}],
+     'code': """rabbitmqctl list_queues name messages consumers"""}],
    'final': 'Prefetch is the fairness control. Without it the broker hands out as much as the consumer will take, so one slow consumer becomes a buffer for the whole queue.'},
   {'title': 'A retry ladder instead of an infinite loop',
    'problem': 'A consumer nacked a message with requeue and it came straight back, failed again, and spun at full speed. The queue was busy and the logs were useless.',
@@ -181,15 +85,16 @@ rabbitmqctl list_queues name durable messages"""},
  ],
  'mistakes': [
   {'title': 'Publishing to the default exchange in production',
-   'wrong': """basic_publish(exchange="", routing_key="orders.billing", ...)""",
-   'right': """basic_publish(exchange="orders", routing_key="order.placed", ...)""",
+   'wrong': """basic_publish(exchange="", routing_key="orders.billing", body=body)""",
+   'right': """basic_publish(exchange="orders", routing_key="order.placed", body=body,
+              properties=BasicProperties(delivery_mode=2))""",
    'why': 'The default exchange routes by queue name, so the producer is hard-wired to a queue and every consumer change becomes a producer change. You catch it in review: an empty exchange name in application code is the signature.'},
   {'title': 'Durable queue, transient messages',
    'wrong': """queue_declare(durable=True); BasicProperties(delivery_mode=1)""",
    'right': """queue_declare(durable=True); BasicProperties(delivery_mode=2); confirm_delivery()""",
    'why': 'Durability is three separate flags and all three are needed, so a restart discards the messages even though the queue comes back. You catch it by restarting the broker with a message in the queue and checking it is still there.'},
   {'title': 'No prefetch',
-   'wrong': """basic_consume(...)   # unbounded unacked messages per consumer""",
+   'wrong': """basic_consume(queue="orders.billing", on_message_callback=handle)   # unbounded unacked messages per consumer""",
    'right': """basic_qos(prefetch_count=10)""",
    'why': 'The broker pushes as much as the consumer will buffer, so one slow consumer holds a thousand messages while others idle and memory grows with the backlog. You catch it by comparing unacked counts across consumers: they should be similar, not 1000 and 3.'},
   {'title': 'Nacking with requeue in a loop',
@@ -244,7 +149,8 @@ COMPANY = [
   'context': 'A billing service published invoice events to a RabbitMQ queue declared durable. During a rolling deploy the broker node hosting the queue restarted, and about two hundred invoices were never billed. The queue came back with its bindings intact and the messages were gone, which made the queue look correct in every screenshot.',
   'flow': [
    {'step': 'The queue was durable and the messages were published transient.',
-    'code': """basic_publish(..., properties=BasicProperties(delivery_mode=1))   # transient"""},
+    'code': """basic_publish(exchange="orders", routing_key="order.placed", body=body,
+              properties=BasicProperties(delivery_mode=1))   # transient"""},
    {'step': 'The publisher had no confirms, so it never learned anything was lost.',
     'code': """# publish returned normally; the broker restart discarded the messages"""},
    {'step': 'The fix set all three flags and made the publish confirm.',
@@ -295,7 +201,8 @@ PROJECTS = [
    {'text': 'Declare a durable topic exchange and bind queues with patterns.',
     'code': """queue_bind(queue="eu-orders", exchange="orders", routing_key="order.*.eu")"""},
    {'text': 'Publish with hierarchical routing keys.',
-    'code': """basic_publish(exchange="orders", routing_key="order.placed.eu", ...)"""},
+    'code': """basic_publish(exchange="orders", routing_key="order.placed.eu", body=body,
+              properties=BasicProperties(delivery_mode=2, message_id=order_id))"""},
    {'text': 'Add a consumer by binding a new queue to the same exchange.',
     'code': """queue_bind(queue="audit", exchange="orders", routing_key="#")"""},
    {'text': 'Verify with a publish per key and the ready counts per queue.',
@@ -406,3 +313,486 @@ VIDEOS = {
   'title': 'RabbitMQ Part 1 | CloudAMQP Setup | Create Exchange, Queue & Bindings', 'channel': 'FluxBytes', 'length': '23:49', 'views': '143',
   'why': 'A hands-on setup that shows the management UI while declaring exchanges and queues, which is where the ready and unacked numbers become familiar. Small channel.'},
 }
+C = []
+
+C.append({
+ "name": "Exchanges, queues and bindings",
+ "lang": "python",
+ "body": "A producer never publishes to a queue. It publishes to an exchange with a routing key, and the broker decides which queues get a copy by looking at the bindings between that exchange and those queues. That indirection is the whole design: the producer names an event, each consumer declares the queue it wants and binds it to the exchange, and neither side has to know the other's address. The default exchange, the one named with an empty string, is a shortcut that routes straight to the queue whose name equals the routing key, which is fine for one consumer and no fan out. Declare exchanges and queues as idempotent startup work, and keep the arguments identical everywhere: declaring the same name with different arguments closes the channel with a precondition failure, so a mismatch between two services looks like a mysterious shutdown rather than a clear error. A message that matches no binding is dropped silently unless you publish with the mandatory flag or attach an alternate exchange, which is why a typo in a routing key can look exactly like a dead consumer. The mistake people make is binding a queue to a fanout exchange once and then expecting the producer to be able to address one consumer out of the group.",
+ "code": """# declare the same topology on both sides, then publish and consume
+import json, pika
+
+conn = pika.BlockingConnection(pika.ConnectionParameters("rabbit.internal", heartbeat=30))
+ch = conn.channel()
+
+ch.exchange_declare(exchange="orders", exchange_type="topic", durable=True)
+ch.queue_declare(queue="billing.new-order", durable=True, arguments={"x-queue-type": "quorum"})
+ch.queue_bind(queue="billing.new-order", exchange="orders", routing_key="order.created.#")
+
+body = json.dumps({"order_id": "ord-1041", "amount": 4200, "currency": "INR"}).encode()
+ch.basic_publish(
+    exchange="orders",
+    routing_key="order.created.eu",
+    body=body,
+    properties=pika.BasicProperties(delivery_mode=2, content_type="application/json",
+                                    message_id="ord-1041", type="order.created"),
+    mandatory=True,          # an unroutable message comes back instead of vanishing
+)
+
+def on_message(ch, method, props, body):
+    order = json.loads(body)
+    print("billing got", props.message_id, order["amount"])
+    ch.basic_ack(method.delivery_tag)
+
+ch.basic_consume(queue="billing.new-order", on_message_callback=on_message)
+ch.start_consuming()""",
+})
+
+C.append({
+ "name": "Exchange types: direct, topic, fanout, headers",
+ "lang": "python",
+ "body": "The exchange type is the routing rule. A direct exchange matches the routing key exactly, which is what you want when there is one obvious name per destination. A topic exchange splits the routing key and the binding pattern on dots and matches word by word: star stands for exactly one word and hash stands for zero or more words, so order.created.eu matches order.star.eu and order.hash, and order.hash also matches the bare key order. That last case is the one people get wrong, because hash can match nothing at all. A fanout exchange ignores the routing key and copies the message to every bound queue, which is the pattern for a broadcast to services that each need their own copy. A headers exchange routes on message headers with x-match set to all or any, useful when the routing decision is about several attributes and a key string would be a fake composite. Bindings are cheap and many to many: one queue can be bound to several exchanges and several patterns, so a single consumer can collect the same event under two names. The mistake people make is using a topic exchange with a pattern built from user input, then discovering that a stray hash in a routing key fans a message out to every queue in the cluster.",
+ "code": """# topic matching, the part people get wrong: star is one word, hash is zero or more
+def matches(pattern, key):
+    p, k = pattern.split("."), key.split(".")
+
+    def walk(i, j):
+        if i == len(p):
+            return j == len(k)
+        if p[i] == "#":
+            return walk(i + 1, j) or (j < len(k) and walk(i, j + 1))
+        if j == len(k):
+            return False
+        return (p[i] == "*" or p[i] == k[j]) and walk(i + 1, j + 1)
+
+    return walk(0, 0)
+
+cases = [
+    ("order.created.eu", "order.*.eu", True),
+    ("order.created.eu", "order.*", False),
+    ("order.created.eu", "order.#", True),
+    ("order", "order.#", True),
+    ("order.eu.west.created", "order.#", True),
+    ("order.created.eu", "order.created", False),
+    ("anything.here", "#", True),
+]
+for key, pattern, expected in cases:
+    got = matches(pattern, key)
+    print(("ok  " if got == expected else "WRONG "), pattern.ljust(18), key.ljust(24), got)""",
+})
+
+C.append({
+ "name": "Acknowledgements, redelivery and prefetch",
+ "lang": "python",
+ "body": "A delivery is only removed from a queue when the consumer acknowledges it. Until then the broker keeps it in an unacked state and, if the channel or connection dies, puts it back at the head of the queue with the redelivered flag set. Ack after the side effect, never before: acknowledging first and writing to the database second turns a crash into silent data loss. Nack and reject have a requeue flag, and requeueing is how a transient failure retries, but a message that always fails and is always requeued becomes an infinite hot loop that pins a core and floods the log. Prefetch, set with basic_qos, caps how many unacked deliveries one consumer can hold, so a slow consumer stops pulling work instead of piling it up in memory. Prefetch one gives strict round robin fairness; a larger prefetch raises throughput when handling is fast and uniform; a prefetch of zero means unlimited and is almost always a bug. Redelivery counts are the signal that matters operationally, because a message redelivered dozens of times is either a poison message or a consumer that dies mid work. The mistake people make is setting prefetch high to make the consumer look fast while the real problem is one slow query per message.",
+ "code": """# prefetch bounds work in flight; ack only after the side effect has landed
+import json, pika
+
+class Retryable(Exception):
+    pass
+
+def save_to_database(order):
+    if order.get("amount") is None:
+        raise ValueError("amount missing")
+    return True
+
+conn = pika.BlockingConnection(pika.ConnectionParameters("rabbit.internal", heartbeat=30))
+ch = conn.channel()
+ch.basic_qos(prefetch_count=10)          # at most ten unacked deliveries per consumer
+
+for method, props, body in ch.consume("orders.billing", inactivity_timeout=1):
+    if method is None:                   # nothing arrived this second, loop again
+        continue
+    try:
+        save_to_database(json.loads(body))
+        ch.basic_ack(method.delivery_tag)
+    except (Retryable, pika.exceptions.AMQPConnectionError):
+        ch.basic_nack(method.delivery_tag, requeue=True)     # transient, try again
+    except Exception:
+        ch.basic_reject(method.delivery_tag, requeue=False)  # bad payload, dead letter it
+        print("rejected", props.message_id, "redelivered:", method.redelivered)""",
+})
+
+C.append({
+ "name": "Durability: queues, messages and publisher confirms",
+ "lang": "python",
+ "body": "Durability is three separate promises and you need all three. A durable queue survives a broker restart, because its definition is written to disk. A persistent message, published with delivery mode two, survives if it was in a durable queue at the time. A publisher confirm tells the producer that the broker took responsibility for the message, which is the only way the producer knows a publish was not lost between the socket and the disk. Without confirms, basic_publish is fire and forget: the client library buffers the frame, the broker may never see it, and the producer has no way to tell. With confirms on, a publish either returns success or raises, so you can retry, and the cost is one round trip per batch of publishes rather than per message. Quorum queues are durable by definition and replicate the message to a majority before confirming, which is why they are the default choice for anything that must not be lost. Nothing here protects you from losing a message the broker accepted and a consumer then dropped after acknowledging it early, so the consumer side of the guarantee is ack placement. The mistake people make is marking a queue durable and then publishing with the default transient delivery mode, then wondering why the queue came back empty after a restart.",
+ "code": """# durable exchange, durable queue, persistent message, and a confirm that proves it landed
+import json, pika
+from pika.exceptions import NackError, UnroutableError
+
+conn = pika.BlockingConnection(pika.ConnectionParameters("rabbit.internal", heartbeat=30))
+ch = conn.channel()
+ch.confirm_delivery()                    # every publish now waits for a broker ack
+
+ch.exchange_declare(exchange="orders", exchange_type="topic", durable=True)
+ch.queue_declare(queue="orders.audit", durable=True, arguments={"x-queue-type": "quorum"})
+ch.queue_bind(queue="orders.audit", exchange="orders", routing_key="order.#")
+
+msg = json.dumps({"order_id": "ord-1042", "event": "created"}).encode()
+props = pika.BasicProperties(delivery_mode=2, content_type="application/json", message_id="ord-1042")
+try:
+    ch.basic_publish(exchange="orders", routing_key="order.created", body=msg,
+                     properties=props, mandatory=True)
+    print("broker confirmed ord-1042")
+except (NackError, UnroutableError) as exc:
+    print("not accepted, retry or park it:", type(exc).__name__)
+    raise
+finally:
+    conn.close()""",
+})
+
+C.append({
+ "name": "Dead lettering, TTL and retry queues",
+ "lang": "python",
+ "body": "A dead letter exchange is where a message goes when it cannot stay where it is: it was rejected or nacked without requeue, it expired, or the queue hit its length limit. Set x-dead-letter-exchange on the queue, optionally with x-dead-letter-routing-key to change the key on the way out, and the broker republishes the message there with an x-death header recording the original queue, the reason and how many times. That header is the audit trail and the retry counter. TTL comes in two forms: x-message-ttl on the queue, which is uniform, and the expiration property on the message, which is per message and only evaluated when the message reaches the head of the queue, so a long backlog delays expiry. The standard retry pattern is a work queue with no TTL, a retry queue with a TTL and a dead letter exchange pointing back at the work exchange, and a parking queue at the end for messages that have failed too often. That gives you a delay without a scheduler, at the cost of one queue per delay length. Retry queues must not be quorum queues if you rely on per-message TTL, because quorum queues evaluate expiry differently and the delay becomes unreliable. The mistake people make is dead lettering to the same exchange that feeds the original queue, which makes a failing message loop forever with a growing x-death count and no human ever seeing it.",
+ "code": """# work queue, delayed retry queue, parking queue: a retry ladder with no scheduler
+import pika
+
+conn = pika.BlockingConnection(pika.ConnectionParameters("rabbit.internal", heartbeat=30))
+ch = conn.channel()
+
+ch.exchange_declare(exchange="orders", exchange_type="direct", durable=True)
+ch.exchange_declare(exchange="orders.retry", exchange_type="direct", durable=True)
+ch.exchange_declare(exchange="orders.parking", exchange_type="direct", durable=True)
+
+# the work queue: failures go to the retry exchange, not back to itself
+ch.queue_declare(queue="orders.work", durable=True, arguments={
+    "x-dead-letter-exchange": "orders.retry",
+    "x-dead-letter-routing-key": "retry30",
+})
+ch.queue_bind(queue="orders.work", exchange="orders", routing_key="work")
+
+# the retry queue: hold for 30 seconds, then dead letter back to the work exchange
+ch.queue_declare(queue="orders.retry30", durable=True, arguments={
+    "x-message-ttl": 30000,
+    "x-dead-letter-exchange": "orders",
+    "x-dead-letter-routing-key": "work",
+    "x-max-length": 50000,
+})
+ch.queue_bind(queue="orders.retry30", exchange="orders.retry", routing_key="retry30")
+
+# the parking queue: after three deaths, a human looks
+ch.queue_declare(queue="orders.parking", durable=True)
+ch.queue_bind(queue="orders.parking", exchange="orders.parking", routing_key="parked")
+
+def on_message(ch, method, props, body):
+    deaths = (props.headers or {}).get("x-death") or []
+    count = sum(d.get("count", 0) for d in deaths)
+    if count >= 3:
+        ch.basic_publish(exchange="orders.parking", routing_key="parked", body=body,
+                         properties=pika.BasicProperties(delivery_mode=2, headers=props.headers))
+        ch.basic_ack(method.delivery_tag)
+        print("parked after", count, "deaths")
+        return
+    ch.basic_nack(method.delivery_tag, requeue=False)   # dead letters into retry30
+
+ch.basic_consume(queue="orders.work", on_message_callback=on_message)
+ch.start_consuming()""",
+})
+
+C.append({
+ "name": "Clustering, quorum queues and high availability",
+ "lang": "python",
+ "body": "A cluster shares exchange and queue definitions across nodes and lets clients reconnect to another node, but it does not by itself replicate a queue's contents. That is what quorum queues do: a queue whose messages are replicated to a majority of nodes by a Raft log, so a node loss does not lose the message and a leader change is a short pause rather than an outage. Quorum queues are always durable, cannot be exclusive or auto delete, and are the recommended type for anything that must survive. Classic mirrored queues, the older replication mechanism, are deprecated and should not be chosen for new work. Declare every queue as a quorum queue explicitly with x-queue-type, because the default type on a cluster is a per vhost policy decision you do not want to guess at. Publish and consume through a load balancer or a node list with reconnect and heartbeat enabled, and accept that a leader change can make a publish fail once: retry with the same message id and let the consumer deduplicate. Network partitions are the hard part, so prefer a pause on partition over automatic healing unless you can reason about split brain. The mistake people make is building a three node cluster, declaring plain classic queues, and calling it highly available when every queue still lives on exactly one node.",
+ "code": """# declare quorum queues on purpose, and reconnect instead of restarting the process
+import json, time, pika
+
+PARAMS = pika.ConnectionParameters(
+    host="rabbit.internal",
+    port=5672,
+    heartbeat=30,
+    blocked_connection_timeout=30,
+    connection_attempts=5,
+    retry_delay=2,
+)
+
+def connect():
+    while True:
+        try:
+            return pika.BlockingConnection(PARAMS)
+        except pika.exceptions.AMQPConnectionError:
+            print("cluster unreachable, retrying in 5s")
+            time.sleep(5)
+
+conn = connect()
+ch = conn.channel()
+ch.queue_declare(queue="orders.work", durable=True, arguments={
+    "x-queue-type": "quorum",        # replicated by Raft, always durable
+    "x-quorum-initial-group-size": 3,
+})
+
+def publish_with_retry(ch, body, message_id, attempts=5):
+    props = pika.BasicProperties(delivery_mode=2, message_id=message_id)
+    for attempt in range(1, attempts + 1):
+        try:
+            ch.basic_publish(exchange="orders", routing_key="work", body=body, properties=props)
+            return True
+        except (pika.exceptions.AMQPConnectionError, pika.exceptions.ChannelWrongStateError):
+            print("leader change on attempt", attempt, "reconnecting")
+            time.sleep(1)
+    return False
+
+print(publish_with_retry(ch, json.dumps({"order_id": "ord-1043"}).encode(), "ord-1043"))
+conn.close()""",
+})
+
+C.append({
+ "name": "Flow control, memory alarms and the publisher that must slow down",
+ "lang": "python",
+ "body": "RabbitMQ protects itself rather than dying. When memory crosses the high watermark, by default 40 percent of RAM, or free disk falls under the disk free limit, the broker raises an alarm and stops reading from publishing connections. Clients see the connection blocked, publishing stops, and heartbeats keep the connection alive so the producer does not think it is dead. That back pressure is the point: the alternative is an out of memory kill that loses everything in flight. Your producer has to cope, which means a publish timeout, a bounded retry, and a decision about what to do when the broker is blocked for minutes, usually spool to local disk or fail the request quickly rather than holding a thread. Setting a blocked_connection_timeout on the connection turns a blocked connection into an exception you can handle instead of a hang. Credit based flow control between nodes handles the internal case where one node cannot keep up with another, and it shows up as a publisher that suddenly writes slowly with no error at all. The numbers to watch are memory used against the watermark, disk free against the limit, and the publish rate against the deliver rate, because a growing gap is the queue telling you consumers are losing. The mistake people make is raising the watermark every time the alarm fires, which buys an hour and then loses the node.",
+ "code": """# a producer that survives a blocked broker instead of hanging on it
+import json, time, pika
+
+class Blocked(Exception):
+    pass
+
+def make_connection():
+    return pika.BlockingConnection(pika.ConnectionParameters(
+        host="rabbit.internal",
+        heartbeat=30,
+        blocked_connection_timeout=30,   # a blocked connection raises instead of hanging
+    ))
+
+def publish(ch, payload, message_id, deadline_seconds=10):
+    props = pika.BasicProperties(delivery_mode=2, message_id=message_id)
+    deadline = time.time() + deadline_seconds
+    while time.time() < deadline:
+        try:
+            ch.basic_publish(exchange="orders", routing_key="work", body=payload, properties=props)
+            return "published"
+        except (pika.exceptions.ConnectionBlockedTimeout,
+                pika.exceptions.StreamLostError):
+            time.sleep(0.5)               # broker is under an alarm, wait it out briefly
+    return "spooled to local disk, alert raised"
+
+conn = make_connection()
+ch = conn.channel()
+print(publish(ch, json.dumps({"order_id": "ord-1044"}).encode(), "ord-1044"))
+conn.close()""",
+})
+
+C.append({
+ "name": "The management UI and the numbers that matter",
+ "lang": "bash",
+ "body": "The management UI answers one question faster than any dashboard: is the backlog growing because nobody is consuming, or because consumers are consuming and failing? Read ready, unacked and total together. Ready climbing with consumers attached and a healthy deliver rate means the consumers are too slow. Ready climbing with zero consumers means the binding broke or the consumer crashed and nobody noticed. Unacked stuck near the prefetch count means every handler is blocked on something downstream. Message age, the age of the oldest ready message, is the number to alert on, because depth alone cannot tell a queue that drains every minute from one that has been stuck since Tuesday. Redeliveries climbing means poison messages or handlers dying mid work. Consumer utilisation under one with a backlog means consumers are idle waiting on the broker and you need more of them or a higher prefetch. The UI is a debugging tool, not a monitoring system: scrape the same numbers from the HTTP API or the Prometheus plugin, and keep an eye on the node level alarms for memory and disk. The mistake people make is looking only at queue depth, seeing it flat, and missing that every message is being redelivered and dropped.",
+ "code": """# the numbers, from the CLI and from the HTTP API, in a shape you can alert on
+rabbitmqctl list_queues name type messages messages_ready messages_unacknowledged consumers
+
+# message age and redeliveries per queue, the two that catch a stuck consumer
+rabbitmqctl list_queues name messages consumers \\
+  arguments.x-queue-type --formatter json
+
+# the HTTP API, the same numbers with rates attached
+curl -s -u "$RABBIT_USER:$RABBIT_PASS" \\
+  "http://rabbit.internal:15672/api/queues/%2F/orders.work" \\
+  | jq '{ready: .messages_ready, unacked: .messages_unacknowledged,
+         consumers: .consumers, age_seconds: (.head_message_timestamp | .),
+         deliver_rate: .message_stats.deliver_get_details.rate,
+         redelivered: .message_stats.redeliver_details.rate}'
+
+# node level alarms, the reason publishing suddenly stops
+curl -s -u "$RABBIT_USER:$RABBIT_PASS" \\
+  "http://rabbit.internal:15672/api/nodes" \\
+  | jq '.[] | {name, mem_alarm: .mem_alarm, disk_alarm: .disk_free_alarm,
+               mem_used: .mem_used, disk_free: .disk_free}'""",
+})
+
+C.append({
+ "name": "Poison messages",
+ "lang": "python",
+ "body": "A poison message is one that can never be handled: a payload the schema rejects, a reference to a row that no longer exists, a bug that throws on that shape every time. Without a limit, a requeue loop turns one bad message into a consumer that does nothing else, and the queue looks busy while throughput is zero. There are two workable defences. Cap retries with the x-death count from dead lettering: when a message has died three times, publish it to a parking queue and alert, so a human can look and replay it after the fix. Or count attempts in a header on each retry and dead letter on the last one. Either way the consumer must distinguish retryable from permanent failures, because a database timeout should retry and a malformed body should not. The parking queue is the important half: a message that vanishes is worse than one that waits, and the alert on parking queue depth is how you learn a consumer has a bug before the customer does. Never requeue forever, and never silently drop on failure. The mistake people make is catching every exception and requeueing, which converts one bad message into a cluster wide incident as the loop spins on every consumer at once.",
+ "code": """# retry with a ceiling, then park the message where a human will see it
+import json, pika
+
+MAX_ATTEMPTS = 3
+
+def parse(body):
+    order = json.loads(body)
+    if "order_id" not in order:
+        raise ValueError("order_id missing")
+    return order
+
+conn = pika.BlockingConnection(pika.ConnectionParameters("rabbit.internal", heartbeat=30))
+ch = conn.channel()
+
+def on_message(ch, method, props, body):
+    headers = dict(props.headers or {})
+    attempts = int(headers.get("x-attempts", 0))
+    try:
+        order = parse(body)
+        print("handled", order["order_id"])
+        ch.basic_ack(method.delivery_tag)
+        return
+    except ValueError as exc:
+        reason = str(exc)
+    attempts += 1
+    if attempts < MAX_ATTEMPTS:
+        headers["x-attempts"] = attempts
+        headers["x-last-error"] = reason
+        ch.basic_publish(exchange="orders.retry", routing_key="retry30", body=body,
+                         properties=pika.BasicProperties(delivery_mode=2, headers=headers))
+        print("retry", attempts, "for", props.message_id, "reason:", reason)
+    else:
+        headers["x-last-error"] = reason
+        ch.basic_publish(exchange="orders.parking", routing_key="parked", body=body,
+                         properties=pika.BasicProperties(delivery_mode=2, headers=headers))
+        print("parked", props.message_id, "after", attempts, "attempts")
+    ch.basic_ack(method.delivery_tag)     # the retry copy is published, so this one is done
+
+ch.basic_qos(prefetch_count=20)
+ch.basic_consume(queue="orders.work", on_message_callback=on_message)
+ch.start_consuming()""",
+})
+
+C.append({
+ "name": "Priority queues",
+ "lang": "python",
+ "body": "A priority queue lets a message jump ahead of the backlog. Declare the queue with x-max-priority set to a small number, typically five or ten, then publish with the priority property and the broker serves the highest priority available first. The number of levels is capped by the declaration and each level costs memory and CPU, so ten is plenty and two hundred and fifty five is a mistake. The critical detail is that priority only matters when there is a backlog: if consumers are idle, a message is delivered the moment it arrives regardless of priority, so priorities do nothing on a queue that keeps up. A low priority message that sits behind a stream of high priority ones can starve indefinitely, so give it an age based escape or move bulk work to its own queue. Classic queues support priorities directly; quorum queues gained priority support only in recent releases, so check your version before designing around it, and prefer two separate queues with different consumer counts when the distinction is coarse. The mistake people make is setting a priority on the message without declaring x-max-priority on the queue, which silently ignores it and leaves everyone convinced priorities are broken.",
+ "code": """# priorities only bite when there is a backlog, and the queue must declare the levels
+import json, pika
+
+conn = pika.BlockingConnection(pika.ConnectionParameters("rabbit.internal", heartbeat=30))
+ch = conn.channel()
+
+ch.queue_declare(queue="orders.work", durable=True, arguments={
+    "x-queue-type": "classic",
+    "x-max-priority": 10,            # a small number of levels, fixed at declaration
+})
+
+def publish(ch, order_id, priority):
+    ch.basic_publish(
+        exchange="orders",
+        routing_key="work",
+        body=json.dumps({"order_id": order_id}).encode(),
+        properties=pika.BasicProperties(delivery_mode=2, priority=priority, message_id=order_id),
+    )
+
+publish(ch, "ord-bulk-1", 1)        # backfill work
+publish(ch, "ord-bulk-2", 1)
+publish(ch, "ord-vip-1", 9)         # jumps ahead of the two above, if they are still queued
+
+def on_message(ch, method, props, body):
+    order = json.loads(body)
+    print("served", order["order_id"], "priority", props.priority)
+    ch.basic_ack(method.delivery_tag)
+
+ch.basic_qos(prefetch_count=1)
+ch.basic_consume(queue="orders.work", on_message_callback=on_message)
+ch.start_consuming()""",
+})
+
+C.append({
+ "name": "Streams and shovels",
+ "lang": "bash",
+ "body": "A stream is a different queue type with a different promise: it is an append only log that keeps messages after they are consumed, so several independent consumers can read the same data and a new consumer can start from the beginning. Consumers track an offset instead of removing messages, with x-stream-offset set to first, last, next or a timestamp, and retention is by size or age rather than by acknowledgement. That makes streams the right tool for an event log several services replay, and the wrong tool for a work queue where each message must be handled once by one worker. Super streams split a large stream into partitions by a hash of the routing key, which gives ordering per key and parallelism across keys. A shovel is a separate mechanism: a plugin that consumes from a source and republishes to a destination, on the same broker or a different one, which is how you migrate a queue between clusters, bridge two regions, or feed a queue from a broker you do not control. Shovels are configured as runtime parameters, so they survive restarts without a client process. The mistake people make is reaching for a stream to replace a work queue and then discovering that nothing stops two consumers from handling the same message.",
+ "code": """# a stream that several services replay, and a shovel that bridges two brokers
+rabbitmq-plugins enable rabbitmq_stream rabbitmq_shovel rabbitmq_shovel_management
+
+# a stream: keep a week of events, let each consumer pick its own offset
+rabbitmqadmin declare queue name=events.log durable=true \\
+  arguments='{"x-queue-type":"stream","x-max-age":"7D","x-stream-max-segment-size-bytes":104857600}'
+
+# consumer A reads history from the beginning, consumer B only new events
+rabbitmqadmin get queue=events.log ackmode=reject_requeue_true count=10 \\
+  arguments='{"x-stream-offset":"first"}'
+rabbitmqadmin get queue=events.log ackmode=reject_requeue_true count=10 \\
+  arguments='{"x-stream-offset":"next"}'
+
+# a shovel: orders from the old cluster into the new one, running inside the broker
+rabbitmqctl set_parameter shovel orders-bridge '{
+  "src-uri": "amqp://svc-shovel:$SHOVEL_PASS@old-rabbit.internal",
+  "src-queue": "orders.work",
+  "dest-uri": "amqp://svc-shovel:$SHOVEL_PASS@new-rabbit.internal",
+  "dest-queue": "orders.work",
+  "src-delete-after": "never",
+  "ack-mode": "on-confirm",
+  "prefetch-count": 100
+}'
+
+rabbitmqctl list_parameters -p / | grep shovel
+rabbitmqctl eval 'rabbit_shovel_status:status().'""",
+})
+
+C.append({
+ "name": "Security: vhosts, users, TLS",
+ "lang": "bash",
+ "body": "A vhost is a namespace: exchanges, queues and bindings with the same name in two vhosts are different objects, and permissions are granted per vhost. That is the isolation boundary, so give each environment and each tenant group its own vhost rather than trying to separate them with naming conventions. A user gets three permissions per vhost, configure, write and read, each a regular expression matched against the resource name: write is publishing, read is consuming, configure is declaring or deleting. Grant a service user the narrowest regex that covers its own queues, not the catch all dot star that every tutorial shows. The guest account exists for local development and is restricted to localhost by default, which is a safety net, not a plan: delete it or leave it alone and never ship it. Use TLS on port 5671 with peer verification and a real certificate chain, and use client certificates when you want mutual authentication instead of a password in an environment variable. Tags decide what a user can do in the management UI, so a monitoring user gets the monitoring tag and nothing else. The mistake people make is one shared user with full permissions across every vhost, which means a leak in a test service is a full production compromise and no audit trail tells you which service did it.",
+ "code": """# one vhost per environment, one user per service, narrow regexes, TLS on 5671
+rabbitmqctl add_vhost orders-prod
+rabbitmqctl add_vhost orders-staging
+
+rabbitmqctl add_user svc-billing "$(openssl rand -base64 32)"
+rabbitmqctl add_user svc-monitor "$(openssl rand -base64 32)"
+
+# configure, write, read: regexes over resource names, not the catch all
+rabbitmqctl set_permissions -p orders-prod svc-billing \\
+  '^billing\\..*' '^billing\\..*|^orders$' '^billing\\..*'
+rabbitmqctl set_permissions -p orders-prod svc-monitor '^$' '^$' '^$'
+rabbitmqctl set_user_tags svc-monitor monitoring
+
+# the guest account is localhost only; do not build on it
+rabbitmqctl delete_user guest
+
+# TLS: server certificate plus peer verification, and optionally client certs
+cat > /etc/rabbitmq/rabbitmq.conf <<'CONF'
+listeners.ssl.default = 5671
+ssl_options.cacertfile = /etc/rabbitmq/certs/ca.pem
+ssl_options.certfile   = /etc/rabbitmq/certs/server.pem
+ssl_options.keyfile    = /etc/rabbitmq/certs/server-key.pem
+ssl_options.verify     = verify_peer
+ssl_options.fail_if_no_peer_cert = false
+auth_mechanisms.1 = EXTERNAL
+auth_mechanisms.2 = PLAIN
+CONF
+
+rabbitmqctl list_permissions -p orders-prod
+rabbitmqctl status | grep -A3 listeners""",
+})
+
+PAGE["concepts"] = C
+
+PAGE["mistakes"].extend([
+ {
+  "title": "One shared user with full permissions on every vhost",
+  "wrong": "Every service authenticates as the same administrator user with configure, write and read set to the catch all regex on the default vhost, and the password sits in a shared config file.",
+  "right": "One vhost per environment, one user per service, permissions scoped to that service's own queue and exchange names, and TLS with peer verification in front of it.",
+  "why": "A shared user means a leak anywhere is a compromise everywhere, and no log line tells you which service published the bad message. The vhost boundary is the only isolation RabbitMQ gives you.",
+ },
+ {
+  "title": "Requeueing every failure forever",
+  "wrong": "The handler catches every exception and calls basic_nack with requeue true, so a malformed message spins between the broker and the consumer thousands of times a second.",
+  "right": "Separate retryable from permanent failures, cap attempts with the x-death count or an attempts header, and dead letter to a parking queue that alerts on depth.",
+  "why": "One poison message consumes every consumer's capacity and looks like high throughput in the metrics, because deliveries and redeliveries are both climbing.",
+ },
+ {
+  "title": "A durable queue with transient messages",
+  "wrong": "The queue is declared durable, the exchange is durable, and basic_publish is called with no properties, so every message is delivery mode one and disappears on restart.",
+  "right": "Durable queue, persistent messages with delivery mode two, quorum queues for anything critical, and publisher confirms so the producer knows the broker took it.",
+  "why": "Durability is three separate promises. Any one of them missing means the queue survives the restart and the messages do not.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "A queue has a growing backlog but consumers are attached. How do you find the cause?",
+  "a": "Compare ready and unacked against the deliver rate. If ready grows while the deliver rate is flat and unacked sits at the prefetch count, the handlers are blocked downstream, so look at the database or the API they call. If the deliver rate is high but messages keep coming back, look at the redelivery rate for poison messages. Consumer utilisation tells you whether the consumers are actually busy or idle waiting on the broker."},
+ {"q": "How do you make a queue survive the loss of a node?",
+  "a": "Use a quorum queue, declared with x-queue-type quorum, which replicates through a Raft log to a majority of nodes and only confirms a publish once a majority has it. Classic queues, mirrored or not, do not give you that in current versions. Clients also need a node list or a load balancer with reconnection and heartbeats, because a leader change can fail a publish once."},
+ {"q": "Why does a poison message take down a consumer fleet?",
+  "a": "Because requeue puts the message back at the head of the queue and the broker redelivers it immediately to whichever consumer is free, so one bad payload can occupy every consumer at once while delivery counts look healthy. The fix is a retry ceiling with a parking queue and an alert, plus separating permanent from transient failures so only real retries retry."},
+ {"q": "When would you use a stream instead of a queue?",
+  "a": "When several independent consumers need the same events, or a new consumer needs to replay history, because a stream keeps messages after delivery and each consumer tracks its own offset. A queue deletes on acknowledgement and is built for work that one worker handles once. Streams also give ordering per key through super stream partitions, which a queue only approximates."},
+ {"q": "How do you set up a retry delay in RabbitMQ without an external scheduler?",
+  "a": "A retry queue with a message TTL and a dead letter exchange pointing back at the work exchange. The message waits out the TTL, expires, and is republished to the work queue, which gives you a fixed delay per queue. The x-death header carries the attempt count so the handler can park the message after a ceiling. Per-message TTL is only evaluated at the head of the queue, so use one retry queue per delay length."},
+ {"q": "What does prefetch actually control, and what goes wrong at each extreme?",
+  "a": "It caps unacked deliveries per consumer. Prefetch one gives fair round robin and low memory but can leave a consumer idle between fast messages. A very high prefetch keeps every consumer busy but piles messages into memory and makes one slow consumer hold a large slice of the queue. Zero means unlimited, which lets a single consumer grab the whole queue and makes failure recovery slow."},
+ {"q": "How do you migrate a queue from one cluster to another with no downtime?",
+  "a": "Run a shovel from the old queue to the new one, configured as a runtime parameter with ack-mode on-confirm so a message is only removed from the source after the destination confirms it. Point new producers at the new cluster, let the shovel drain the old queue, then remove it. Consume from both during the overlap, or drain the old queue into the new one before moving consumers."},
+ {"q": "Why is one shared administrator user a bad idea, and what do you replace it with?",
+  "a": "It makes every service a full compromise of every vhost and leaves you with no way to attribute an action. Replace it with a vhost per environment, a user per service, permissions scoped to that service's own names with explicit regexes, tags limited to what the user needs, TLS with peer verification, and client certificates where you want mutual auth without a shared password."},
+])
+
+INTERVIEW_KINDS.extend(["debugging", "system design", "debugging", "practical", "practical", "practical", "system design", "fundamentals"])
+
+PAGE["concepts"][7]["code"] = PAGE["concepts"][7]["code"].replace(
+    "age_seconds: (.head_message_timestamp | .),", "oldest_message: .head_message_timestamp,")
