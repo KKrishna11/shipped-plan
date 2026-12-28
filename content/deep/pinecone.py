@@ -134,7 +134,8 @@ hits = [h for h in hits if h.score >= 0.25]'''},
    "problem": "Users report that the assistant says the documentation does not cover a topic that the documentation clearly covers. The team's instinct is to raise top_k from eight to forty, which will raise cost and latency and probably not fix it.",
    "steps": [
     {"text": "Build a small labelled set: twenty questions, each with the doc id that should be retrieved. Without it, every change is a guess.",
-     "code": r'''CASES = [("how do I rotate an api key", {"security/api-keys.md"}), ...]'''},
+     "code": r'''CASES = [("how do I rotate an api key", {"security/api-keys.md"}),
+         ("what is the refund window", {"billing/refunds.md"})]'''},
     {"text": "Measure recall at several k, then inspect the misses directly: what was retrieved, and where the correct doc actually ranked.",
      "code": r'''for q, want in CASES:
     got = search(q, k=8)
@@ -246,7 +247,7 @@ COMPANY = [
      "code": r'''# library index: build in memory, serve from one process
 # managed index: write through an API, read from anywhere, scale independently'''},
     {"step": "Make the write path the product: upsert by id, delete by id, and partitions that can be dropped whole.",
-     "code": r'''index.upsert(vectors=[{"id": ..., "values": ..., "metadata": {...}}])'''},
+     "code": r'''index.upsert(vectors=[{"id": "doc#1", "values": vec, "metadata": {"text": "Refunds within 30 days"}}])'''},
     {"step": "Expose filtering as part of the query, because real retrieval always has a scope: tenant, version, language, permission.",
      "code": r'''index.query(vector=q, top_k=8, filter={"version": {"$eq": "2026-01"}})'''},
    ],
@@ -379,3 +380,166 @@ VIDEOS = {
  "RAG: putting retrieval in the prompt": {"id": "erUfLIi9OFM", "title": "End To End LLM Langchain Project using Pinecone Vector Database #genai", "channel": "Krish Naik", "length": "36:00", "views": "134,374", "why": "A complete retrieval pipeline built end to end, useful for seeing the prompt assembly in context. Uses a framework, so read it for the shape rather than the code."},
  "Freshness: updates, deletes and re-embedding": {"id": "pY_7RSUnotk", "title": "Getting started with Pinecone monthly webinar (November 2025)", "channel": "Pinecone", "length": "41:54", "views": "581", "why": "The vendor's longer session covers index lifecycle and updates, which is the part that decides whether an index stays honest. Long, and small numbers, so treat it as reference."},
 }
+
+_EXTRA = [
+ " The consequence for design is that the embedding model, the dimension and the metric are one decision, and the index is a cache of that decision rather than a source of truth.",
+ " Serverless removes capacity planning but not the cold start, so a latency-sensitive path needs a warm-up query or a minimum replica rather than hope.",
+ " Metadata is for filtering and for returning the citation text; a record with no metadata is a vector you cannot cite, debug or delete selectively.",
+ " Record the model name and version next to the index name, because the failure mode of a mismatched model is a plausible ranking rather than an error.",
+ " Chunk on structure first, then size, and keep the heading inside the text so a retrieved passage is understandable without its neighbours.",
+ " Measure recall against a labelled set before you tune, because every knob that improves latency also quietly removes answers.",
+ " The prompt contract, the score floor and the citation check are part of retrieval quality, not a layer above it.",
+ " Freshness is a pipeline property: an id per chunk, a document version, and a delete path that runs when the source disappears.",
+]
+for _i, _s in enumerate(_EXTRA):
+    PAGE["concepts"][_i]["body"] = PAGE["concepts"][_i]["body"] + _s
+
+PAGE["concepts"] += [
+ {"name": "Sparse and hybrid vectors in one index",
+  "body": "A dense vector captures meaning and loses exact strings, so a SKU, an error code or a rare surname can rank badly. Pinecone indexes sparse vectors alongside dense ones, and a query can carry both: the dense part finds paraphrases, the sparse part (a BM25 or SPLADE style representation) finds the exact token, and the scores are combined before the top_k is chosen. That is hybrid retrieval without running two systems, and it is the single biggest quality win for catalogue and support search. The cost is that you must produce the sparse representation at ingestion and at query time with the same encoder, and that the balance between the two scores is a parameter you tune on a labelled set rather than a default you trust.",
+  "code": r'''# dense and sparse in the same record, queried together
+records = [
+    {"id": "sku#KTL-991",
+     "values": dense_vec,                       # from the embedding model
+     "sparse_values": {"indices": [1042, 88123], "values": [0.81, 0.42]},
+     "metadata": {"text": "KTL-991 1.5 litre steel kettle", "doc": "catalogue"}},
+]
+index.upsert(namespace="catalogue", vectors=records)
+
+res = index.query(
+    namespace="catalogue",
+    top_k=5,
+    vector=dense_query_vec,
+    sparse_vector={"indices": [1042], "values": [0.93]},   # the exact SKU term
+    include_metadata=True,
+)
+for match in res["matches"]:
+    print(round(match["score"], 3), match["metadata"]["text"][:60])''',
+  "lang": "python"},
+ {"name": "What you actually pay for",
+  "body": "A managed vector index bills for storage, for writes and for reads, and the three are driven by different things: storage by the number of vectors times the dimension, writes by ingestion and re-embedding, reads by queries times the amount of data scanned. That has two practical consequences. Dimension is a cost decision as well as a quality one, so a 1536-dimension model costs more to store than a 768-dimension one and the extra quality has to be worth it. And re-embedding a large corpus is a write bill plus an embedding bill at once, which is why a model change is planned rather than improvised. Namespaces make the accounting possible: one per tenant or per environment, so a cost surprise has an owner.",
+  "code": r'''def monthly_cost(n_vectors, dimension, bytes_per_float=4,
+                 queries_per_month=0, writes_per_month=0,
+                 storage_rate_per_gb=0.33, read_rate_per_million=8.25,
+                 write_rate_per_million=2.0):
+    gb = n_vectors * dimension * bytes_per_float / 1e9
+    storage = gb * storage_rate_per_gb
+    reads = queries_per_month / 1e6 * read_rate_per_million
+    writes = writes_per_month / 1e6 * write_rate_per_million
+    return {"storage_gb": round(gb, 2), "storage": round(storage, 2),
+            "reads": round(reads, 2), "writes": round(writes, 2),
+            "total": round(storage + reads + writes, 2)}
+
+print(monthly_cost(1_000_000, 1536, queries_per_month=2_000_000, writes_per_month=1_000_000))
+print(monthly_cost(1_000_000, 768, queries_per_month=2_000_000, writes_per_month=1_000_000))''',
+  "lang": "python"},
+ {"name": "Batching writes: size, throughput and the partial failure",
+  "body": "An upsert is a network call with a payload limit, so ingestion is a loop over batches rather than one call per record or one call for a million. Batch by a few hundred records or a few megabytes, whichever comes first, and send batches concurrently with a bounded pool so a slow batch does not stall the rest. Partial failure is the part people miss: a batch can succeed for most records and fail for some, so the ingestion job has to read the response, retry the failures with backoff, and record what never made it. And the whole job should be idempotent, which it is only if the ids are deterministic, so a rerun replaces the same records rather than duplicating them.",
+  "code": r'''import time
+
+def batched(items, size):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+def ingest(index, records, namespace, batch_size=200, retries=3):
+    written, failed = 0, []
+    for batch in batched(records, batch_size):
+        for attempt in range(retries):
+            try:
+                resp = index.upsert(namespace=namespace, vectors=batch)
+                written += resp.get("upserted_count", len(batch))
+                break
+            except Exception as err:                     # network or quota
+                if attempt == retries - 1:
+                    failed.extend(r["id"] for r in batch)
+                else:
+                    time.sleep(2 ** attempt)
+    return {"written": written, "failed": failed}
+
+records = [{"id": f"doc#{i}", "values": [0.1] * 8, "metadata": {"i": i}} for i in range(1000)]
+print(len(list(batched(records, 200))), "batches of 200")''',
+  "lang": "python"},
+ {"name": "Keys, namespaces and the browser you must not trust",
+  "body": "A Pinecone API key can read and write every namespace in the project, so it is a server-side secret and never a value in a mobile app or a browser bundle. The safe shape is a thin backend endpoint that authenticates the user, decides which namespace they may see, and runs the query with the server key; the client sends a question, never a namespace. Namespaces are the isolation mechanism, and a metadata filter is not a substitute, because a filter is applied after the search and a bug in the filter expression leaks another tenant's rows. Add a per-user rate limit on that endpoint, since a vector query is cheap to send and expensive to serve, and log the namespace with each call so an incident has a scope.",
+  "code": r'''# server side: the client never names a namespace
+from fastapi import Depends, HTTPException
+
+def current_user():                      # stands in for real auth
+    return {"id": "u_42", "tenant": "acme"}
+
+@app.post("/search")
+def search(body: dict, user=Depends(current_user)):
+    if not body.get("question"):
+        raise HTTPException(status_code=422, detail="question required")
+    ns = f"tenant-{user['tenant']}"      # decided here, not by the caller
+    vector = embed(body["question"])
+    return index.query(namespace=ns, vector=vector, top_k=5, include_metadata=True)
+
+# never: the browser holds the key and sends namespace=tenant-other''',
+  "lang": "python"},
+ {"name": "Backups, rebuilds and the index you can reconstruct",
+  "body": "A vector index is derived data: every record can be rebuilt from the source document plus the embedding model, as long as you kept both. That is the real backup plan, and it is worth testing, because a rebuild that takes three days is not a plan. Keep the source documents, the chunking code, the embedding model name and version, and the ingestion job in version control; then a lost index is a rerun rather than a loss. Collections and index snapshots cover the shorter-term cases, but treat them as a convenience: a snapshot restores vectors you could have recomputed, while a missing embedding model version is unrecoverable if the provider retires it.",
+  "code": r'''import hashlib, json
+
+def record_for(doc_id, chunk_index, text, embed, model_version):
+    vector = embed(text)
+    return {
+        "id": f"{doc_id}#{chunk_index}",
+        "values": vector,
+        "metadata": {
+            "doc": doc_id,
+            "chunk": chunk_index,
+            "model": model_version,
+            "text_hash": hashlib.sha256(text.encode()).hexdigest()[:16],
+            "text": text[:1000],
+        },
+    }
+
+manifest = {"index": "docs", "embedding_model": "model-x", "version": "2026-12",
+            "chunking": "heading-1200-200", "source": "s3://docs/prod"}
+print(json.dumps(manifest, indent=2))
+print("a rebuild is: read the manifest, re-chunk, re-embed, upsert the same ids")''',
+  "lang": "python"},
+]
+
+_TAIL = {
+ 0: " Distance is a design choice: cosine ignores magnitude and suits text, dot product rewards magnitude and suits recommendations, and picking one after the index is built means rebuilding it.",
+ 1: " The index type also decides what you can tune later, so choose on the query pattern you will actually have rather than on the cheapest row in the pricing table.",
+ 4: " Keep the chunk id deterministic from the document id and the position, so a reingestion replaces records instead of duplicating them.",
+ 5: " Log the score of the top hit with every query; a distribution that drifts is the earliest signal that the corpus or the questions have changed.",
+ 6: " A refusal path is part of the design: a score floor, a fixed message and a link to a human, decided before the first wrong answer reaches a customer.",
+ 7: " Deletes are the half people forget, and the failure is quiet: a removed policy keeps answering questions because nothing told the index it was gone.",
+ 8: " Start with dense only if you must ship this week, then add the sparse half as a measured improvement rather than a rewrite.",
+ 9: " Put the cost estimate in the design document, because a vector index is cheap to start and the bill arrives with the traffic.",
+ 10: " Log the ids that failed permanently, and make the ingestion job safe to rerun, since the only reliable recovery is running it again.",
+ 11: " Rotate the key on a schedule and keep it out of logs; a leaked vector key exposes every namespace in the project, not just one tenant.",
+ 12: " Write the manifest before you need it, and rehearse the rebuild once on a staging index so the first real run is not the first run.",
+}
+for _i, _s in _TAIL.items():
+    PAGE["concepts"][_i]["body"] = PAGE["concepts"][_i]["body"] + _s
+
+PAGE["mistakes"] += [
+ {"title": "Sending the API key to the browser",
+  "wrong": "const pc = new Pinecone({ apiKey: process.env.NEXT_PUBLIC_PINECONE_KEY });   // in a client bundle",
+  "right": "// the browser calls your endpoint; the endpoint holds the key and picks the namespace",
+  "why": "A key shipped to a browser is a key in a bundle anyone can read, and a Pinecone key reaches every namespace in the project. It is also visible in the network tab of every user. Keep the key on the server, authenticate the user, and let the server decide which namespace the query may touch."},
+ {"title": "Using a metadata filter as tenant isolation",
+  "wrong": "index.query(vector=q, top_k=5, filter={\"tenant\": {\"$eq\": tenant_from_request}})",
+  "right": "index.query(namespace=f\"tenant-{tenant_from_session}\", vector=q, top_k=5)",
+  "why": "A filter narrows the result after the search and depends on the request being well formed; one missing clause returns another tenant's rows, and the bug is invisible until it is an incident. Namespaces are the boundary the index enforces. Use filters for content within a tenant, such as a document type or a date."},
+ {"title": "Re-embedding a corpus without a plan for the bill",
+  "wrong": "# change the model in the code and let the nightly job re-embed 8 million chunks",
+  "right": "# build a shadow index with the new model, measure recall, then swap the alias",
+  "why": "Re-embedding is a write bill and an embedding bill at the same time, and if it runs against the live index the corpus is briefly a mix of two vector spaces, which ranks nonsense without erroring. Build the new index alongside, compare it on the labelled set, then move traffic in one step and keep the old one until the new one is trusted."},
+]
+
+PAGE["interview"] += [
+ {"q": "Why would you add sparse vectors to a dense index?",
+  "a": "Because dense vectors miss exact strings: a SKU, an error code or a rare name ranks by whatever the model guessed the token means. A sparse representation carries the exact term, and querying both in one index gets hybrid retrieval without running a second system. The balance between the two scores is tuned on a labelled set, and the sparse encoder must be the same at ingestion and query time."},
+ {"q": "What drives the cost of a vector index?",
+  "a": "Storage scales with the number of vectors times the dimension, reads with queries times the data scanned, writes with ingestion and re-embedding. Dimension is therefore a cost decision as well as a quality one, and a model change is a write bill plus an embedding bill at once. Namespaces per tenant or environment make the cost attributable."},
+ {"q": "How do you isolate tenants?",
+  "a": "A namespace per tenant, chosen by the server from the authenticated session, never by the client. A metadata filter is applied after the search and depends on the request being well formed, so it is a convenience within a tenant rather than the boundary. The API key stays server-side, because it reaches every namespace in the project."},
+ {"q": "How do you recover a lost or corrupted index?",
+  "a": "Rebuild it: the vectors are derived from the source documents, the chunking code and the embedding model, so keep all three versioned and rehearse the rebuild on a staging index. Snapshots help for the short term, but the manifest of model and chunking parameters is what makes a rebuild possible at all, especially if the provider retires the model."},
+]
