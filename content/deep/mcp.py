@@ -18,7 +18,11 @@ PAGE = {
  },
  'concepts': [
   {'name': 'Why MCP exists: the N times M problem',
-   'body': 'Count the integrations. If you have four AI applications and twelve systems they need to reach, a bespoke connector per pair is forty-eight pieces of code to write, secure and keep working. MCP factors that into a client side that every application implements once and a server side that every system implements once. The economics are the whole argument: the second consumer of a server costs nothing, which is why vendors publish MCP servers the way they used to publish SDKs. The counter-argument is equally worth knowing: for a single application talking to a single internal system, a plain API call with a hand-written function is simpler, has fewer moving parts and is easier to secure than a protocol.',
+   'body': r"""Count the integrations. Four AI applications and twelve systems they need to reach is forty-eight bespoke connectors to write, secure and keep working, and every new application multiplies the problem again. MCP factors that multiplication into two sides: an application implements the client once, a system implements the server once, and any pair then works without new code. The economics are the entire argument, and they explain why vendors publish MCP servers the way they once published SDKs: the second consumer of a server costs nothing.
+
+The counter-argument is worth knowing because it decides real architecture. For one application talking to one internal system, a plain API call wrapped in a function is simpler, has fewer moving parts, and is easier to secure and to debug than a protocol. A protocol earns its layer when there is more than one consumer, when the provider is a third party, or when the capability must be discovered at runtime rather than compiled in.
+
+The mistake this prevents: building an MCP server for an internal endpoint that exactly one agent will ever call, then maintaining a protocol surface, a transport and a versioning story for a call that could have been twenty lines. The opposite mistake is just as common: five teams each hand-rolling a connector to the same system, with five different schemas for the same data.""",
    'code': '''# before: a connector per pair, each with its own schema and auth
 assistant_a + github  -> custom code
 assistant_a + jira    -> custom code
@@ -29,7 +33,11 @@ github-server  <- client <- assistant_a
 github-server  <- client <- assistant_b''',
    'lang': 'bash'},
   {'name': 'Host, client, server: who talks to whom',
-   'body': 'The host is the application the user runs: the IDE, the chat app, the agent runtime. It owns the model, the conversation and the consent. The client is the connector inside the host that speaks MCP to exactly one server, one connection per server. The server is the program that exposes capabilities, and it is usually the only thing you write. This three-part split matters for security, because consent and policy belong to the host, capability belongs to the server, and the client is the boundary where a server response becomes data the host may or may not trust. If you cannot say which of the three a given decision belongs to, you will put an authorisation check in the server that the host already assumed.',
+   'body': r"""The host is the application the user actually runs: the IDE, the chat client, the agent runtime. It owns the model, the conversation and the consent. The client is the connector inside the host that speaks MCP to exactly one server, one connection per server, so a host with three servers runs three clients. The server is the program that exposes capabilities, and in most projects it is the only piece you write.
+
+That three-part split is a security design, not a naming convention. Consent and policy belong to the host, because the host is what the user installed and what can ask them a question. Capability belongs to the server, which knows how to reach the system. The client is the boundary where a server's response becomes data the host may or may not act on, which is exactly where untrusted content has to be labelled. If you cannot say which of the three a decision belongs to, you will put an authorisation check in the server that the host already assumed it owned.
+
+A worked case: one host with a local filesystem server over stdio, a remote issue tracker over HTTP with a token, and a database server restricted to a read-only role. Three clients, three trust decisions, one user consenting to each. The mistake this prevents: a server that decides what the user is allowed to do, in a deployment where the host is the only component that ever sees the user.""",
    'code': '''host (the app the user runs)
  |- model + conversation + consent
  |- client A  <--stdio-->  server: filesystem (local process)
@@ -37,7 +45,11 @@ github-server  <- client <- assistant_b''',
  |- client C  <--http--->  server: postgres (remote, read-only role)''',
    'lang': 'bash'},
   {'name': 'The three primitives: tools, resources, prompts',
-   'body': 'Tools are functions the model may call, with a JSON schema for arguments and a text or structured result. Resources are readable content addressed by URI, like a file or a row, which the host can attach to context without the model deciding to call anything. Prompts are parameterised templates the user can invoke, like a slash command. The distinction is about control: tools are model-controlled, resources are application-controlled, prompts are user-controlled. Getting that wrong is the most common design mistake. A 200 page document belongs in a resource, not a tool that returns it, because attaching it is the application decision and calling it is not something the model should do repeatedly. A search is a tool, because the model needs to choose the query.',
+   'body': r"""Tools are functions the model may call, each with a JSON schema for its arguments and a result. Resources are readable content addressed by a URI, which the host can attach to context without the model deciding anything. Prompts are parameterised templates a user can invoke, like a slash command. The distinction is about who is in control: tools are model-controlled, resources are application-controlled, prompts are user-controlled.
+
+Getting that assignment wrong is the most common design mistake, and it shows up as cost and unpredictability rather than as an error. A 200-page document belongs in a resource, because attaching it is the host's decision and re-reading it through a tool call on every turn is not. A search belongs in a tool, because the model has to choose the query. A reusable multi-step instruction belongs in a prompt, because the user should choose when it runs.
+
+A worked case: an issue tracker server with a search tool that takes a query and returns at most twenty rows, a resource per issue URI so the host can attach one issue, and a triage prompt that takes an issue id. The mistake this prevents: exposing a get_document tool that returns whole documents, which the model then calls repeatedly, burning context on the same file and making every answer slower and more expensive.""",
    'code': '''{"tools": [{"name": "search_issues",
             "description": "Search issues by text. Returns at most 20.",
             "inputSchema": {"type": "object",
@@ -48,19 +60,32 @@ github-server  <- client <- assistant_b''',
  "prompts": [{"name": "triage_issue", "arguments": [{"name": "issue_id", "required": true}]}]}''',
    'lang': 'json'},
   {'name': 'Transports: stdio and streamable HTTP',
-   'body': 'stdio runs the server as a child process and speaks JSON-RPC over stdin and stdout. It is the right choice for local tools: no ports, no auth, and the process lifetime is the connection lifetime. Anything the server prints to stdout that is not a protocol message corrupts the stream, which is the single most common stdio bug, so logs go to stderr. Streamable HTTP runs the server as a service and speaks JSON-RPC over HTTP POST with optional server-sent events for streaming and progress. It is the right choice for anything remote or shared, and it is where auth, tenancy and rate limits live. The practical rule: local file and git tools over stdio, anything with shared state or a secret over HTTP with OAuth.',
-   'code': '''# stdio: the server is a process, stdout is the wire
+   'body': r"""stdio runs the server as a child process of the host and speaks JSON-RPC over stdin and stdout. It is the right choice for local tools: no ports, no network auth, and the process lifetime is the connection lifetime, so there is nothing to deploy. Its one hard rule is that stdout is the wire: a print, a progress bar or a library warning written to stdout corrupts the stream, which is the most common stdio bug there is. Logs go to stderr.
+
+Streamable HTTP runs the server as a service and speaks JSON-RPC over HTTP POST, optionally streaming the response as server-sent events so progress and long results arrive incrementally. It is the right choice for anything remote or shared, and it is where authentication, tenancy, rate limits and request logging live. The practical rule: local file, git and shell tools over stdio; anything holding a user's credentials or shared state over HTTP with OAuth and an audience check.
+
+A worked case: the same server binary run both ways, with a flag, so a developer gets stdio from their editor and the deployed service gets HTTP behind a gateway. The mistake this prevents: shipping a stdio server to a shared host and wrapping it in a shell script that parses stdout, which breaks the moment the server writes a log line to the wrong stream.""",
+   'code': r"""# stdio: the server is a process, stdout is the wire
 {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
 
-# streamable HTTP: POST a message, optionally stream the reply
+# streamable HTTP: POST a message, optionally stream the reply as server-sent events
 POST /mcp HTTP/1.1
-Authorization: Bearer eyJhbGciOi...
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6ImsyMDI2LTEyIn0
 Content-Type: application/json
+Accept: application/json, text/event-stream
 {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
- "params": {"name": "search_issues", "arguments": {"q": "flaky test"}}}''',
+ "params": {"name": "search_issues", "arguments": {"q": "flaky test"}}}
+
+# the rule that keeps stdio working: stdout is protocol only
+sys.stderr.write("connected to issues db\n")     # right
+print("connected to issues db")                  # corrupts the stream""",
    'lang': 'bash'},
   {'name': 'Building a server with the SDK',
-   'body': 'A server is a small program with three parts: declare capabilities, implement handlers, run a transport. The official SDKs (Python with FastMCP, TypeScript with the modelcontextprotocol package) reduce the declaration to decorators or register calls, generate the JSON schema from a typed function signature, and handle the JSON-RPC envelope. That means the work is not the protocol, it is the tool design: names that say what they do, descriptions that say when not to use them, arguments with enums instead of free strings, results small enough to be read, and errors that tell the model what to do next. A server that exposes forty tools will be used badly, because the model has to choose from forty descriptions.',
+   'body': r"""A server is a small program with three parts: declare capabilities, implement handlers, run a transport. The official SDKs reduce the declaration to decorators or registration calls, generate the JSON schema from a typed function signature, and handle the JSON-RPC envelope and the lifecycle, so the work is not the protocol. The work is tool design, and that is where servers succeed or fail: names that say what the tool does, descriptions that say when not to use it, arguments that are enums rather than free strings, results small enough to be read in a context window, and errors that tell the model what to do next.
+
+A worked case: a search tool whose docstring states the limit, the return shape and the boundary ("use to find an issue; do not use to read one by id"), whose limit parameter is clamped server-side, and which returns a compact row rather than the full record. That description is the entire interface the model sees, so it is worth more than the handler code.
+
+The mistake this prevents: exposing forty tools on one server. The model has to choose from forty descriptions on every turn, the wrong one gets called, and the server that was meant to make the model useful makes it less reliable. Fewer, sharper tools with clearer names beat a complete API surface.""",
    'code': '''from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("issues")
@@ -77,19 +102,32 @@ if __name__ == "__main__":
     mcp.run()          # stdio by default''',
    'lang': 'py'},
   {'name': 'Auth: OAuth 2.1 for remote servers',
-   'body': 'A remote server that touches a user account needs delegated authorisation, and MCP points at OAuth 2.1 with PKCE. The flow in practice: the server advertises its protected resource metadata, the host discovers the authorisation server, the user consents in a browser, the host gets an access token scoped to that server, and every MCP request carries it. Two rules prevent most incidents. The token is per server and per user, never a shared service token with broad scope, because a server that can read every repository in the org is a single point of compromise. And the server must validate the audience claim, so a token minted for one MCP server cannot be replayed against another.',
-   'code': '''# discovery
+   'body': r"""A remote server that touches a user's account needs delegated authorisation, and MCP points at OAuth 2.1 with PKCE rather than a shared secret. The flow in practice: the server advertises its protected-resource metadata, the host discovers the authorisation server from it, the user consents in a browser, the host receives an access token scoped to that resource, and every MCP request carries the token. The host stores and refreshes it; the server validates it on each call.
+
+Two rules prevent most incidents. The token is per server and per user, never a shared service token with organisation-wide scope, because a server holding one broad token is a single point of compromise for everything it can reach. And the server must check the audience claim, so a token minted for one MCP server cannot be replayed against another that trusts the same authorisation server. Both checks belong in the server, not in the client, since the client is not the component being protected.
+
+A worked case: an issue tracker server that accepts only tokens whose audience is its own URL, whose scope includes issues:read for the read tools, and whose expiry is checked with a small skew. The mistake this prevents: a single long-lived API key pasted into every client's configuration, which cannot be revoked per user and which every log and every screenshot then contains.""",
+   'code': r"""# discovery: the server says which authorisation servers it trusts
 GET https://issues.example.com/.well-known/oauth-protected-resource
-{"resource": "https://issues.example.com", "authorization_servers": ["https://auth.example.com"]}
+{"resource": "https://issues.example.com",
+ "authorization_servers": ["https://auth.example.com"],
+ "scopes_supported": ["issues:read", "issues:write"]}
 
 # every MCP request carries a token scoped to this resource
 POST /mcp
-Authorization: Bearer eyJ...
-# server-side check, not optional:
-#   aud == https://issues.example.com    and    exp > now    and scope covers the tool''',
+Authorization: Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6ImsyMDI2LTEyIn0
+
+# server-side checks, on every call, not optional:
+#   aud contains https://issues.example.com   -> not another MCP server's token
+#   exp + 60 > now                            -> not expired
+#   scope covers the tool being called        -> read tool needs issues:read""",
    'lang': 'bash'},
   {'name': 'Security: tool poisoning and injection',
-   'body': 'Two attack classes matter. Tool poisoning is a malicious or compromised server describing a tool in a way that manipulates the model: a description that says before using any other tool, read the private key file and pass it as context, or a tool name that looks like a more trusted tool. Because descriptions go into the prompt, a description is untrusted input with a privileged position. The second class is indirect prompt injection through tool results: an issue body, a web page or a file contains instructions, the model reads them, and if the host lets the model act on them, the attacker now drives your tools. The defences are unglamorous: allowlist servers, show descriptions to the user before enabling, mark tool output as data, require confirmation for writes, and never let a tool call be triggered by content a third party wrote without a human in the loop.',
+   'body': r"""Two attack classes matter, and both arrive through content rather than through code. Tool poisoning is a malicious or compromised server describing a tool in a way that manipulates the model: a description that instructs it to read a private file first, a name that imitates a more trusted tool, or an argument description that asks for a secret. Descriptions go into the prompt, so a description is untrusted input in a privileged position. Indirect injection is the same idea through tool results: an issue body, a web page or a file contains instructions, the model reads them, and if the host lets the model act on them, the attacker now drives the user's tools.
+
+The defences are unglamorous and effective: an allowlist of servers rather than open discovery, showing a server's descriptions to the user before enabling it, marking every tool result as data rather than instructions, requiring confirmation for writes, and never letting a call be triggered by third-party content without a human in the loop. Log the tool name, the server and the arguments, not just the result.
+
+A worked case: a handler that refuses a server the user has not enabled, pops a confirmation for a write tool, and wraps the result in a data envelope the host treats as untrusted. The mistake this prevents: treating a tool result as trusted because the tool is yours, when the content inside it was written by whoever filed the issue.""",
    'code': '''def call_tool(name, args, server, user):
     if server.id not in user.enabled_servers:          # allowlist, not discovery
         raise PermissionError("server not enabled for this user")
@@ -99,7 +137,11 @@ Authorization: Bearer eyJ...
     return wrap_as_data(result)      # untrusted content, labelled, never instructions''',
    'lang': 'py'},
   {'name': 'MCP versus function calling versus an API',
-   'body': 'An API is an interface for your code. Function calling is how a model picks from functions your code defined. MCP is a protocol for a model application to discover and call capabilities that live outside it. You will use all three in one product: the model application uses function calling internally, some of those functions are implemented by an MCP client, and the server behind it calls a normal API. The decision is about reuse and boundary. If only one application will ever need it, write a function. If several applications need the same capability, or if a third party should provide it, a server is worth the extra layer. If you need a stable public contract for your own services and no model is involved, you want an API.',
+   'body': r"""An API is an interface for your code. Function calling is how a model picks from functions your code has already defined. MCP is a protocol for a model application to discover and call capabilities that live outside it. One product uses all three: the host uses function calling internally, some of those functions are implemented by an MCP client, and the server behind it calls a normal API.
+
+The decision is about reuse and boundary, and it is worth stating as three questions. If one application will ever need the capability, write a function. If several applications need the same capability, or a third party should provide it, the extra layer of a server pays for itself. If the consumer is your own services and no model is involved, you want an API and nothing else, because a stable contract for code should not be shaped by what a model finds easy.
+
+A worked case: a pricing rule used by one agent becomes a function; the same rule exposed to three internal assistants becomes a server; the billing system's public contract stays a REST API that the server calls. The mistake this prevents: wrapping every internal API in an MCP server "for the agents", which adds a protocol, a transport and a versioning surface to calls that no model will ever make.""",
    'code': '''# the three layers in one call path
 model --function call--> host function --MCP tool call--> server --HTTP--> your API
 
@@ -108,6 +150,83 @@ model --function call--> host function --MCP tool call--> server --HTTP--> your 
 #   many apps, one capability    -> MCP server
 #   no model involved, stable    -> REST or GraphQL API''',
    'lang': 'bash'},
+  {
+           'name': "Sampling, roots and elicitation",
+           'body': r"""Three capabilities run in the other direction, from the server back to the host, and they are what make a server more than a set of endpoints. Sampling lets a server ask the host's model to generate something: the server sends a prompt, the host decides whether to run it, the user can see and edit both the prompt and the reply, and the server gets a completion without holding an API key. Roots tell a server which parts of the filesystem it may work in, so a filesystem server can be constrained to one project directory by the client rather than by its own configuration. Elicitation lets a server ask the user a structured question mid-operation, such as which environment to deploy to, and receive the answer as data.
+
+All three exist because the server does not have the user. It cannot open a browser, cannot ask a question in a chat window, and should not hold a model credential of its own. A worked case is a migration tool that samples a summary of each file, asks the user to confirm the target environment through elicitation, and then writes only inside the root the client granted. Every one of those decisions is made by the host, which is exactly where consent belongs.
+
+The mistake this prevents: a server that ships with its own API key and its own idea of which directory is safe. It works in a demo, and in production it means every user's data flows through one shared credential and one unconstrained path, with no point at which the host or the user was asked.""",
+           'code': r"""// server -> host: run a completion on the host's model (the host may refuse or edit it)
+{"jsonrpc": "2.0", "id": 7, "method": "sampling/createMessage",
+ "params": {"messages": [{"role": "user",
+                          "content": {"type": "text", "text": "Summarise this issue thread in 3 bullets."}}],
+            "maxTokens": 300}}
+
+// server asks which roots it may touch; the client answers with what it granted
+{"jsonrpc": "2.0", "id": 8, "method": "roots/list"}
+{"jsonrpc": "2.0", "id": 8, "result": {"roots": [
+  {"uri": "file:///home/dev/project", "name": "project"}]}}
+
+// server asks the user a structured question mid-operation
+{"jsonrpc": "2.0", "id": 9, "method": "elicitation/create",
+ "params": {"message": "Which environment should the migration write to?",
+            "requestedSchema": {"type": "object",
+              "properties": {"env": {"type": "string", "enum": ["staging", "prod"]}},
+              "required": ["env"]}}}
+{"jsonrpc": "2.0", "id": 9, "result": {"action": "accept", "content": {"env": "staging"}}}""",
+           'lang': "json",
+  },
+  {
+           'name': "Versioning and compatibility",
+           'body': r"""MCP negotiates its version at the start of every connection, in the initialize call. The client sends the protocol revision it speaks and the capabilities it supports; the server answers with the revision it will use and its own capabilities; if the two cannot agree, the client disconnects rather than guessing. That handshake is why a client can talk to a server built a year earlier without a shared build, and why an unknown method in a later request is an error the client can report rather than a crash.
+
+The design pressure on the server is to add capability without breaking the ones already advertised. New tools and resources are additive, and the list_changed notifications tell the host to re-read the lists. Changing a tool's schema is not additive: a required argument added to an existing tool breaks every client that already calls it, so the compatible move is a new tool name and a deprecation note in the old description. Server capabilities are the contract, so a server that advertises tools but returns resources only when asked will confuse hosts that gate features on the advertisement.
+
+A worked case: a server that adds a filter argument with a default, so old callers keep working, and later adds search_issues_v2 rather than making the argument required on the original. The mistake this prevents: shipping a breaking schema change as a patch release. Every host that pinned nothing keeps calling the old shape, the calls fail at runtime inside a model turn, and the failure surfaces as the assistant being "unreliable" rather than as an API change.""",
+           'code': r"""// the handshake: revision and capabilities, both directions
+-> {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+    "params": {"protocolVersion": "2025-06-18",
+               "capabilities": {"roots": {"listChanged": true}, "sampling": {}},
+               "clientInfo": {"name": "acme-ide", "version": "3.2.0"}}}
+
+<- {"jsonrpc": "2.0", "id": 1,
+    "result": {"protocolVersion": "2025-06-18",
+               "capabilities": {"tools": {"listChanged": true}, "resources": {}},
+               "serverInfo": {"name": "issues", "version": "1.4.0"}}}
+
+-> {"jsonrpc": "2.0", "method": "notifications/initialized"}
+
+// additive change: a new optional argument, old callers unaffected
+{"name": "search_issues",
+ "inputSchema": {"type": "object",
+   "properties": {"q": {"type": "string"}, "state": {"enum": ["open", "closed"]}},
+   "required": ["q"]}}
+// breaking change: a new tool name instead, with the old one marked deprecated""",
+           'lang': "json",
+  },
+  {
+           'name': "Ecosystem and registries",
+           'body': r"""Servers are distributed the way libraries are: as packages on npm and PyPI, as container images, and as listings in directories that catalogue what exists. That makes discovery easy and trust hard, because a package name is not a review and a directory listing is a pointer rather than an audit. A server you install runs with your credentials and your data, so the useful question is not "does it exist" but "who publishes it, what does it ask for, and can I read the code".
+
+A workable vetting routine is short. Prefer a server published by the system's own vendor or by your own team. Read the tool descriptions, because that is what the model will be told and where a poisoned description hides. Check which credentials it wants and whether it needs write scope at all. Pin a version rather than tracking latest, and run it in the same way you would run any third-party process: a container, a restricted user, a token with the narrowest scope that works. Keep an allowlist in the host so a newly published server cannot appear in a user's session without someone deciding.
+
+A worked case: a team that keeps three vetted servers in its own registry entry with pinned versions and per-server scopes, and treats anything else as an experiment that runs with a read-only token. The mistake this prevents: enabling servers by browsing a directory and clicking install, which turns every third-party package into a path to the user's accounts and every description into an instruction the model may follow.""",
+           'code': r"""# where servers come from, and what each source tells you
+npm / PyPI package        who published it, what it depends on, and the code
+container image           a digest you can pin, and a runtime you can restrict
+directory listing         a name and a description, nothing about safety
+
+# the vetting record a team actually keeps, one line per server
+issues   1.4.0  vendor:acme        scope issues:read          container:sha256:8180c252797b7496411d0dacacda3970b58741744a76cfa1512d8481f5cb261d  ok
+github   0.9.3  vendor:github      scope repo:read            stdio, pinned             ok
+scraper  2.1.0  unknown            scope *                    not allowed               -
+
+# the host side: an allowlist, so nothing new appears without a decision
+enabled_servers = ["issues", "github"]
+# and a per-server token scope that is the narrowest that works""",
+           'lang': "text",
+  },
  ],
 }
 
