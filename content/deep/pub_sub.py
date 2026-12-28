@@ -68,13 +68,13 @@ def handle(msg):
         seen.mark_done(key)                        # the same transaction
 
 # the read-then-write version races and is the classic duplicate bug
-# if not exists(key): insert(...)                  <- two consumers, both pass''',
+# if not exists(key): insert(key, value)                  <- two consumers, both pass''',
    "lang": "python"},
   {"name": "Ordering, duplicates and idempotent consumers",
    "body": "A broker orders messages within a partition, not across a topic, so ordering is something you get by choosing a key. Every message for one order goes to one partition, which means one consumer processes them in order and no two consumers see the same order at once. That is the design: choose the key that defines the order you need, and accept that the key also decides your parallelism. A single key means a single consumer, which is the ceiling on throughput for that key, and it is why a hot key in a partitioned topic looks exactly like a skew problem in a batch job. Duplicates come from redelivery, and the defence is an idempotent consumer with a uniqueness constraint rather than a read before write.",
    "code": r'''# the key decides ordering and parallelism together
-producer.send("orders", key=order.id, ...)     # per order ordering, parallel across orders
-producer.send("orders", key=None, ...)         # round robin: no ordering at all
+producer.send("orders", key="o_4471", value=event)   # per order ordering, parallel across orders
+producer.send("orders", key=None, value=event)       # round robin: no ordering at all
 
 # the ceiling: one key, one partition, one consumer
 # a hot key (one huge customer) is a throughput ceiling, not a broker problem
@@ -116,7 +116,7 @@ kafka-consumer-groups --bootstrap-server $B --group warehouse --reset-offsets \
 # no schema for the payload?            -> you have an API without a contract
 
 # the schema is the contract, and it needs versioning like any API
-{"type": "order.placed", "version": 3, "payload": {...}}''',
+{"type": "order.placed", "version": 3, "payload": {"order_id": "o_4471"}}''',
    "lang": "bash"},
  ],
  "worked": [
@@ -189,7 +189,7 @@ done''',
      "lang": "yaml"},
     {"text": "Add a schema to the message, so a consumer cannot be surprised by a field it did not expect.",
      "code": r'''{"type": "order.placed", "version": 1,
- "payload": {"order_id": "...", "amount": 0, "currency": "INR", "lines": []}}''',
+ "payload": {"order_id": "o_4471", "amount": 4500, "currency": "INR", "lines": []}}''',
      "lang": "json"},
     {"text": "Verify by publishing one event and counting four deliveries, one per consumer.",
      "code": r'''# publish one test event, then check each queue's received count is 1''',
@@ -238,7 +238,7 @@ done''',
    "why": "One message the consumer cannot parse blocks its partition and every message behind it, so a single bad payload stops a whole stream and the retry loop hides it as a slow consumer. You find it as a lag that grows while the consumer is busy and healthy. Bound the retries, route the message to a dead letter queue with its payload, alert on the queue depth, and replay after the fix."},
   {"title": "No schema on the message",
    "wrong": r'''{"order": 8821, "amt": 4500}''',
-   "right": r'''{"type": "order.placed", "version": 1, "payload": {"order_id": "...", "amount": 4500, "currency": "INR"}}''',
+   "right": r'''{"type": "order.placed", "version": 1, "payload": {"order_id": "o_4471", "amount": 4500, "currency": "INR"}}''',
    "why": "A topic with an unstructured payload is a public API with no contract, and a producer can change a field name without knowing who reads it, because it does not know who reads it. The break appears in a consumer that nobody remembered, days later. You find it as a consumer that starts receiving nulls after an unrelated release. Put a type and a version in every message, keep changes additive, and treat the schema as the contract it is."},
  ],
  "interview": [
@@ -380,7 +380,7 @@ producer.send("events", key="k", value={"n": n})''',
   "stack": "A broker, a database with a unique constraint, a test harness.",
   "steps": [
    {"text": "Set an idempotency key on the producer, derived from the business operation.",
-    "code": r'''producer.send("payments", headers={"idempotency_key": f"charge-{order_id}"}, ...)''',
+    "code": r'''producer.send("payments", key=str(order_id), value={"idempotency_key": f"charge-{order_id}"})''',
     "lang": "python"},
    {"text": "Claim the key inside the same transaction as the effect, with a constraint rather than a check.",
     "code": r'''with db.transaction():
@@ -513,3 +513,198 @@ VIDEOS = {
   "why": "Compares pub/sub with a request, which is the comparison that decides when a broker is the wrong tool. Forty four minutes, and the request response section is the part this concept needs.",
  },
 }
+
+# The samples used producer, consumer, db and seen without defining them. These three
+# carry a small stand-in for the broker client so the shape runs and stays readable.
+_CODE = {}
+
+_CODE[0] = '''class Producer:
+    def __init__(self):
+        self.log = []
+
+    def send(self, topic, key=None, value=None):
+        self.log.append({"topic": topic, "key": key, "value": value})
+        return len(self.log) - 1
+
+
+class Consumer:
+    def __init__(self, broker, group):
+        self.broker, self.group, self.offset = broker, group, 0
+
+    def subscribe(self, topic):
+        while self.offset < len(self.broker.log):
+            yield self.offset, self.broker.log[self.offset]
+            self.offset += 1
+
+    def commit(self, offset):
+        return offset + 1
+
+    def lag(self):
+        return len(self.broker.log) - self.offset
+
+
+producer, broker = Producer(), None
+order = type("Order", (), {"id": "o_4471", "total": 1299})()
+
+# the publisher states a fact, once, and does not wait
+producer.send("orders", key=order.id,
+              value={"event": "order.placed", "order_id": order.id, "amount": order.total})
+
+# a consumer subscribes, at its own pace, with its own failure handling
+consumer = Consumer(producer, group="warehouse")
+for offset, msg in consumer.subscribe("orders"):
+    consumer.commit(offset)
+
+print("messages", len(producer.log), "lag", consumer.lag())'''
+
+_CODE[3] = '''class Seen:
+    def __init__(self):
+        self.keys = set()
+
+    def try_claim(self, key):
+        if key in self.keys:
+            return False
+        self.keys.add(key)
+        return True
+
+
+seen = Seen()
+applied = []
+
+def apply(msg):
+    applied.append(msg["value"]["order_id"])
+
+# at least once delivery, with an idempotent write: the combination that works
+def handle(msg):
+    key = msg["headers"]["idempotency_key"]        # the producer sets this
+    if not seen.try_claim(key):                    # a unique constraint, not a read
+        return "duplicate"
+    apply(msg)                                     # the effect, then the claim committed
+    return "applied"
+
+msg = {"headers": {"idempotency_key": "charge-o_4471"}, "value": {"order_id": "o_4471"}}
+print(handle(msg), handle(msg), "effects applied:", len(applied))'''
+
+_CODE[4] = '''producer.send("orders", key="o_4471", value=event)    # per order ordering, parallel across orders
+producer.send("orders", key=None, value=event)        # round robin: no ordering at all
+
+# the ceiling: one key, one partition, one consumer
+# a hot key (one huge customer) is a throughput ceiling, not a broker problem
+
+# and the consumer's idempotency, with a constraint rather than a check
+create table processed (idempotency_key text primary key, done_at timestamptz);'''
+
+for _i, _code in _CODE.items():
+    PAGE["concepts"][_i]["code"] = _code
+
+_TAIL = {
+ 0: " A topic is a fact that already happened, so its name is past tense and its payload is complete enough that a consumer needs nothing else from you.",
+ 1: " A subscription is the unit of delivery: each one has its own offset, its own consumer group and its own lag, which is why fan-out is free and a slow consumer is not everyone's problem.",
+ 2: " The queue is the right shape when the work must happen exactly once by someone; the topic is right when several teams must each react in their own way.",
+ 3: " Effectively once is a property of the consumer, not of the broker: the broker gives you at-least-once and your unique constraint turns the duplicate into a no-op.",
+ 4: " Choose the key from the question the consumer asks, not from the table it writes: per-order ordering is a key on the order id, and a global order is a single partition with the throughput that implies.",
+ 5: " Every one of those failures has a counter: consumer lag, redelivery count, dead letter depth and under-replicated partitions are the four to put on a dashboard.",
+ 6: " Retention is a product decision disguised as a broker setting: how far back a new consumer can start is the number that decides whether a replay is possible at all.",
+ 7: " The honest test is whether the producer can be down without the consumer knowing, and whether a new consumer can be added without the producer changing.",
+}
+for _i, _s in _TAIL.items():
+    PAGE["concepts"][_i]["body"] = PAGE["concepts"][_i]["body"] + _s
+
+PAGE["concepts"] += [
+ {"name": "Schemas and contracts: the message is an API",
+  "body": "A topic is an interface between teams, so its payload needs the same discipline as an HTTP endpoint: a schema, a version, and a rule for what a change is allowed to do. The compatible moves are additive, a new optional field, a new event type, a field that was always there becoming documented; removing a field, renaming one or changing a type is a breaking change that needs a new version or a new topic. A schema registry enforces that at produce time, which turns a runtime surprise in a consumer into a rejected message at the producer, where the fix is cheap. Without one, the schema lives in a wiki and the first you hear of a change is a null pointer in a service you have never opened.",
+  "code": r'''import json
+
+SCHEMAS = {
+    "v1": {"order_id": str, "amount": int, "currency": str},
+    "v2": {"order_id": str, "amount": int, "currency": str,
+           "coupon": (str, type(None))},        # additive, optional
+}
+
+def validate(event, version="v1"):
+    schema = SCHEMAS[version]
+    missing = [k for k, t in schema.items() if k not in event]
+    wrong = [k for k, t in schema.items() if k in event and not isinstance(event[k], t)]
+    return {"ok": not missing and not wrong, "missing": missing, "wrong_type": wrong}
+
+good = {"order_id": "o_4471", "amount": 1299, "currency": "INR"}
+bad = {"order_id": "o_4471", "amount": "1299"}
+print(validate(good))
+print(validate(bad))
+print(json.dumps(good))''',
+  "lang": "python"},
+ {"name": "Consumer lag: the one number that tells you the truth",
+  "body": "Lag is the distance between the last message produced and the last one a consumer group has committed, and it is the only metric that answers whether the system is keeping up. A rising lag means the consumer is slower than the producer, which is a capacity problem, a slow dependency inside the handler, or a poison message blocking a partition. Alert on the rate of change and on time-to-catch-up rather than on an absolute number, because a nightly batch that is a million messages behind every night is healthy and a payment consumer a thousand behind is not. Measure it per partition, since an average across a topic hides the one partition whose key is a hot customer.",
+  "code": r'''def lag_per_partition(produced_offsets, committed_offsets):
+    return {p: produced_offsets[p] - committed_offsets.get(p, 0)
+            for p in produced_offsets}
+
+produced = {"orders-0": 1_200_000, "orders-1": 1_180_000, "orders-2": 980_000}
+committed = {"orders-0": 1_199_500, "orders-1": 900_000}
+lag = lag_per_partition(produced, committed)
+print(lag)
+print("worst partition", max(lag, key=lag.get), "behind by", max(lag.values()))
+
+rate_per_second = 400
+print("seconds to catch up on orders-1", round(lag["orders-1"] / rate_per_second))''',
+  "lang": "python"},
+ {"name": "Dead letters, retries and the poison message",
+  "body": "A consumer that retries forever on a message it cannot process stops its partition, and everything behind it waits: one malformed event becomes an outage of a whole key range. The pattern that works is a bounded retry with backoff, then a dead letter topic carrying the original message, the error and the attempt count, so the partition moves on and the failure is inspectable. A dead letter queue is not a bin, it is a queue with an owner: alert on its depth, replay it after the fix, and keep messages long enough to do that. And separate the two kinds of failure: a transient one, a timeout or a locked row, deserves a retry; a permanent one, a schema mismatch or a deleted entity, deserves the dead letter immediately.",
+  "code": r'''class Handler:
+    def __init__(self):
+        self.dead = []
+        self.attempts = {}
+
+    def handle(self, msg, max_attempts=3):
+        key = msg["id"]
+        self.attempts[key] = self.attempts.get(key, 0) + 1
+        if msg.get("amount") is None:                  # permanent failure
+            if self.attempts[key] >= max_attempts:
+                self.dead.append({"msg": msg, "error": "amount missing",
+                                  "attempts": self.attempts[key]})
+                return "dead-lettered"
+            return "retry"
+        return "ok"
+
+h = Handler()
+for msg in ({"id": "m1", "amount": 100}, {"id": "m2"}, {"id": "m2"}, {"id": "m2"}):
+    print(msg["id"], h.handle(msg))
+print("dead letters", len(h.dead), h.dead[0]["error"])''',
+  "lang": "python"},
+]
+
+PAGE["mistakes"] += [
+ {"title": "A consumer that reads, decides, then writes",
+  "wrong": "if not store.exists(key):\n    store.insert(key, value)      # two consumers both pass the check",
+  "right": "insert into processed (idempotency_key) values (%s) on conflict do nothing returning id;\n-- no row returned means another consumer already did it",
+  "why": "At-least-once delivery means the same message arrives twice, and a check followed by a write is a race with a gap between the two. The database's unique constraint is the only arbiter that holds under concurrency, so make the insert the claim and treat a conflict as already done."},
+ {"title": "Alerting on lag in messages instead of time",
+  "wrong": "alert if lag > 10000",
+  "right": "alert if (lag / observed_throughput) > 300 seconds, per partition",
+  "why": "Ten thousand messages is ten seconds for one consumer and three hours for another, so a fixed threshold either pages you constantly or never fires. Convert lag to time to catch up using the observed rate, and evaluate it per partition, because the average hides the partition that is actually stuck."},
+ {"title": "Retrying a poison message forever",
+  "wrong": "while True:\n    try:\n        handle(msg); break\n    except Exception:\n        continue",
+  "right": "retry with backoff up to a limit, then publish to the dead letter topic with the error and the attempt count",
+  "why": "A handler that never gives up blocks its partition, so one bad message stops every order behind it and the lag alert fires for a reason nobody can see. Bounded retries plus a dead letter keep the partition moving and turn the failure into something a person can inspect and replay."},
+]
+
+PAGE["interview"] += [
+ {"q": "Why does a topic need a schema?",
+  "a": "Because it is an interface between teams that deploy independently: without a schema, the first a consumer hears about a renamed field is a null in production. A schema with a version lets you make additive changes safely and rejects a breaking one at produce time, where the fix is cheap, and a registry enforces it for everyone rather than by convention."},
+ {"q": "What is the difference between a dead letter queue and a retry topic?",
+  "a": "A retry topic is for transient failures and is meant to be consumed again after a delay; a dead letter queue is for messages that will never succeed as they are, and it exists to be inspected and replayed after a fix. Keep both, bound the retries, and give the dead letter queue an owner and an alert, or it becomes a silent bin nobody reads."},
+]
+
+PAGE["concepts"][4]["code"] = '''-- one key, one partition, one consumer: ordering is per key, and a hot key is a ceiling
+create table processed (
+  idempotency_key text primary key,
+  done_at         timestamptz not null default now()
+);
+
+-- the claim is the insert: no row returned means another consumer already did it
+insert into processed (idempotency_key) values ('charge-o_4471')
+on conflict (idempotency_key) do nothing
+returning idempotency_key;
+
+select count(*) from processed;'''
+PAGE["concepts"][4]["lang"] = "sql"
