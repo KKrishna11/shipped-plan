@@ -136,7 +136,7 @@ try (Connection c = ds.getConnection();
      PreparedStatement ps = c.prepareStatement(SQL)) {
     ps.setLong(1, orderId);
     try (ResultSet rs = ps.executeQuery()) {
-        while (rs.next()) { /* ... */ }
+        while (rs.next()) { last = rs.getLong(1); accrue(rs); }
     }
 } catch (SQLException e) {
     throw new OrderLookupException(orderId, e);   // keep the cause
@@ -196,7 +196,439 @@ jmap -histo:live <pid> | head -5
 # the leak that is really a cache
 private static final Map<Long, Order> CACHE = new HashMap<>();  // never evicted""",
    "lang": "bash"},
-  ],
+   {"name": "String, StringBuilder, and the string pool",
+   "body": "A String is immutable: every method that looks like a change returns a new one, which is why a string is safe to share across threads and safe to use as a map key. Literals live in the pool, so two literals with the same characters are the same object, while new String(...) is always a fresh object on the heap; that is the whole reason == sometimes works for strings and never reliably does. Concatenation in a loop allocates a new object and copies the characters every iteration, so a StringBuilder or a join is the fix once the count is not known in advance. The compiler turns a single concatenation expression into a builder, which is why one line is fine and a loop is not.",
+   "code": r"""public class Strings {
+    public static void main(String[] args) {
+        String a = "tea";
+        String b = "tea";
+        String c = new String("tea");
+
+        System.out.println(a == b);            // true: the same pooled literal
+        System.out.println(a == c);            // false: a new object
+        System.out.println(a.equals(c));       // true: the characters match
+
+        System.out.println(a.toUpperCase());   // TEA
+        System.out.println(a);                 // tea: the original never changed
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < 3; i++) {
+            sb.append("row-").append(i).append(';');
+        }
+        System.out.println(sb);                // row-0;row-1;row-2;
+
+        System.out.println(String.join(",", java.util.List.of("a", "b", "c")));  // a,b,c
+        System.out.println("STRASSE".equalsIgnoreCase("strasse"));                 // true
+    }
+}""",
+   "lang": "java"},
+  {"name": "Interfaces, abstract classes, and default methods",
+   "body": "An interface is a contract: method signatures, constants, and since Java 8 default and static methods with bodies. An abstract class is a partial implementation with state, and a class can extend only one of them while it can implement many interfaces. The rule that survives contact with real code is to program to the interface and use an abstract class only when subclasses genuinely share state and a template. A default method lets an interface gain a method without breaking every implementor, which is how the collection interfaces grew; the cost is behaviour a class inherits silently and can forget exists. When two interfaces supply the same default method, the class must override it, because the compiler refuses to guess.",
+   "code": r"""interface Pricing {
+    long priceOf(String sku);
+
+    default long priceWithTax(String sku) { return Math.round(priceOf(sku) * 1.18); }
+
+    static Pricing fixed(long price) { return sku -> price; }
+}
+
+abstract class BasePricing implements Pricing {
+    protected final java.util.Map<String, Long> prices;
+
+    BasePricing(java.util.Map<String, Long> prices) { this.prices = java.util.Map.copyOf(prices); }
+
+    @Override public long priceOf(String sku) {
+        Long p = prices.get(sku);
+        if (p == null) throw new IllegalArgumentException("unknown sku: " + sku);
+        return p;
+    }
+}
+
+class CatalogPricing extends BasePricing {
+    CatalogPricing() { super(java.util.Map.of("TEA-01", 250L, "MUG-02", 400L)); }
+}
+
+public class Interfaces {
+    public static void main(String[] args) {
+        Pricing pricing = new CatalogPricing();
+        System.out.println(pricing.priceWithTax("TEA-01"));    // 295
+        System.out.println(Pricing.fixed(100).priceOf("any"));  // 100
+    }
+}""",
+   "lang": "java"},
+  {"name": "Enums, sealed types and pattern matching",
+   "body": "An enum is a class with a fixed set of instances: it can carry fields, methods and a constructor, and a switch over it is exhaustive. That makes it the right type for a status, a kind or a mode, because the compiler can tell you when a new constant needs handling. A sealed interface goes further: it names which classes may implement it, so a switch over the permitted types is exhaustive too and the compiler refuses a branch that misses one. Records fit the same shape, since each case is a small immutable carrier. The older alternative, an int constant and a comment, loses all of it: nothing validates the value and nothing tells the next person which cases exist.",
+   "code": r"""enum Status {
+    NEW, PAID, SHIPPED;
+
+    boolean isOpen() { return this == NEW || this == PAID; }
+}
+
+sealed interface Event permits Created, Paid, Cancelled {}
+record Created(String id) implements Event {}
+record Paid(String id, long amount) implements Event {}
+record Cancelled(String id, String reason) implements Event {}
+
+public class Shapes {
+    static String describe(Event e) {
+        return switch (e) {
+            case Created c -> "created " + c.id();
+            case Paid p -> "paid " + p.amount();
+            case Cancelled c -> "cancelled: " + c.reason();
+        };
+    }
+
+    public static void main(String[] args) {
+        System.out.println(describe(new Paid("ord_1", 1250)));   // paid 1250
+        System.out.println(Status.PAID.isOpen());                 // true
+        System.out.println(Status.valueOf("SHIPPED"));            // SHIPPED
+    }
+}""",
+   "lang": "java"},
+  {"name": "Lambdas, functional interfaces and method references",
+   "body": "A lambda is an implementation of a functional interface, which is an interface with exactly one abstract method: Function, Supplier, Consumer, Predicate, Runnable and the rest of java.util.function. The compiler infers the target type from the context, so the same lambda body can mean different types in different places. A method reference is the same thing when the lambda only forwards its arguments. Two things bite. A lambda captures locals by value, so it can read only a local that is effectively final, which is why a counter inside a forEach does not compile. And an anonymous lambda has no useful name in a stack trace, so a long chain of them is harder to debug than a named method.",
+   "code": r"""import java.util.List;
+import java.util.function.Function;
+import java.util.function.Predicate;
+
+public class Lambdas {
+    static int parse(String s) { return Integer.parseInt(s); }
+
+    public static void main(String[] args) {
+        Function<String, Integer> length = String::length;   // method reference
+        Predicate<String> blank = String::isBlank;
+
+        System.out.println(length.apply("tea"));              // 3
+        System.out.println(blank.test("  "));                 // true
+
+        List<String> skus = List.of("TEA-01", "MUG-02");
+        skus.forEach(sku -> System.out.println(sku));         // a Consumer
+
+        int factor = 2;                                       // never reassigned, so capturable
+        Function<Integer, Integer> twice = n -> n * factor;
+        System.out.println(twice.apply(21));                  // 42
+
+        Function<String, Integer> parseInt = Lambdas::parse;
+        System.out.println(parseInt.apply("7"));              // 7
+    }
+}""",
+   "lang": "java"},
+  {"name": "The Streams API, and when a loop is clearer",
+   "body": "A stream is a pipeline: a source, zero or more intermediate operations, and one terminal operation. Nothing runs until the terminal operation, which is why filter followed by findFirst can stop early while filter followed by collect cannot. Collectors cover the common reductions, and groupingBy and toMap are the two that appear in every codebase. Use a stream when the intent is a transformation or a query, and a loop when the body has side effects, needs to break in the middle, or throws a checked exception, because a lambda cannot throw one without wrapping it. A parallel stream is not a performance switch: it shares the common fork join pool, it helps only when the work is CPU bound and splits well, and it is a bug in anything that touches a database.",
+   "code": r"""import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+record Line(String sku, int qty, long price) {}
+
+public class Streams {
+    public static void main(String[] args) {
+        List<Line> lines = List.of(
+            new Line("TEA-01", 2, 250),
+            new Line("MUG-02", 1, 400),
+            new Line("TEA-01", 1, 250));
+
+        long total = lines.stream().mapToLong(l -> l.qty() * l.price()).sum();
+        System.out.println(total);                                     // 1150
+
+        Map<String, Integer> qtyBySku = lines.stream()
+            .collect(Collectors.groupingBy(Line::sku, Collectors.summingInt(Line::qty)));
+        System.out.println(qtyBySku);                                  // {MUG-02=1, TEA-01=3}
+
+        List<String> expensive = lines.stream()
+            .filter(l -> l.price() > 300)
+            .map(Line::sku)
+            .distinct()
+            .toList();
+        System.out.println(expensive);                                 // [MUG-02]
+
+        String firstBulk = lines.stream()
+            .filter(l -> l.qty() > 1)
+            .map(Line::sku)
+            .findFirst()
+            .orElse("none");
+        System.out.println(firstBulk);                                 // TEA-01
+    }
+}""",
+   "lang": "java"},
+  {"name": "Optional, and the discipline it is meant to enforce",
+   "body": "Optional is a return type that says a method may produce nothing, and it is worth using for a lookup that can miss. It is not a field type, not a parameter type, and not a replacement for validation: an Optional field makes the object harder to serialise and adds an allocation to something that could simply be null. The useful methods are map, flatMap, filter, orElse, orElseGet and orElseThrow, and the difference between orElse and orElseGet is that orElse builds its argument even when the value is present. Calling get without a check is dereferencing null with more ceremony, so the discipline is to end a chain with a default or a throw that names the missing thing.",
+   "code": r"""import java.util.List;
+import java.util.Optional;
+
+public class Optionals {
+    static Optional<String> find(List<String> skus, String wanted) {
+        return skus.stream().filter(wanted::equals).findFirst();
+    }
+
+    static String expensiveDefault() { return "built"; }
+
+    public static void main(String[] args) {
+        List<String> skus = List.of("TEA-01", "MUG-02");
+
+        System.out.println(find(skus, "MUG-02").map(String::toLowerCase).orElse("none"));  // mug-02
+        System.out.println(find(skus, "XXX").orElse("none"));                             // none
+
+        String a = find(skus, "TEA-01").orElseGet(Optionals::expensiveDefault);
+        System.out.println(a);                                                             // TEA-01
+
+        try {
+            String b = find(skus, "XXX").orElseThrow(() -> new IllegalStateException("missing sku"));
+            System.out.println(b);
+        } catch (IllegalStateException e) {
+            System.out.println("caught: " + e.getMessage());                                // caught: missing sku
+        }
+    }
+}""",
+   "lang": "java"},
+  {"name": "HashMap internals: hashing, resizing and mutable keys",
+   "body": "A HashMap is an array of buckets. A key hashCode picks the bucket, equals finds the entry inside it, and a bucket that grows past a threshold is reorganised into a tree so a bad hash does not degrade every lookup into a list walk. When the map passes its load factor the array doubles and every key is redistributed, which is why a map sized for a million entries is created with that capacity rather than grown into. The contract that makes it work is that equal objects have equal hash codes, and that a key does not change while it is in the map: mutate a field the hash uses and the entry stays in the old bucket, visible to iteration and invisible to get. Concurrent writes during a resize are the other classic failure, which is what ConcurrentHashMap exists for.",
+   "code": r"""import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+
+public class Maps {
+    static final class Key {
+        final String id;
+        Key(String id) { this.id = id; }
+        @Override public boolean equals(Object o) {
+            return o instanceof Key k && Objects.equals(id, k.id);
+        }
+        @Override public int hashCode() { return Objects.hash(id); }
+        @Override public String toString() { return "Key(" + id + ")"; }
+    }
+
+    public static void main(String[] args) {
+        Map<Key, String> m = new HashMap<>();
+        m.put(new Key("ord_1"), "first");
+
+        System.out.println(m.get(new Key("ord_1")));    // first: equals and hashCode agree
+        System.out.println(m.get("ord_1"));             // null: a String is not a Key
+
+        // capacity, not entry count: entries / 0.75 leaves room before the first resize
+        Map<String, Integer> sized = new HashMap<>(2_000_000);
+        sized.put("a", 1);
+        System.out.println(sized.size());               // 1
+
+        Map<String, Integer> counts = new HashMap<>();
+        for (String sku : new String[]{"a", "b", "a"}) {
+            counts.merge(sku, 1, Integer::sum);
+        }
+        System.out.println(counts);                     // {a=2, b=1}
+    }
+}""",
+   "lang": "java"},
+  {"name": "The memory model: synchronized, volatile and atomics",
+   "body": "Two threads sharing a variable need two guarantees: mutual exclusion, so a read-modify-write is atomic, and visibility, so a write in one thread is seen by another. synchronized gives both around a block, and releasing and acquiring the same monitor creates a happens-before edge. volatile gives visibility and ordering for a single read or write but not atomicity, so a volatile counter incremented with counter++ is still a lost update. AtomicInteger, AtomicLong and the LongAdder family give the atomic version without a lock, which is what a counter wants. ConcurrentHashMap locks per bucket, which is why it is the default shared map and a synchronized wrapper is the fallback for a class you did not write.",
+   "code": r"""import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
+
+public class Shared {
+    private int unsafe = 0;
+    private int locked = 0;
+    private volatile boolean ready = false;
+    private final AtomicInteger atomic = new AtomicInteger();
+    private final LongAdder adder = new LongAdder();
+
+    synchronized void incrementLocked() { locked++; }
+
+    void work() {
+        unsafe++;                  // lost updates under contention
+        incrementLocked();         // correct, and the monitor publishes the write
+        atomic.incrementAndGet();  // correct without a lock
+        adder.increment();         // correct, and cheaper when contention is high
+        ready = true;              // visible to a reader, but not atomic with anything else
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Shared s = new Shared();
+        Thread[] threads = new Thread[8];
+        for (int i = 0; i < threads.length; i++) {
+            threads[i] = new Thread(() -> { for (int j = 0; j < 10_000; j++) s.work(); });
+            threads[i].start();
+        }
+        for (Thread t : threads) t.join();
+
+        System.out.println("locked " + s.locked);        // 80000 on every run
+        System.out.println("atomic " + s.atomic.get());  // 80000 on every run
+        System.out.println("adder " + s.adder.sum());    // 80000 on every run
+        System.out.println("unsafe " + s.unsafe);        // usually less than 80000
+        System.out.println("ready " + s.ready);          // true
+    }
+}""",
+   "lang": "java"},
+  {"name": "CompletableFuture: composing async work with a timeout",
+   "body": "A CompletableFuture is a promise you can compose: thenApply transforms a result, thenCompose chains another async call, thenCombine joins two independent ones, and exceptionally or handle deals with a failure. The first trap is the executor. A future created with supplyAsync and no executor runs on the common fork join pool, which parallel streams also use, so one blocking call there starves both. The second trap is that a chain nobody joins loses its exception: a fire-and-forget pipeline fails silently. Timeouts belong in the design rather than the incident review, because orTimeout turns a hang into a failure with a handler.",
+   "code": r"""import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+public class Futures {
+    static long price(String sku) { sleep(100); return sku.equals("TEA-01") ? 250 : 400; }
+    static long tax(long amount) { return Math.round(amount * 0.18); }
+
+    static void sleep(long ms) {
+        try { Thread.sleep(ms); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    public static void main(String[] args) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+
+        CompletableFuture<Long> a = CompletableFuture.supplyAsync(() -> price("TEA-01"), pool);
+        CompletableFuture<Long> b = CompletableFuture.supplyAsync(() -> price("MUG-02"), pool);
+
+        CompletableFuture<Long> total = a.thenCombine(b, Long::sum)
+            .thenApply(Futures::tax)
+            .orTimeout(2, TimeUnit.SECONDS)
+            .exceptionally(e -> -1L);
+
+        System.out.println(total.join());   // 117: (250 + 400) * 0.18, rounded
+
+        pool.shutdown();
+        if (!pool.awaitTermination(5, TimeUnit.SECONDS)) pool.shutdownNow();
+    }
+}""",
+   "lang": "java"},
+  {"name": "java.time: which type means what",
+   "body": "java.time replaced Date and Calendar with immutable, thread-safe types, and the thing to get right is which type means what. Instant is a point on the timeline in UTC. LocalDate is a date with no zone, for a birthday or a billing day. LocalDateTime is a date and a time with no zone, which is almost never right for a business event, because two machines in different zones disagree about when it happened. ZonedDateTime is an instant in a named zone, which is what a schedule that must respect daylight saving needs. Duration is a length in seconds and nanos, Period is a length in calendar units, and mixing them is how a month becomes thirty days.",
+   "code": r"""import java.time.Duration;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+
+public class Times {
+    public static void main(String[] args) {
+        Instant start = Instant.parse("2026-01-31T23:59:00Z");
+        Instant end = start.plus(Duration.ofMinutes(90));
+        System.out.println(Duration.between(start, end).toMinutes());   // 90
+
+        ZonedDateTime mumbai = end.atZone(ZoneId.of("Asia/Kolkata"));
+        System.out.println(mumbai.toLocalDate());                        // 2026-02-01
+        System.out.println(mumbai.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME));
+
+        LocalDate billingDay = LocalDate.parse("2026-02-01");
+        System.out.println(billingDay.plusMonths(1).lengthOfMonth());    // 28
+
+        Instant now = Instant.parse("2026-01-01T20:00:00Z");
+        System.out.println(now.atZone(ZoneId.of("Asia/Kolkata")).toLocalDate());         // 2026-01-02
+        System.out.println(now.atZone(ZoneId.of("America/Los_Angeles")).toLocalDate());  // 2026-01-01
+    }
+}""",
+   "lang": "java"},
+  {"name": "Money: BigDecimal, scale and rounding",
+   "body": "A double cannot represent 0.1 exactly, so a total built from doubles drifts and a comparison against a literal fails. For money use BigDecimal built from a String, or a long of minor units such as paise; never new BigDecimal(0.1), which copies the binary error into the decimal. Scale and rounding mode are part of the answer rather than details: setScale(2, RoundingMode.HALF_UP) for display, and decide once, in one place, whether you round per line or on the total, because the two give different answers. equals on BigDecimal compares scale as well as value, so 1.0 is not equal to 1.00, and compareTo is the method for a numeric comparison. BigDecimal is immutable, which is why it is safe to share.",
+   "code": r"""import java.math.BigDecimal;
+import java.math.RoundingMode;
+
+public class Money {
+    public static void main(String[] args) {
+        System.out.println(0.1 + 0.2);                                   // 0.30000000000000004
+
+        BigDecimal price = new BigDecimal("250.00");
+        BigDecimal qty = new BigDecimal("3");
+        BigDecimal total = price.multiply(qty);
+
+        System.out.println(total);                                       // 750.00
+        System.out.println(total.setScale(1, RoundingMode.HALF_UP));      // 750.0
+
+        BigDecimal gst = total.multiply(new BigDecimal("0.18"));
+        System.out.println(gst);                                         // 135.0000
+        System.out.println(gst.setScale(2, RoundingMode.HALF_UP));        // 135.00
+
+        BigDecimal a = new BigDecimal("1.0");
+        BigDecimal b = new BigDecimal("1.00");
+        System.out.println(a.equals(b));       // false: scale is part of equals
+        System.out.println(a.compareTo(b));    // 0: the same number
+
+        System.out.println(new BigDecimal(0.1));
+        // 0.1000000000000000055511151231257827021181583404541015625
+    }
+}""",
+   "lang": "java"},
+  {"name": "JDBC, connection pools and transactions",
+   "body": "JDBC is a small API: a DataSource gives a Connection, a PreparedStatement binds parameters, and a ResultSet walks rows. Always bind parameters rather than concatenating, because a bound parameter cannot become SQL and a concatenated one can. A connection is expensive and pooled, so the pool size is a hard limit on concurrency, and a connection held across a network call is one nobody else can use. Autocommit is on by default, which makes every statement its own transaction; an operation that writes two tables needs autocommit off, one commit at the end, and a rollback on the way out. Isolation level decides which anomalies you can see, and it is a property of the connection, so it is set before the transaction begins.",
+   "code": r"""import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import javax.sql.DataSource;
+
+public class Orders {
+    private final DataSource ds;
+
+    public Orders(DataSource ds) { this.ds = ds; }
+
+    long totalFor(String orderId) throws SQLException {
+        String sql = "select sum(qty * price) from order_line where order_id = ?";
+        try (Connection c = ds.getConnection();
+             PreparedStatement ps = c.prepareStatement(sql)) {
+            ps.setString(1, orderId);                  // bound, never concatenated
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getLong(1) : 0L;
+            }
+        }
+    }
+
+    void place(String orderId, String sku, int qty, long price) throws SQLException {
+        try (Connection c = ds.getConnection()) {
+            boolean auto = c.getAutoCommit();
+            c.setAutoCommit(false);
+            try (PreparedStatement head = c.prepareStatement(
+                     "insert into orders (id, status) values (?, 'NEW')");
+                 PreparedStatement line = c.prepareStatement(
+                     "insert into order_line (order_id, sku, qty, price) values (?, ?, ?, ?)")) {
+                head.setString(1, orderId);
+                head.executeUpdate();
+                line.setString(1, orderId);
+                line.setString(2, sku);
+                line.setInt(3, qty);
+                line.setLong(4, price);
+                line.executeUpdate();
+                c.commit();
+            } catch (SQLException e) {
+                c.rollback();
+                throw e;
+            } finally {
+                c.setAutoCommit(auto);
+            }
+        }
+    }
+}""",
+   "lang": "java"},
+  {"name": "Immutability, defensive copies and unmodifiable views",
+   "body": "An immutable object is one whose state cannot change after construction, and it is the cheapest thread safety there is: no locks, no visibility rules, safe to share and safe to cache. Getting there takes more than final fields. A final field holding a list still lets the caller mutate the list, so the constructor copies it in and the getter copies it out, or the field holds an unmodifiable copy nobody else has. A final field holding a mutable object has the same problem one level down. A record gives the fields and the accessors, and its compact constructor is where the copies belong. The rule worth keeping is that an object shared between threads with no synchronisation is either immutable or a bug waiting for a load spike.",
+   "code": r"""import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+public record Order(String id, List<String> lines, Map<String, Long> prices) {
+    public Order {
+        lines = List.copyOf(lines);        // copy in, and copyOf is unmodifiable
+        prices = Map.copyOf(prices);
+        if (id == null || id.isBlank()) throw new IllegalArgumentException("id is required");
+    }
+
+    public static void main(String[] args) {
+        List<String> mutable = new ArrayList<>();
+        mutable.add("TEA-01");
+
+        Order o = new Order("ord_1", mutable, Map.of("TEA-01", 250L));
+        mutable.add("MUG-02");             // does not affect the order
+
+        System.out.println(o.lines());     // [TEA-01]
+        try {
+            o.lines().add("MUG-02");
+        } catch (UnsupportedOperationException e) {
+            System.out.println("unmodifiable");
+        }
+        System.out.println(o.equals(new Order("ord_1", List.of("TEA-01"), Map.of("TEA-01", 250L))));  // true
+    }
+}""",
+   "lang": "java"},
+ ],
  "worked": [
   {"title": "The service that is killed every 40 minutes",
    "problem": "A Java API on three pods starts being OOMKilled about 40 minutes after each restart. Traffic is flat. The container limit is 1.5Gi and the startup flag is -Xmx1g. Nothing in the logs says what ran out.",
@@ -419,6 +851,58 @@ Quote q = f.get();                                       // waits forever""",
     new ArrayBlockingQueue<>(500), new ThreadPoolExecutor.CallerRunsPolicy());
 Quote q = pool.submit(() -> pricing.get(sku)).get(800, TimeUnit.MILLISECONDS);""",
    "why": "newFixedThreadPool hides an unbounded queue, so when work arrives faster than 200 threads can finish it, the queue grows until the heap does, and the failure arrives as an OutOfMemoryError far from the cause. Without a timeout, one slow dependency holds request threads until every thread is parked and the service stops answering while CPU looks idle. You find it as latency that climbs with queue depth, then a health check failure, then a restart that clears it. Bound the queue, choose a rejection policy that pushes back, put a timeout on every get, and alert on queue depth rather than on latency."},
+  {"title": "Doing money in a double",
+   "wrong": """double total = price * qty;  // 0.1 + 0.2 is not 0.3""",
+   "right": """BigDecimal total = price.multiply(qty).setScale(2, RoundingMode.HALF_UP);""",
+   "why": "A double cannot represent most decimal fractions, so the error is small, systematic and grows with the number of rows, and a comparison against a literal fails. You catch it as an invoice one paisa off, and the fix is BigDecimal from a String or a long of minor units, with the rounding mode written down."},
+  {"title": "Returning the internal list from a getter",
+   "wrong": """public List<String> lines() { return this.lines; }""",
+   "right": """public List<String> lines() { return List.copyOf(this.lines); }""",
+   "why": "The caller mutates the object state and every other reader sees it, which turns an immutable class into a shared mutable one with extra steps. You catch it with a test that adds to the returned list and asserts the object did not change."},
+  {"title": "Building a string with += inside a loop",
+   "wrong": """for (String s : rows) out += s + ",";""",
+   "right": """StringBuilder sb = new StringBuilder(); for (String s : rows) sb.append(s).append(',');""",
+   "why": "Each iteration allocates a new string and copies every character so far, which is quadratic work hiding behind one character of syntax. You catch it in a profile where a formatting method is hot, and the fix is a builder or a join."},
+  {"title": "Swallowing InterruptedException",
+   "wrong": """try { Thread.sleep(100); } catch (InterruptedException e) { }""",
+   "right": """catch (InterruptedException e) { Thread.currentThread().interrupt(); return; }""",
+   "why": "The interrupt is a request to stop, and clearing it without restoring the flag means the caller can no longer see it and shutdown hangs. You catch it in review, because the code compiles, the tests pass and the process only fails to stop in production."},
+  {"title": "Calling Optional.get without a check",
+   "wrong": """String sku = find(id).get();""",
+   "right": """String sku = find(id).orElseThrow(() -> new NoSuchElementException("sku " + id));""",
+   "why": "A NoSuchElementException with no context is the same as a NullPointerException, so the Optional added ceremony without adding information. You catch it by ending every chain with a default or a throw that names the missing value."},
+  {"title": "Building a result with forEach instead of collect",
+   "wrong": """List<String> out = new ArrayList<>(); stream.forEach(s -> out.add(s));""",
+   "right": """List<String> out = stream.toList();""",
+   "why": "It mutates shared state from inside a pipeline, which breaks the moment the stream is parallel and reads as a loop wearing a stream costume. You catch it by treating a lambda that writes to something outside it as a signal to use collect or a plain loop."},
+  {"title": "Using a parallel stream for IO",
+   "wrong": """list.parallelStream().map(this::fetchFromApi).toList();""",
+   "right": """a bounded executor with explicit pool size, timeouts and backpressure""",
+   "why": "Parallel streams run on the common fork join pool, so blocking calls there starve every other parallel stream in the process. You catch it as unrelated CPU work slowing down under load, and the fix is a pool sized for the dependency rather than the CPU count."},
+  {"title": "Using a mutable object as a HashMap key",
+   "wrong": """map.put(order, total); order.setId(\"ord_2\");""",
+   "right": """an immutable key, or a String id as the key""",
+   "why": "The hash changes after insertion, so the entry sits in a bucket that get no longer looks in and only iteration finds it. You catch it as a map that grows while lookups miss, and the fix is a key whose fields are final."},
+  {"title": "A volatile counter",
+   "wrong": """volatile int n; n++;""",
+   "right": """AtomicInteger n; n.incrementAndGet();""",
+   "why": "volatile gives visibility but increment is a read, an add and a write, so two threads lose each other's update. You catch it with a test that starts eight threads and asserts the final count, which is the only way the bug shows up before production."},
+  {"title": "Storing LocalDateTime for an event that happened",
+   "wrong": """LocalDateTime createdAt = LocalDateTime.now();""",
+   "right": """Instant createdAt = Instant.now();""",
+   "why": "A LocalDateTime has no zone, so the same value means different instants to a server and a reader, and the ordering breaks across regions. You catch it when two events sort in the wrong order, and the fix is Instant for a moment and ZonedDateTime for a schedule."},
+  {"title": "Holding a connection across a network call",
+   "wrong": """try (Connection c = ds.getConnection()) { callPaymentApi(); write(c); }""",
+   "right": """call the API first, then take a connection for the write""",
+   "why": "The pool has a fixed size, so every request waiting on the remote service holds a connection and the pool empties for work that needs no database at all. You catch it as latency that collapses at a concurrency the pool size explains, and the fix is to shorten the window a connection is held."},
+  {"title": "Autocommit on for a two-table write",
+   "wrong": """insert the order, then insert the lines, with autocommit on""",
+   "right": """autocommit off, both statements, one commit, rollback on failure""",
+   "why": "A failure between the two leaves an order with no lines that every downstream job has to tolerate. You catch it by killing the process between the statements in a test, and the fix is a transaction whose boundary is the business operation."},
+  {"title": "A fire-and-forget CompletableFuture",
+   "wrong": """CompletableFuture.runAsync(() -> charge(order));  // nobody joins, nobody handles""",
+   "right": """keep the future, join it with a timeout, and handle the exception""",
+   "why": "The failure goes to a completion exception nobody reads, so a charge that never happened looks like a charge that did. You catch it by giving every async pipeline an owner that joins it or an exceptionally block that records the failure."},
  ],
  "interview": [
   {"q": "What is the difference between the JDK, the JRE and the JVM?",
@@ -441,6 +925,34 @@ Quote q = pool.submit(() -> pricing.get(sku)).get(800, TimeUnit.MILLISECONDS);""
    "a": "An unbounded queue converts overload into memory growth: work arrives faster than it completes, the queue grows, and the failure is an OutOfMemoryError rather than a slow response. A ThreadPoolExecutor with a bounded queue and a rejection policy applies backpressure, and CallerRunsPolicy makes the submitting thread do the work so the slowdown reaches the caller. Add timeouts on every wait, size threads for the work (CPU bound near core count, IO bound higher or virtual threads), and alert on queue depth."},
   {"q": "How would you make an order write idempotent under retries and concurrent requests?",
    "a": "Put the guarantee in the database, not in the application. The client sends an idempotency key, the orders table has a unique index on it, and the insert either succeeds or violates the constraint, which the service translates into returning the existing order. Wrap the order row and the ledger row in one transaction so a partial write cannot happen. For state transitions use a conditional update, update orders set status = paid where id = ? and status = created, and treat zero rows updated as already done. Then retries, duplicate webhooks and double taps all collapse to one row."},
+  {"q": "String, StringBuilder or StringBuffer: what is the difference and when does it matter?",
+   "a": "String is immutable, so concatenation allocates a new object and copies the characters. StringBuilder is a mutable buffer and is the right tool for a loop. StringBuffer is the same API with synchronized methods, which costs throughput and is rarely needed now that a builder can be local to a method. The compiler already turns a single concatenation expression into a builder, so the only case that matters is a loop."},
+  {"q": "When is an abstract class the right choice over an interface?",
+   "a": "When subclasses genuinely share state and a template method, such as a base pricing class holding a validated map. An interface is the default because a class can implement many and a consumer can depend on the contract. A default method is the middle ground for behaviour that can be derived, and its cost is behaviour a class inherits without noticing."},
+  {"q": "What does a sealed interface buy you?",
+   "a": "A closed set of implementations that the compiler knows about, so a switch over them is exhaustive and a new case becomes a compile error rather than a runtime surprise. It is how a domain event hierarchy stays honest across modules, and it pairs with records so each case is a small immutable carrier."},
+  {"q": "What is the difference between map and flatMap on a stream?",
+   "a": "map transforms one value into one value, so a function returning a list gives a stream of lists. flatMap transforms one value into a stream and flattens the result, which is what you want when each element expands into several. On Optional the same distinction applies, and flatMap is how you avoid an Optional of an Optional."},
+  {"q": "When would you not use a parallel stream?",
+   "a": "When the work is IO bound, when the source splits badly, when the operation mutates shared state, or when it runs inside a request that already uses the common pool. It shares that pool with everything else in the process, so blocking calls there starve unrelated work. For IO I use a bounded executor with timeouts instead."},
+  {"q": "What is Optional for, and where does it not belong?",
+   "a": "It is a return type for a lookup that can legitimately find nothing, and it forces the caller to decide what happens. It does not belong in fields, parameters or collections, where it adds allocation and serialisation problems. A chain should end in orElse, orElseGet or orElseThrow, and get without a check is just null with a longer name."},
+  {"q": "How does a HashMap find a key, and what breaks if hashCode changes?",
+   "a": "hashCode picks a bucket, equals finds the entry in it, and a long bucket is reorganised into a tree so a poor hash degrades less. If a key changes a field its hash depends on after insertion, the entry stays in the old bucket, so get misses and only iteration finds it. Equal objects must have equal hash codes, and keys must be immutable in the fields that matter."},
+  {"q": "What does volatile guarantee, and what does it not?",
+   "a": "Visibility and ordering for a single read or write: a write is seen by the next read, and surrounding operations are not reordered across it. It does not make a compound operation atomic, so incrementing a volatile int loses updates. For a counter I use AtomicInteger or LongAdder, and for a block of related writes I use synchronized."},
+  {"q": "What is a happens-before relationship?",
+   "a": "A guarantee that everything a thread did before one action is visible to a thread after the corresponding action. Releasing and acquiring the same monitor creates it, a volatile write and a later read of that field creates it, and starting or joining a thread creates it. Without one, a thread may see a stale value indefinitely, which is why unsynchronised sharing is a bug even when it usually works."},
+  {"q": "How do you run two calls in parallel and combine them, with a timeout?",
+   "a": "Two supplyAsync calls on a bounded executor, thenCombine to join the results, thenApply to transform, and orTimeout with an exceptionally handler so a hang becomes a value or an error the caller can act on. The executor matters: without one the work lands on the common pool and competes with parallel streams."},
+  {"q": "Instant, LocalDateTime or ZonedDateTime: which do you store for an event?",
+   "a": "Instant, because an event happened at a point in time and the zone is a presentation concern. LocalDate is for a date without a time, such as a billing day. LocalDateTime has neither a zone nor an instant, so storing one for an event means two readers can disagree about when it happened."},
+  {"q": "How do you represent money, and where do you round?",
+   "a": "BigDecimal built from a String, or a long of minor units such as paise. Scale and rounding mode are explicit, and the decision about rounding per line versus on the total is made once and written down, because they give different answers. I never build a BigDecimal from a double, since that copies the binary error in."},
+  {"q": "What does a connection pool size limit, and why is holding a connection during a network call bad?",
+   "a": "It limits concurrent database work, so it is a throughput decision rather than a tuning detail. A connection held while waiting on a remote service is unavailable to requests that only need the database, so latency collapses at a concurrency the pool size explains. I shorten the window a connection is held rather than growing the pool."},
+  {"q": "What makes an object immutable in Java, and why does it matter for threads?",
+   "a": "Final fields, no setters, defensive copies of mutable inputs and outputs, and no leaking of internal references. It matters because an immutable object is safely shareable with no synchronisation, which removes a whole class of visibility bugs. A record gets you the fields, and the compact constructor is where the copies go."},
  ],
  "practice": [
   {"task": "Build a small service that writes an order and a ledger row in one transaction, and prove it is idempotent by firing the same request ten times concurrently.",
@@ -672,6 +1184,9 @@ assertEquals(10, allowed.get());"""},
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "fundamentals", "fundamentals", "practical",
  "practical", "practical", "debugging", "debugging", "system design",
+ "practical", "system design", "practical", "practical", "practical",
+ "fundamentals", "debugging", "debugging", "practical", "practical",
+ "practical", "system design", "fundamentals", "practical",
 ]
 
 DIAGRAMS = {
