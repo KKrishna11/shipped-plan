@@ -18,63 +18,390 @@ PAGE = {
  },
  "concepts": [
   {"name": "A cache is a copy with a freshness contract",
-   "body": "Every cached value has three properties whether or not anyone wrote them down: where the copy lives, how long it is allowed to be wrong, and what happens when it is missing. Writing those three down per cache is the whole discipline. A price can tolerate seconds, a product description can tolerate minutes, a balance cannot tolerate any staleness at all and probably should not be cached. The contract decides the mechanism: a TTL for things that are roughly time-based, a version key for things that change on an event, and no cache at all for things where a wrong answer is worse than a slow one.",
-   "code": r"""# the contract, written next to the cache, per key family
-# key                 ttl     invalidation        on miss
-# product:description 300s    version bump        read db, 1 query
-# product:price       10s     price-changed event read db, 1 query
-# account:balance     none    never cached        always read db
-# search:facets       60s     catalogue event     rebuild, 40ms
-
-# and the metric that proves the contract is being kept
-# cache_age_seconds{p99}   <- how old is the value we are serving
-# cache_hit_ratio          <- is it worth keeping at all""",
-   "lang": "bash"},
-  {"name": "Cache-aside, read-through, write-through, write-behind",
-   "body": "Cache-aside is the default: the application checks the cache, reads the database on a miss, and writes the value back. It is simple, it survives a cache outage because the database is still the source of truth, and it puts the logic in every caller. Read-through moves that logic into the cache client. Write-through writes to the cache and the database together, which keeps the cache warm but makes every write pay the cache's latency. Write-behind writes to the cache and flushes to the database later, which is fast and risks losing acknowledged writes. The choice is really about where you want the failure: cache-aside fails to the database, write-behind fails to data loss.",
-   "code": r"""# cache-aside, with the miss path explicit
-def get_product(id):
-    key = f"product:{id}:v{version(id)}"
-    if (v := cache.get(key)) is not None:
-        return v
-    v = db.query_one("SELECT ... FROM products WHERE id = %s", id)
-    cache.set(key, v, ttl=300)
-    return v
-
-# write-through: the write pays for the cache, so a cache outage blocks writes
-db.execute("UPDATE products SET price = %s WHERE id = %s", price, id)
-cache.set(f"product:{id}:price", price, ttl=10)
-
-# write-behind: fast, and an acknowledged write can be lost with the cache node
-cache.set(f"product:{id}:price", price)   # flushed to the db by a background worker""",
-   "lang": "python"},
-  {"name": "Invalidation: TTL, version keys and events",
-   "body": "There are three ways a cached copy stops being served: it expires, its key changes, or something deletes it. TTL is the simplest and the only one that works when the writer does not know about the cache, but it guarantees only that staleness is bounded, not that it is small. A version key makes the key itself change when the data changes, which means old entries become unreachable and expire on their own, and it never deletes anything under load. Event-driven deletion is the fastest and the most fragile, because it depends on a message that can be missed, and a missed invalidation leaves a wrong value until the TTL catches it. The robust combination is a version key plus a TTL as a backstop, so a missed event costs a bounded staleness rather than a day.",
-   "code": r"""# version key: the cache key carries the version, so a change makes a new key
-version = redis.get(f"ver:catalog") or "0"
-key = f"product:{id}:v{version}"
-# a write bumps the version once, and every product key becomes stale at once
-redis.incr("ver:catalog")
-
-# event driven deletion, with the TTL still present as a backstop
-def on_price_changed(event):
-    cache.delete(f"product:{event['id']}:price")
-# if this consumer is down, the price is wrong for at most 10 seconds, not forever""",
-   "lang": "python"},
-  {"name": "The three failure modes: stampede, penetration and avalanche",
-   "body": "A stampede is one popular key expiring and thousands of requests missing at once, all of them rebuilding the same value. Penetration is requests for keys that do not exist, which miss the cache every time and go to the database, usually because someone is walking ids or an attacker found the endpoint. An avalanche is many keys expiring at the same moment, typically because they were all written with the same TTL at the same time after a deploy or a cache flush. Each has a different fix: single flight and stale-while-revalidate for the stampede, negative caching and validation for penetration, and jittered TTLs for the avalanche.",
-   "code": r"""# stampede: one rebuild per key, others wait briefly or serve stale
-val, ok := cache.Get(key)
-if !ok {
-    val, _ = singleflight.Do(key, func() (any, error) { return rebuild(key) })
+   "body": "A cache is a second copy of data that lives somewhere faster than the original, and the only thing that makes it safe is a stated contract about how stale the copy may be. That contract has three parts: what the key is, how long the value may be served, and what happens when it is wrong. A price cache with a sixty second TTL is a business decision that a price can be sixty seconds out of date, and if nobody has agreed to that, the cache is a bug waiting for a support ticket. The second half of the contract is what the reader does on a miss, because a cache that returns an error when the origin is down is a cache that turned a slow dependency into an outage. Write the contract down next to the cache, in the same place the TTL is defined, because the number in the code is the only documentation anyone reads and it will be changed by someone who has not read the design.",
+   "code": r'''# the contract next to the code: key, TTL, miss behaviour, and who agreed to the staleness
+CACHE = {
+    "product_price": {
+        "key": "price:{sku}:{currency}",
+        "ttl_seconds": 60,                    # agreed with finance: a minute of staleness is fine
+        "on_miss": "read origin, set with TTL",
+        "on_origin_error": "serve last known value if under 15 minutes old, else fail",
+        "max_stale_seconds": 900,
+    },
+    "session": {
+        "key": "sess:{session_id}",
+        "ttl_seconds": 1800,                  # sliding: refreshed on each read
+        "on_miss": "treat as signed out",
+        "on_origin_error": "treat as signed out",
+        "max_stale_seconds": 0,
+    },
 }
 
-# penetration: cache the absence too, briefly, so a bad id is not a free database hit
-if row == nil { cache.Set(key, MISSING, 30*time.Second) }
+def describe(name: str) -> str:
+    c = CACHE[name]
+    return (f"{name}: key {c['key']}, ttl {c['ttl_seconds']}s, "
+            f"stale up to {c['max_stale_seconds']}s, miss -> {c['on_miss']}")
 
-# avalanche: jitter every TTL, so keys written together do not expire together
-ttl := base + time.Duration(rand.Int63n(int64(base/10)))""",
-   "lang": "go"},
+print(describe("product_price"))''',
+   "lang": "python"},
+  {"name": "Cache-aside, read-through, write-through, write-behind",
+   "body": "Four patterns, and the difference is who owns the cache. Cache-aside is the application's job: read the cache, on a miss read the origin, write the value back with a TTL, and the application controls every step, which is why it is the default for most systems and the easiest to reason about. Read-through moves the miss into the cache layer, which loads from the origin itself, so the application always sees a hit or a load rather than a miss it must handle. Write-through writes to the cache and the origin in the same operation, which keeps them close at the cost of write latency and a cache that holds data nobody reads. Write-behind writes to the cache and returns, flushing to the origin asynchronously, which is fast and the only pattern where a crash can lose a confirmed write, so it belongs to counters and telemetry rather than to orders. Pick per data type rather than per service, because the same system usually needs cache-aside for products and write-through for a config that must be consistent.",
+   "code": r'''import json, time
+
+class PriceCache:
+    """Cache-aside: the application owns every step, including the failure."""
+    def __init__(self, redis, origin, ttl=60):
+        self.redis, self.origin, self.ttl = redis, origin, ttl
+
+    def get(self, sku: str, currency: str) -> dict:
+        key = f"price:{sku}:{currency}"
+        raw = self.redis.get(key)
+        if raw is not None:
+            return json.loads(raw)                 # a hit, and nothing else happens
+        value = self.origin.price(sku, currency)    # a miss: read the origin
+        self.redis.set(key, json.dumps(value), ex=self.ttl)
+        return value
+
+    def set_price(self, sku: str, currency: str, value: dict) -> None:
+        """Write-through: origin first, then the cache, so a crash leaves a stale entry not a wrong one."""
+        self.origin.set_price(sku, currency, value)
+        self.redis.set(f"price:{sku}:{currency}", json.dumps(value), ex=self.ttl)
+
+    def delete(self, sku: str, currency: str) -> None:
+        self.redis.delete(f"price:{sku}:{currency}")    # next read repopulates from the origin''',
+   "lang": "python"},
+  {"name": "Invalidation: TTL, version keys and events",
+   "body": "There are only three ways to invalidate, and every real system uses at least two. A TTL expires the value on a clock, which is simple, needs no coordination and is the only mechanism that works when a writer cannot reach the cache. A version in the key makes the old entry unreachable rather than deleted: bump the version and every reader builds a new key, which is how you invalidate a whole collection at once without scanning it. An event deletes the entry when the data changes, which gives the freshest result and is the mechanism most likely to fail, because a missed event leaves a wrong value until the TTL saves you. That is why the TTL is not optional even when you publish events. Two classic bugs: deleting the cache before writing the origin, which lets a concurrent reader repopulate the old value, and deleting after, which is the right order but still races a reader that loaded the old value a moment earlier, which is why a short TTL underneath the event is the pragmatic answer.",
+   "code": r'''import json
+from datetime import datetime, timezone
+
+def write_product(redis, db, product: dict) -> None:
+    """Write the origin first, then invalidate. The TTL underneath covers the race."""
+    db.upsert_product(product)
+
+    # 1. the event path: delete the entry the readers are using
+    redis.delete(f"product:{product['id']}")
+
+    # 2. the version key: one bump invalidates every derived key for this product
+    redis.incr(f"product:{product['id']}:version")
+
+    # 3. the TTL is still set on every write, so a missed delete costs seconds not days
+    redis.set(f"product:{product['id']}", json.dumps(product), ex=300)
+
+def read_product(redis, db, product_id: str) -> dict:
+    version = redis.get(f"product:{product_id}:version") or b"0"
+    key = f"product:{product_id}:v{version.decode()}"      # old keys become unreachable
+    raw = redis.get(key)
+    if raw is not None:
+        return json.loads(raw)
+    product = db.get_product(product_id)
+    redis.set(key, json.dumps(product), ex=300)
+    return product''',
+   "lang": "python"},
+  {"name": "The three failure modes: stampede, penetration and avalanche",
+   "body": "Three ways a cache makes an outage worse. A stampede happens when a popular key expires and a thousand concurrent requests all miss at once and hit the origin together, which is a load spike exactly when the origin is least able to take one; the fixes are a lock so one request rebuilds while the rest wait, or a probabilistic early refresh so the key is renewed before it expires. Penetration is a request for something that does not exist, which misses every time and is cached as nothing, so a scraper asking for a thousand fake ids sends a thousand queries to the origin; the fixes are caching the negative result briefly and validating the id shape before the lookup. An avalanche is many keys expiring at the same moment, usually because they were warmed at the same time with the same TTL, which turns into a wall of misses; the fix is jitter on the TTL, so expiry spreads over a window instead of a second.",
+   "code": r'''import json, random, time
+
+def get_with_protection(redis, origin, key: str, ttl=60, lock_ttl=5):
+    raw = redis.get(key)
+    if raw is not None:
+        return json.loads(raw)
+
+    # stampede: one request rebuilds, the rest wait briefly and read its result
+    if redis.set(f"lock:{key}", "1", nx=True, ex=lock_ttl):
+        try:
+            value = origin(key)
+            if value is None:
+                # penetration: cache the absence, briefly, so a fake id cannot hammer the origin
+                redis.set(key, json.dumps({"missing": True}), ex=10)
+                return None
+            # avalanche: jitter, so keys warmed together do not expire together
+            redis.set(key, json.dumps(value), ex=ttl + random.randint(0, max(1, ttl // 10)))
+            return value
+        finally:
+            redis.delete(f"lock:{key}")
+
+    for _ in range(20):
+        time.sleep(0.05)
+        raw = redis.get(key)
+        if raw is not None:
+            parsed = json.loads(raw)
+            return None if parsed.get("missing") else parsed
+    return origin(key)          # the lock holder failed: fall back rather than fail''',
+   "lang": "python"},
+  {"name": "Consistency: where the cache lies to a user",
+   "body": "A cache lies whenever the origin changed and the copy did not, and the interesting question is which user notices and what they do about it. Three shapes are worth naming. Read-after-write, where a user updates their address and sees the old one on the next page, is the most common and the most annoying, and the fix is to bypass the cache for the writer for a short window rather than to shorten every TTL. Cross-user staleness, where one user sees another's comment count a minute late, is usually acceptable and should be documented as such. And a lie that changes a decision, an available stock count or a price at checkout, is not acceptable at all, which means that value is read from the origin or from a cache with a very short TTL and a revalidation at the moment of commit. The discipline is to sort your cached values into those three buckets before choosing a TTL, because a single default TTL applied to all of them gets the answer wrong somewhere.",
+   "code": r'''# one TTL per class of lie, decided by what the user does with the value
+TTL = {
+    "own_profile": 0,          # read-after-write: the writer reads the origin for 60s
+    "stock_available": 5,      # a wrong answer sells something you do not have
+    "price": 60,               # revalidated at checkout, so a minute is fine here
+    "comment_count": 300,      # cosmetic: a user cannot act on it
+    "category_tree": 3600,     # changes weekly, read constantly
+}
+
+def ttl_for(field: str, is_writer: bool) -> int:
+    if is_writer and field in ("own_profile", "price"):
+        return 0               # the writer bypasses the cache, everyone else reads the copy
+    return TTL[field]
+
+def read(redis, origin, user_id: str, field: str, is_writer: bool):
+    key = f"{field}:{user_id}"
+    if ttl_for(field, is_writer) == 0:
+        return origin(field, user_id)          # bypass, do not shorten every TTL for one caller
+    cached = redis.get(key)
+    if cached is not None:
+        return cached
+    value = origin(field, user_id)
+    redis.set(key, value, ex=ttl_for(field, is_writer))
+    return value''',
+   "lang": "python"},
+  {"name": "Eviction, sizing and whether the cache is worth it",
+   "body": "A cache has a fixed amount of memory, so something has to be evicted, and the policy decides what you lose. Least recently used is the sane default for a working set that is stable; least frequently used suits a long tail where the popular items are stable and the rest are noise; random is worse than both except when you have no idea. The number that matters is the hit rate, and it is driven by the shape of the access distribution rather than by the size in gigabytes: a working set that fits gives a high hit rate, and one that is twice the memory gives a hit rate that is barely better than nothing however much you add. So the sizing question is what share of reads hit, measured, and what the origin does with the misses. A cache is worth it when the origin is slow or expensive per call and the hit rate is high; it is not worth it when the origin is fast, because the cache adds a network hop, a serialisation cost and a whole class of bugs in exchange for a saving nobody can measure.",
+   "code": r'''# the only two numbers that decide whether the cache pays: hit rate and origin cost per miss
+def cache_economics(hits: int, misses: int, cache_ms: float, origin_ms: float,
+                    cache_cost_per_1k: float = 0.0) -> dict:
+    total = hits + misses
+    hit_rate = hits / total if total else 0
+    without = origin_ms
+    with_cache = (hit_rate * cache_ms) + ((1 - hit_rate) * (cache_ms + origin_ms))
+    return {
+        "hit_rate": round(hit_rate, 3),
+        "avg_ms_without": round(without, 2),
+        "avg_ms_with": round(with_cache, 2),
+        "saving_ms": round(without - with_cache, 2),
+        "worth_it": (without - with_cache) > 5 and hit_rate > 0.7,
+    }
+
+print(cache_economics(hits=92_000, misses=8_000, cache_ms=0.6, origin_ms=24.0))
+print(cache_economics(hits=31_000, misses=69_000, cache_ms=0.6, origin_ms=4.0))
+
+# and the memory side: the working set, not the table, decides whether it fits
+def working_set_bytes(keys: int, avg_value_bytes: int, overhead: float = 1.4) -> int:
+    return int(keys * avg_value_bytes * overhead)
+
+print("working set:", working_set_bytes(250_000, 900) // (1024 * 1024), "MB")''',
+   "lang": "python"},
+  {"name": "Where caches live, and which one is lying",
+   "body": "A request usually passes several caches, and when the answer is wrong you need to know which one served it. The browser caches by response headers, a CDN caches by URL and the headers you allow it to key on, a reverse proxy caches again, the application has an in-process cache, and then there is Redis or Memcached in front of the database, which has its own buffer pool. Each layer has its own key and its own TTL, and the bug is almost always a layer whose key is coarser than the data: a CDN caching a personalised page because the cache key did not include the cookie, or a proxy caching a response that depends on an Authorization header it did not vary on. The debugging tool is a header or a field on every response that names the layer that answered, a cache hit flag from each hop, so a support question turns into one curl rather than an afternoon.",
+   "code": r'''# every layer says whether it answered, so a wrong answer is one curl away from a diagnosis
+from fastapi import FastAPI, Request, Response
+import json
+
+app = FastAPI()
+
+@app.middleware("http")
+async def tag_layers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Cache-Local"] = getattr(request.state, "local_cache", "miss")
+    response.headers["X-Cache-Redis"] = getattr(request.state, "redis_cache", "miss")
+    # only public data may be cached by a shared proxy, and the key must include what varies
+    if request.url.path.startswith("/api/public/"):
+        response.headers["Cache-Control"] = "public, max-age=60, s-maxage=300"
+        response.headers["Vary"] = "Accept-Encoding"
+    else:
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+@app.get("/api/public/products/{sku}")
+async def product(sku: str, request: Request):
+    raw = redis.get(f"product:{sku}")
+    if raw is not None:
+        request.state.redis_cache = "hit"
+        return json.loads(raw)
+    request.state.redis_cache = "miss"
+    value = db.get_product(sku)
+    redis.set(f"product:{sku}", json.dumps(value), ex=300)
+    return value''',
+   "lang": "python"},
+  {"name": "Warming, cold starts and failing open",
+   "body": "A cache that starts empty is worse than no cache for the first minute, because every request misses and the origin takes the whole load at once. Warming is the answer: load the hot keys before traffic arrives, either by a job that runs on deploy or by replaying the last hour of access logs, which is the accurate version because it uses what was actually read. The other half is what happens when the cache is unreachable. Failing open means the request goes to the origin, which is correct for a cache that is an optimisation and an outage for a cache that is the only store of something, so the decision is per data type: a product price fails open, a session store cannot. That distinction is also the reason to keep session data in a store with persistence and replicas rather than in a cache you are willing to lose, because the two have different failure budgets.",
+   "code": r'''import json
+
+def warm(redis, origin, keys: list[str], ttl: int = 300) -> int:
+    """Load the hot keys before the traffic arrives."""
+    loaded = 0
+    for key in keys:
+        value = origin(key)
+        if value is not None:
+            redis.set(key, json.dumps(value), ex=ttl)
+            loaded += 1
+    return loaded
+
+def read_fail_open(redis, origin, key: str):
+    """A cache that is an optimisation: if it is down, serve from the origin."""
+    try:
+        raw = redis.get(key)
+        if raw is not None:
+            return json.loads(raw)
+    except Exception as e:                       # connection refused, timeout, pool exhausted
+        metrics.increment("cache.unavailable", tags={"key": key.split(":")[0]})
+        return origin(key)                       # fail open, and the origin takes the load
+    value = origin(key)
+    try:
+        redis.set(key, json.dumps(value), ex=300)
+    except Exception:
+        pass                                     # a failed write must not fail the read
+    return value
+
+def read_fail_closed(redis, key: str):
+    """A session store: if it is down, the user is signed out rather than let in."""
+    raw = redis.get(key)                         # no except: the caller turns this into a 503
+    return json.loads(raw) if raw is not None else None''',
+   "lang": "python"},
+  {"name": "Local versus distributed cache",
+   "body": "An in-process cache lives in the application's own memory and costs a dictionary lookup: no network, no serialisation, no timeout. It is the fastest cache there is and the hardest to invalidate, because every instance has its own copy, so a write on one instance leaves the other eleven serving the old value until their TTLs expire. That makes it right for data that changes rarely and is expensive to compute, a currency rate table, a feature flag set, a static reference list, and wrong for anything a user writes and immediately reads. A distributed cache sits beside the application, one copy for all instances, so invalidation is one delete and the consistency story is simple, at the cost of a network round trip of a millisecond or two and a new failure mode. The pattern that uses both is a two-level cache: a small local cache with a very short TTL in front of the shared one, so the hot key is served from memory and the staleness window is a second rather than a minute.",
+   "code": r'''import json, time
+
+class TwoLevel:
+    """Local dict with a one second TTL in front of a shared Redis cache."""
+    def __init__(self, redis, local_ttl=1.0, shared_ttl=60):
+        self.redis, self.local_ttl, self.shared_ttl = redis, local_ttl, shared_ttl
+        self.local = {}
+
+    def get(self, key: str):
+        hit = self.local.get(key)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]                      # memory, no network at all
+
+        raw = self.redis.get(key)
+        value = json.loads(raw) if raw is not None else None
+        if value is not None:
+            self.local[key] = (time.monotonic() + self.local_ttl, value)
+        return value
+
+    def set(self, key: str, value, ttl=None):
+        self.redis.set(key, json.dumps(value), ex=ttl or self.shared_ttl)
+        self.local[key] = (time.monotonic() + self.local_ttl, value)
+
+    def invalidate(self, key: str):
+        self.redis.delete(key)
+        self.local.pop(key, None)              # this instance; others catch up within local_ttl''',
+   "lang": "python"},
+  {"name": "Serialisation cost",
+   "body": "A cache hit is not free: the value has to be turned into bytes and back, and on a small object that encoding can cost more than the database query it avoided. JSON is the readable default and the slowest of the common choices, msgpack is compact and fast, and protobuf or a binary format wins when the payload is large or the volume is high. Three habits keep the cost visible. Measure the round trip, not just the query, because a hit that takes two milliseconds on a one millisecond query is a cache that made things worse. Cache the shape you serve rather than the row you store, so the serialisation is a single write and no mapping happens on every read. And keep values small, since a cached value that has grown to a megabyte is a network problem disguised as a cache. Compression is worth it above a threshold and harmful below it, which is another thing to measure rather than assume.",
+   "code": r'''import json, time
+import msgpack
+
+def bench(codec_name: str, dumps, loads, value: dict, rounds: int = 20_000) -> dict:
+    encoded = dumps(value)
+    started = time.perf_counter()
+    for _ in range(rounds):
+        loads(dumps(value))
+    elapsed = time.perf_counter() - started
+    return {"codec": codec_name, "bytes": len(encoded),
+            "us_per_roundtrip": round(elapsed / rounds * 1e6, 2)}
+
+product = {"id": "sku_88", "name": "Cotton shirt", "price_minor": 129900,
+           "currency": "INR", "stock": 14, "tags": ["cotton", "shirt", "summer"],
+           "updated_at": "2026-12-28T10:00:00+05:30"}
+
+rows = [bench("json", lambda v: json.dumps(v).encode(), json.loads, product),
+        bench("msgpack", msgpack.packb, msgpack.unpackb, product)]
+for r in rows:
+    print(r)
+
+# the comparison that decides it: a hit that costs more than the query it avoided
+QUERY_MS = 0.9
+for r in rows:
+    print(r["codec"], "worth it" if r["us_per_roundtrip"] / 1000 < QUERY_MS else "not worth it")''',
+   "lang": "python"},
+  {"name": "Hot keys",
+   "body": "A cache distributes keys, not load, and one key that receives a large share of requests is a single point of failure no matter how many nodes the cluster has: it lands on one shard, that shard saturates, and the other nine are idle. The symptom is a cluster whose overall CPU looks fine and whose latency spikes, plus one node with a saturated network interface. Three fixes, in order of effort. Cache the hot value in the application's local memory with a very short TTL, which removes the network hop for the hottest key entirely. Replicate the key by writing copies with a random suffix and reading a random one, which spreads the reads across shards and costs a little consistency on write. And for a genuinely global value, a leaderboard or a global counter, accept that it needs a different design, an aggregated counter that is flushed periodically rather than incremented per request.",
+   "code": r'''import random
+
+def set_hot(redis, key: str, value: str, copies: int = 10, ttl: int = 60) -> None:
+    """Replicate the value under suffixes, so reads spread across shards."""
+    pipe = redis.pipeline()
+    for i in range(copies):
+        pipe.set(f"{key}:{i}", value, ex=ttl)
+    pipe.execute()
+
+def get_hot(redis, key: str, copies: int = 10):
+    """Read one random copy: the load is divided, and a stale copy is at most ttl old."""
+    return redis.get(f"{key}:{random.randrange(copies)}")
+
+def counter_increment(redis, name: str) -> None:
+    """A global counter: shard the increments, sum on read, flush periodically."""
+    redis.incr(f"counter:{name}:{random.randrange(16)}")
+
+def counter_read(redis, name: str, shards: int = 16) -> int:
+    keys = [f"counter:{name}:{i}" for i in range(shards)]
+    values = redis.mget(keys)
+    return sum(int(v or 0) for v in values)
+
+def flush_counter(redis, db, name: str, shards: int = 16) -> int:
+    """Move the sharded increments into the database once, then clear them."""
+    total = counter_read(redis, name, shards)
+    if total:
+        db.execute("UPDATE counters SET value = value + %s WHERE name = %s", (total, name))
+        redis.delete(*[f"counter:{name}:{i}" for i in range(shards)])
+    return total''',
+   "lang": "python"},
+  {"name": "Cache poisoning and security",
+   "body": "A cache is shared state that an attacker can sometimes write to, and the attacks are worth knowing by name. Cache poisoning is getting a harmful response cached under a URL other users will request, usually by sending a header the cache does not key on but the origin reflects, so the poisoned body is served to everyone. Web cache deception is the reverse: tricking a cache into storing a personalised page under a public URL, so the next visitor reads someone else's account page. On the data cache side the risks are different: a key built by string concatenation from user input lets a crafted value collide with another tenant's key, which is a data leak rather than a performance bug, and a cached object that holds a user id and is served without checking it is the same mistake in a different place. The controls are unglamorous: never cache responses to authenticated requests in a shared cache, always include the tenant or user in the key, normalise and validate the input that becomes part of a key, and set the cache key explicitly rather than letting a default include or exclude the wrong header.",
+   "code": r'''import hashlib
+
+def safe_key(*parts: str, tenant: str) -> str:
+    """Keys built from input, with the tenant always inside and the parts escaped."""
+    for p in parts:
+        if any(ch in p for ch in (":", "{", "}", "\n", " ")):
+            raise ValueError(f"unsafe key part: {p!r}")
+    digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:32]
+    return f"t:{tenant}:obj:{digest}"          # the tenant is in the key, so no cross-tenant hit
+
+CACHE_RULES = [
+    ("/api/public/",  "public, max-age=60, s-maxage=300"),   # shared caches may keep it
+    ("/api/account/", "private, no-store"),                   # never in a shared cache
+    ("/api/cart/",    "private, no-cache"),                   # revalidate every time
+]
+
+def cache_control(path: str) -> str:
+    for prefix, header in CACHE_RULES:
+        if path.startswith(prefix):
+            return header
+    return "private, no-store"                                # the safe default
+
+# and the response side: a shared cache must not store anything with a session cookie
+def may_store(path: str, has_auth_cookie: bool) -> bool:
+    return cache_control(path).startswith("public") and not has_auth_cookie''',
+   "lang": "python"},
+  {"name": "Session and page caching",
+   "body": "Session data and page output are the two caches with the sharpest failure modes. A session store is a cache in technology and a database in responsibility: losing it signs everyone out, so it needs persistence, replication and a plan for what happens when it is unavailable, which is usually a 503 rather than a silent new session. Keep it small, an id and a few flags, because a session that grows to hold a cart and a recommendation list becomes a serialisation cost on every request and a consistency problem of its own. Page caching is the other extreme: cache the rendered HTML for anonymous traffic and you remove the database from the request entirely, which is the biggest win available and the easiest way to serve one user's name to another. The rule is that a page cache key must include everything that changes the page, which for a logged-in user means not caching it in a shared layer at all, and the escape hatch is a fragment cache for the parts that are the same for everyone.",
+   "code": r'''# session: small, persistent, and honest about being unavailable
+import json, secrets
+
+SESSION_TTL = 1800
+
+def create_session(store, user_id: str) -> str:
+    sid = secrets.token_urlsafe(32)
+    store.set(f"sess:{sid}", json.dumps({"uid": user_id, "iat": int(time.time())}),
+              ex=SESSION_TTL)                      # Redis with persistence and a replica
+    return sid
+
+def read_session(store, sid: str):
+    raw = store.get(f"sess:{sid}")
+    if raw is None:
+        return None                                 # signed out, not an error
+    store.expire(f"sess:{sid}", SESSION_TTL)        # sliding window on activity
+    return json.loads(raw)
+
+# page: cache the anonymous HTML, never the personalised page, and vary on what changes it
+def page_cache_key(path: str, query: dict, lang: str, is_logged_in: bool) -> str | None:
+    if is_logged_in:
+        return None                                 # do not put a user's page in a shared cache
+    q = "&".join(f"{k}={v}" for k, v in sorted(query.items()))
+    return f"page:{lang}:{path}?{q}"
+
+def render_cached(cache, key, render):
+    if key is None:
+        return render()
+    html = cache.get(key)
+    if html is None:
+        html = render()
+        cache.set(key, html, ex=120)
+    return html''',
+   "lang": "python"},
  ],
 }
 
