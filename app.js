@@ -730,6 +730,142 @@ function viewDeep(slug) {
 
 
 
+
+/* ---------- study plan ---------- */
+function isoDate(d) {
+  return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+}
+function parseIso(str) {
+  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(str || ""));
+  if (!m) return null;
+  var d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return isNaN(d.getTime()) ? null : d;
+}
+function daysBetween(a, b) {
+  var one = new Date(a.getFullYear(), a.getMonth(), a.getDate());
+  var two = new Date(b.getFullYear(), b.getMonth(), b.getDate());
+  return Math.round((two - one) / 86400000);
+}
+function fmtDay(d) {
+  var names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  var months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return names[d.getDay()] + " " + d.getDate() + " " + months[d.getMonth()];
+}
+
+function planFor(role, startDate, targetDate) {
+  var ordered = [];
+  ["core", "important", "good"].forEach(function (tier) {
+    role.skills.filter(function (s) { return s.tier === tier; }).forEach(function (s) { ordered.push(s); });
+  });
+  var totalDays = Math.max(1, daysBetween(startDate, targetDate) + 1);
+  var totalHours = ordered.reduce(function (n, s) { return n + s.hours; }, 0);
+  var perDay = totalHours / totalDays;
+  var days = [];
+  var cur = new Date(startDate.getTime());
+  var budget = perDay;
+  var daySkills = [];
+  ordered.forEach(function (s) {
+    var left = s.hours;
+    while (left > 0.01) {
+      var take = Math.min(left, Math.max(0.5, budget));
+      daySkills.push({ slug: s.slug, title: s.title, tier: s.tier, hours: take, full: take === left });
+      left = Math.round((left - take) * 2) / 2;
+      budget = Math.round((budget - take) * 2) / 2;
+      if (budget <= 0.25) {
+        days.push({ date: new Date(cur.getTime()), skills: daySkills });
+        cur = new Date(cur.getTime() + 86400000);
+        daySkills = [];
+        budget = perDay;
+      }
+    }
+  });
+  if (daySkills.length) days.push({ date: new Date(cur.getTime()), skills: daySkills });
+  return { days: days, totalHours: totalHours, perDay: perDay, totalDays: totalDays };
+}
+
+function viewPlan(data, seg) {
+  var slug = seg[1];
+  if (!slug) {
+    var cards = (window.ROLES || []).map(function (r) {
+      return '<a class="quiz-pick" href="#/plan/' + esc(r.slug) + '">' + esc(r.name) + " · " + hoursLabel(r.hours) + "</a>";
+    }).join("");
+    main.innerHTML = '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Study plan</span></div>' +
+      '<h1 class="plan-title">A plan to a date</h1>' +
+      '<p class="lede">Pick a role and a target date. It spreads that role&rsquo;s skills across the days you have, in tier order, using the same hours you see on the role page. Tick pages as read and it tells you when you are behind and what the rest of the days now need.</p>' +
+      '<div class="quiz-picks">' + cards + "</div>";
+    document.title = "Study plan — Shipped";
+    return;
+  }
+  var role = roleBySlug(slug);
+  if (!role) { location.hash = "#/plan"; return; }
+
+  store.plans = store.plans || {};
+  var saved = store.plans[slug] || {};
+  var today = new Date();
+  var defaultTarget = new Date(today.getTime() + 30 * 86400000);
+  var targetStr = saved.target || isoDate(defaultTarget);
+  var startStr = saved.start || isoDate(today);
+  if (!saved.start) { store.plans[slug] = { target: targetStr, start: startStr }; save(); }
+
+  var head = '<div class="crumbs"><a href="#/plan">Study plan</a><span class="sep">/</span><span>' + esc(role.name) + "</span></div>" +
+    '<h1 class="plan-title">' + esc(role.name) + "</h1>" +
+    '<p class="lede">' + role.skills.length + " skills, " + hoursLabel(role.hours) + " estimated. Set the date you want to be ready by.</p>" +
+    '<div class="plan-setup"><label class="plan-label" for="plan-date">Ready by</label>' +
+    '<input id="plan-date" class="plan-date" type="date" value="' + esc(targetStr) + '">' +
+    '<span class="plan-hint" id="plan-hint"></span></div>';
+
+  function render() {
+    var target = parseIso(targetStr) || defaultTarget;
+    if (target <= today) target = new Date(today.getTime() + 86400000);
+    var plan = planFor(role, today, target);
+    var readHours = role.skills.reduce(function (n, s) { return n + (isRead(s.slug) ? s.hours : 0); }, 0);
+    var startDate = parseIso(startStr) || today;
+    var elapsedDays = Math.max(0, daysBetween(startDate, today));
+    var plannedToDate = plan.perDay * elapsedDays;
+    var behind = Math.max(0, Math.round((plannedToDate - readHours) * 2) / 2);
+    var remainingDays = Math.max(1, daysBetween(today, target) + 1);
+    var remainingHours = Math.round((plan.totalHours - readHours) * 2) / 2;
+    var newPerDay = Math.round((remainingHours / remainingDays) * 2) / 2;
+
+    var rows = plan.days.map(function (d, i) {
+      var isToday = daysBetween(today, d.date) === 0;
+      var past = daysBetween(today, d.date) < 0;
+      var items = d.skills.map(function (s) {
+        var done = isRead(s.slug);
+        return '<li class="plan-item' + (done ? " done" : "") + '"><a href="#/skill/' + s.slug + '">' + esc(s.title) + "</a>" +
+          '<span class="plan-hours">' + hoursLabel(s.hours) + (s.full ? "" : " part") + "</span>" +
+          (done ? '<span class="plan-tick">read</span>' : "") + "</li>";
+      }).join("");
+      return '<li class="plan-day' + (isToday ? " today" : "") + (past ? " past" : "") + '">' +
+        '<div class="plan-day-head"><span class="plan-day-no">Day ' + (i + 1) + "</span>" +
+        '<span class="plan-day-date">' + fmtDay(d.date) + "</span>" +
+        '<span class="plan-day-hours">' + hoursLabel(d.skills.reduce(function (n, s) { return n + s.hours; }, 0)) + "</span></div>" +
+        '<ul class="plan-items">' + items + "</ul></li>";
+    }).join("");
+
+    var status = behind > 0.5 && elapsedDays > 0
+      ? '<p class="plan-status behind">Behind by ' + hoursLabel(behind) + ". To still finish by " + fmtDay(target) +
+        ", the remaining " + hoursLabel(remainingHours) + " has to fit in " + remainingDays + " days: " + hoursLabel(newPerDay) + " a day."
+      : '<p class="plan-status ok">On track. ' + hoursLabel(readHours) + " of " + hoursLabel(plan.totalHours) +
+        " read, " + hoursLabel(remainingHours) + " to go across " + remainingDays + " days, about " + hoursLabel(newPerDay) + " a day.";
+
+    document.getElementById("plan-body").innerHTML = status +
+      '<p class="plan-meta">' + plan.days.length + " study days · " + hoursLabel(plan.perDay) + " a day · starting today</p>" +
+      '<ol class="plan-days">' + rows + "</ol>";
+  }
+
+  main.innerHTML = head + '<div id="plan-body"></div>';
+  var input = document.getElementById("plan-date");
+  input.addEventListener("change", function () {
+    targetStr = input.value;
+    store.plans[slug] = { target: targetStr, start: startStr };
+    save();
+    render();
+  });
+  render();
+  document.title = role.name + " study plan — Shipped";
+}
+
 /* ---------- quiz mode ---------- */
 var QUIZ = null;
 
@@ -956,6 +1092,7 @@ function viewRole(data, slug) {
     '<p class="role-stats"><span><b>' + r.skills.length + "</b> skills</span><span><b>" + r.core + "</b> core</span>" +
     "<span><b>" + hoursLabel(r.hours) + "</b> estimated</span><span><b>" + readOfRole + "</b> pages read</span></p></header>" +
     '<div class="role-actions"><a class="btn" href="#/quiz/role/' + esc(r.slug) + '">Quiz me on this role</a>' +
+    '<a class="btn" href="#/plan/' + esc(r.slug) + '">Build a study plan</a>' +
     '<a class="btn ghost" href="#/roles">All roles</a>' +
     '<a class="btn ghost" href="#/contents">Every skill</a></div>' +
     sections;
@@ -1383,6 +1520,7 @@ function route() {
     if (seg[0] === "interview") return viewInterview();
     if (seg[0] === "roles") return seg[1] ? viewRole(data, seg[1]) : viewRoles();
     if (seg[0] === "quiz") return viewQuiz(data, seg);
+    if (seg[0] === "plan") return viewPlan(data, seg);
     return viewHome(data);
   }
   getData().then(paint).catch(function () {
