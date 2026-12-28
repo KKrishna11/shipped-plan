@@ -661,3 +661,40 @@ DIAGRAMS["pytorch"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["agent-frameworks"] = {"concept": {
+  "The loop is the framework": {
+    "svg": chain([
+      {"t": "Messages plus tool schemas", "s": "the model sees the conversation and what it can call", "f": "fails here: twenty tools with vague descriptions, so the model picks the wrong one or none"},
+      {"t": "Model chooses", "s": "a final answer, or one or more tool calls", "f": "fails here: no step cap, so a model that cannot finish keeps calling tools and billing for it"},
+      {"t": "Your code runs the tool", "s": "with your permissions and your validation", "f": "fails here: tool arguments used without a schema check, so a free-text id reaches the database"},
+      {"t": "Observation appended", "s": "the result, including errors", "f": "fails here: an error raised as an exception, so the model never learns what was wrong and retries blindly"},
+      {"t": "Repeat, or stop", "s": "until an answer or a limit", "f": "fails here: the loop ends on the model's word alone, with no check that the required step happened"},
+    ]),
+    "caption": "One turn of an agent loop, and the five places it goes wrong.",
+    "steps": steps(
+      ("Messages plus tool schemas", "gives the model the state and the options", "a conversation and a list of JSON schemas", "too many tools with vague descriptions is the most common cause of wrong-tool calls: name the tool after the action and say when to use it"),
+      ("Model chooses", "picks a tool or answers", "a tool call with arguments", "without a step cap a model that cannot finish loops until the budget is gone: cap steps, tokens, seconds and money, and return a specific status"),
+      ("Your code runs the tool", "executes with your permissions", "a short JSON observation", "arguments used without validation put free text where an id belongs: validate against the schema and reject early"),
+      ("Observation appended", "feeds the result back", "a tool message in the conversation", "raising instead of returning the error leaves the model blind: an error string is an observation it can act on"),
+      ("Repeat, or stop", "ends the run", "an answer or a limit reached", "letting the model decide it is finished skips required steps: put the required step in the graph, not in the prompt"),
+    ),
+  },
+  "Durability: checkpoints and idempotency": {
+    "svg": chain([
+      {"t": "Proposal", "s": "the model asks for a refund retry of 2,400 INR", "f": "fails here: the proposal is not stored, so nobody can see what was about to happen"},
+      {"t": "Approval gate", "s": "a human approves above the threshold", "f": "fails here: the gate lives in a prompt instead of a state, so the agent can approve itself"},
+      {"t": "Checkpoint", "s": "state saved with the decision and the key", "f": "fails here: no checkpoint, so a crash restarts from the beginning and re-proposes"},
+      {"t": "Side effect", "s": "one call, with an idempotency key", "f": "fails here: no key, so a timeout retry refunds the same order twice"},
+      {"t": "Record", "s": "the reference is written back to state", "f": "fails here: the reference is not persisted, so the next turn cannot answer where the refund is"},
+    ]),
+    "caption": "A money-moving step, and the five points where it can double-charge or lose the trail.",
+    "steps": steps(
+      ("Proposal", "names the exact action and amount", "a stored proposal with args and amount", "a proposal that exists only in the conversation cannot be reviewed: store it against the run id"),
+      ("Approval gate", "puts a person between the model and the money", "an approval record with who and when", "a gate written as a prompt instruction is not a gate: the run must pause in a state that only a human can resume"),
+      ("Checkpoint", "makes the run resumable", "state saved after each step", "without a checkpoint a crash restarts the run and re-proposes the same action, which is how duplicate refunds start"),
+      ("Side effect", "changes the outside world once", "one provider call with an idempotency key", "no key means a retry after a timeout creates a second refund: derive the key from the run and the intent"),
+      ("Record", "closes the loop", "the reference stored in state and shown to the customer", "if the reference is not persisted the next turn cannot answer the question the customer actually asked"),
+    ),
+  },
+}}
