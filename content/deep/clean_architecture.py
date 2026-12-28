@@ -18,127 +18,380 @@ PAGE = {
  },
  "concepts": [
   {"name": "The dependency rule: the one rule everything follows",
-   "body": "Source code dependencies point inward. Nothing in an inner circle may reference a name declared in an outer one: no framework import in a use case, no SQL in an entity, no HTTP request object in the domain. The rule is about source code, not about runtime: the controller calls the use case at runtime, and the use case does not know the controller exists. That inversion is achieved with an interface declared by the inner layer and implemented by the outer one, which is the only mechanism the pattern really needs. Everything else in clean architecture is a consequence of taking this rule seriously.",
-   "code": r'''# the inner layer declares the interface it needs
-class OrderRepository(Protocol):
-    def save(self, order: Order) -> None: ...
-    def get(self, order_id: str) -> Order: ...
+   "body": "Source code dependencies point inward. Nothing in an inner circle may name anything declared in an outer one: the domain does not import the ORM, the use case does not import the web framework, and neither knows the name of a database driver. Everything the inner circles need from the outside is expressed as an interface they own, and the outer layer implements it. That inversion is what makes the rule enforceable, because an interface in the domain is a dependency the domain controls. Two clarifications that matter in review. The rule is about source dependencies, not about data flow, so a use case may return a domain object that a controller serialises, since the controller knows the domain and not the reverse. And the rule does not forbid a package of shared primitives, but that package must be inner than both, or it becomes the back door every violation walks through.",
+   "code": r'''# domain/order.py: the domain knows nothing about storage or HTTP
+from dataclasses import dataclass
+from decimal import Decimal
 
-class PlaceOrder:
-    def __init__(self, repo: OrderRepository):
-        self.repo = repo
-
-    def execute(self, cmd) -> str:
-        order = Order.new(cmd.customer_id, cmd.lines)   # rules live here
-        self.repo.save(order)
-        return order.id
-
-# the outer layer implements it, and knows about SQL
-class PostgresOrderRepository:
-    def save(self, order): self.db.execute("insert into orders ...", order.to_row())''',
-   "lang": "python"},
-  {"name": "Layers: entities, use cases, adapters, frameworks",
-   "body": "The four circles are a vocabulary for where a piece of code belongs. Entities are the rules that hold across use cases: an order cannot be confirmed twice. Use cases are application specific: place an order, cancel an order, and each one orchestrates entities and ports. Interface adapters translate: a controller turns HTTP into a command, a presenter turns a result into a response shape, a repository turns an entity into rows. Frameworks and drivers are the outermost layer and contain almost no code you write: the web framework's routing, the ORM, the queue client. The useful test of placement is not the folder, it is what the file imports.",
-   "code": r'''src/
-  domain/            # entities: no imports from anywhere else
-    order.py
-    money.py
-  application/       # use cases: imports domain, declares ports
-    place_order.py
-    ports.py         # OrderRepository, EventPublisher
-  adapters/          # implements ports, imports application + domain
-    postgres_order_repo.py
-    http_controller.py
-  infrastructure/    # framework wiring, imports everything
-    app_factory.py
-
-# the rule, as a check: domain imports nothing from the other three''',
-   "lang": "bash"},
-  {"name": "What the boundary buys: a core that tests without a database",
-   "body": "The practical payoff is that the rules can be tested as functions. A use case takes a command and a set of ports, and in a test the ports are in memory implementations, so a test of the pricing rules runs in milliseconds and asserts a business rule rather than an HTTP status. That changes what the test suite is for: the core tests are the specification of the rules, and the integration tests are a smaller set that check the adapters against real infrastructure. The teams that get value from clean architecture are the ones whose core tests are fast and whose integration tests are few, because that ratio is the thing the structure exists to make possible.",
-   "code": r'''def test_place_order_rejects_empty_cart():
-    repo = InMemoryOrders()
-    with pytest.raises(DomainError, match="empty"):
-        PlaceOrder(repo).execute(PlaceOrderCommand(customer_id="c1", lines=[]))
-    assert repo.saved == []            # no database, no server, no network
-
-# and the smaller integration suite, which checks the adapter
-def test_postgres_repo_roundtrip(db):
-    PostgresOrderRepository(db).save(Order.new("c1", [Line("sku", 1, 100)]))
-    assert db.count("orders") == 1''',
-   "lang": "python"},
-  {"name": "Clean, onion and hexagonal: the same idea, different drawings",
-   "body": "Hexagonal architecture, onion architecture and clean architecture are three names for the same inversion. Hexagonal says the application has an inside and an outside, connected by ports and adapters, and refuses to privilege the database over the UI. Onion says the same thing with concentric layers named domain, domain services, application services. Clean architecture restates it with four circles and the dependency rule. The differences are vocabulary and emphasis, not structure, and arguing about which is correct is usually a way to avoid the work of drawing a boundary in a real codebase.",
-   "code": r'''# the same boundary, three vocabularies
-# hexagonal: port (interface) + adapter (implementation), inside/outside
-# onion:     domain model -> domain services -> application services -> infrastructure
-# clean:     entities -> use cases -> interface adapters -> frameworks
-
-# and one shared rule: dependencies point at the thing that changes least''',
-   "lang": "bash"},
-  {"name": "A real project: where the code actually goes",
-   "body": "The structure that works in a real project has one folder per circle and a rule about what each may import. Domain holds entities and value objects and imports nothing from the project. Application holds one file per use case and the port interfaces it needs, and imports domain. Adapters hold the implementations and the controllers, and import application and domain. Infrastructure holds the wiring: the framework setup, the dependency injection, the configuration, and it imports everything. The common failure is a folder called domain that contains ORM models, because the ORM was there first, and at that point the dependency rule is already broken and the structure is decoration.",
-   "code": r'''# the wiring lives at the edge, and it is the only place that knows all four
-def create_app(db, publisher):
-    repo = PostgresOrderRepository(db)
-    place_order = PlaceOrder(repo, publisher)
-    app = FastAPI()
-
-    @app.post("/orders")
-    def post_order(body: OrderBody):
-        order_id = place_order.execute(PlaceOrderCommand(**body.dict()))
-        return {"order_id": order_id}          # the controller knows HTTP, the use case does not
-
-    return app''',
-   "lang": "python"},
-  {"name": "The violations that creep in, and how they start",
-   "body": "Every clean architecture codebase decays the same way, and the first step is always a convenience. A domain object gets a field type from the framework because it was easier than mapping. A use case takes a request object because the controller already had one. A repository returns a query builder because someone wanted to filter in the service. Each of those makes the core depend on the outside, and once one does, the rest follow, because the rule is no longer true and the tests no longer run without the framework. The violation is rarely a big decision. It is a small import that passed review.",
-   "code": r'''# the violation, and the shape of the fix
-# before: the entity knows about the ORM
-class Order(Base):                       # SQLAlchemy base inside the domain
-    __tablename__ = "orders"
-    id = Column(String, primary_key=True)
-
-# after: the entity is a plain object, and the mapping lives in the adapter
 @dataclass
 class Order:
     id: str
-    lines: list[Line]
+    total: Decimal
+    status: str = "draft"
 
-class OrderRow(Base):                    # in adapters/
-    __tablename__ = "orders"
-    id = Column(String, primary_key=True)''',
+    def pay(self) -> None:
+        if self.status != "draft":
+            raise ValueError(f"cannot pay an order in state {self.status}")
+        self.status = "paid"
+
+# domain/ports.py: the interface the domain owns, implemented outside
+from typing import Protocol
+
+class OrderRepository(Protocol):
+    def get(self, order_id: str) -> Order: ...
+    def save(self, order: Order) -> None: ...
+
+# application/pay_order.py: the use case depends only on the port
+class PayOrder:
+    def __init__(self, repo: OrderRepository) -> None:
+        self.repo = repo
+
+    def __call__(self, order_id: str) -> None:
+        order = self.repo.get(order_id)      # the port, not a session or a cursor
+        order.pay()
+        self.repo.save(order)
+
+# infrastructure/postgres_repo.py: the outer layer names the database, the inner layer never does''',
+   "lang": "python"},
+  {"name": "Layers: entities, use cases, adapters, frameworks",
+   "body": "The four circles are a vocabulary for where a piece of code belongs, and the value of the vocabulary is that placement becomes an argument about responsibility rather than about taste. Entities are the rules that hold across every use case: an order cannot be paid twice, whatever the screen. Use cases are the application's operations, one class or function per intention, orchestrating entities and ports. Interface adapters translate between the outside world and the use cases: a controller turns an HTTP request into a command, a presenter turns a result into a response, a repository implementation turns a domain object into rows. Frameworks and drivers are the outermost ring: the web framework, the ORM, the queue client. The test for placement is a question: if the delivery mechanism changed tomorrow, would this code change? If the answer is yes, it is an adapter or a framework concern, and it belongs outside.",
+   "code": r'''# the four rings, in one tree, with the import rule written where the code lives
+# src/
+#   domain/          entities and value objects, no imports from outside
+#   application/     use cases, ports (interfaces), no framework imports
+#   adapters/        controllers, presenters, repositories, one per port
+#   infrastructure/  web app, database driver, queue client, configuration
+
+# application/ports.py
+from typing import Protocol
+
+class PaymentGateway(Protocol):
+    def charge(self, order_id: str, amount_minor: int) -> str: ...
+
+# adapters/stripe_gateway.py: an adapter implements a port, and names the vendor
+import stripe
+
+class StripeGateway:
+    def charge(self, order_id: str, amount_minor: int) -> str:
+        intent = stripe.PaymentIntent.create(amount=amount_minor, currency="inr",
+                                             metadata={"order_id": order_id})
+        return intent.id
+
+# infrastructure/api.py: the composition root, the only place that knows every layer
+from adapters.stripe_gateway import StripeGateway
+from adapters.postgres_repo import PostgresOrders
+from application.pay_order import PayOrder
+
+def make_pay_order(session) -> PayOrder:
+    return PayOrder(PostgresOrders(session), StripeGateway())''',
+   "lang": "python"},
+  {"name": "What the boundary buys: a core that tests without a database",
+   "body": "The practical payoff is that the rules can be tested as functions. A use case takes a command and a set of ports, so a test passes a fake repository and asserts on the result and on what the fake recorded, with no database, no HTTP server and no container. That makes the test suite fast enough to run on every save and precise enough that a failure names a rule rather than a stack trace through a framework. Two habits keep the payoff real. Write the fake by hand rather than with a mocking library, because a fake that implements the port is a design review of the port: if it is awkward to fake, the interface is wrong. And test the adapter separately against the real thing, in a smaller suite, because the boundary moves the risk rather than removing it, and the SQL is exactly where a fake proves nothing.",
+   "code": r'''# tests/test_pay_order.py: no database, no server, no mocking framework
+import pytest
+from decimal import Decimal
+from domain.order import Order
+from application.pay_order import PayOrder
+
+class FakeOrders:
+    def __init__(self, orders: dict[str, Order]) -> None:
+        self.orders, self.saved = orders, []
+
+    def get(self, order_id: str) -> Order:
+        return self.orders[order_id]
+
+    def save(self, order: Order) -> None:
+        self.saved.append(order)             # what the use case did, recorded
+
+def test_pays_a_draft_order():
+    repo = FakeOrders({"o1": Order("o1", Decimal("1299.00"))})
+    PayOrder(repo)("o1")
+    assert repo.saved[0].status == "paid"
+
+def test_refuses_to_pay_twice():
+    repo = FakeOrders({"o1": Order("o1", Decimal("1299.00"), status="paid")})
+    with pytest.raises(ValueError, match="cannot pay"):
+        PayOrder(repo)("o1")
+    assert repo.saved == []                  # nothing was written
+
+# the adapter suite, against the real database, is separate and smaller
+# tests/adapters/test_postgres_repo.py uses a transaction that rolls back''',
+   "lang": "python"},
+  {"name": "Clean, onion and hexagonal: the same idea, different drawings",
+   "body": "Hexagonal architecture, onion architecture and clean architecture are three names for the same inversion, and the interview answer that lands is the difference in emphasis rather than a history lesson. Hexagonal talks about ports and adapters: the application has ports (interfaces) and every external thing, web, database, queue, clock, is an adapter plugged into one. Onion talks about layers around a domain model, with the infrastructure at the outside. Clean talks about use cases as first class citizens and adds the dependency rule as a named principle. All three agree on the substance: the domain does not know its delivery mechanism, the interfaces are owned by the inside, and the wiring happens at the edge. If someone asks which one a codebase is, the honest answer is usually all three, because the useful part is the rule and the vocabulary, not the diagram.",
+   "code": r'''# the same seam, three vocabularies: a port and its adapters
+from typing import Protocol
+
+class Clock(Protocol):                       # hexagonal: a port, driven by an adapter
+    def now(self) -> "datetime": ...
+
+class SystemClock:                           # the real adapter
+    def now(self):
+        from datetime import datetime, timezone
+        return datetime.now(timezone.utc)
+
+class FixedClock:                            # the test adapter, in the same seam
+    def __init__(self, at):
+        self.at = at
+    def now(self):
+        return self.at
+
+class ExpireHolds:                           # onion: an application service, inside the ring
+    def __init__(self, holds, clock: Clock) -> None:
+        self.holds, self.clock = holds, clock
+
+    def run(self) -> int:
+        now = self.clock.now()               # the rule uses time as a dependency, not a global
+        expired = [h for h in self.holds.due() if h.expires_at <= now]
+        for hold in expired:
+            self.holds.release(hold.id)
+        return len(expired)''',
+   "lang": "python"},
+  {"name": "A real project: where the code actually goes",
+   "body": "The structure that works in a real project has one folder per circle and a rule about what each may import, and the rule is what makes the folders mean anything. Domain holds entities, value objects and domain services, and imports nothing from the application. Application holds use cases and the ports they need. Adapters holds one class per port per technology: a repository implementation, a gateway, a controller, a presenter. Infrastructure holds the composition root, configuration, migrations and the framework's entry points. Two conventions reduce the friction. Group by feature inside each ring once the project is large enough that a single application folder has forty files, so billing's use cases sit together rather than next to shipping's. And keep the composition root boring: a small module that constructs the graph and nothing else, because that is the one place where every layer is allowed to meet.",
+   "code": r'''# src/
+#   domain/billing/order.py, domain/billing/money.py
+#   application/billing/pay_order.py, application/billing/ports.py
+#   adapters/billing/stripe_gateway.py, adapters/billing/postgres_orders.py
+#   infrastructure/config.py, infrastructure/composition.py, infrastructure/http/api.py
+
+# infrastructure/composition.py: the only module that imports across every ring
+from adapters.billing.postgres_orders import PostgresOrders
+from adapters.billing.stripe_gateway import StripeGateway
+from application.billing.pay_order import PayOrder
+
+def build_container(session, config) -> dict:
+    orders = PostgresOrders(session)
+    gateway = StripeGateway(config.stripe_key)
+    return {
+        "pay_order": PayOrder(orders, gateway),
+        "clock": SystemClock(),
+    }
+
+# infrastructure/http/api.py: the framework is at the edge, and it is thin
+def register(app, container):
+    @app.post("/orders/{order_id}/pay")
+    def pay(order_id: str):
+        container["pay_order"](order_id)      # no rules here, only translation
+        return {"status": "paid"}''',
+   "lang": "python"},
+  {"name": "The violations that creep in, and how they start",
+   "body": "Every clean architecture codebase decays the same way, and the first step is always a convenience. A domain object gets a save method that calls the ORM, because the repository felt like ceremony. A use case imports the framework's HTTP exception, because raising a 404 there was shorter. A controller calls the repository directly, because the use case was a pass-through. A shared utils module appears, imports everything, and is imported by everything. None of these is dramatic and each one is defensible in isolation, which is why the decay is invisible until the domain cannot be tested without a database. The countermeasure is not discipline, it is a check in the build that fails on the first violation, plus a rule that a shortcut is allowed only with a comment naming the issue that will remove it, so the exception is visible in review rather than discovered a year later.",
+   "code": r'''# the first violations, and the line that replaces each of them
+# 1. a domain object that saves itself
+class Order:
+    def save(self):                          # violation: the domain names the ORM
+        db.session.add(self)
+
+# instead: the use case saves through the port it already holds
+# self.repo.save(order)
+
+# 2. a use case that raises an HTTP error
+from fastapi import HTTPException           # violation: the application names the framework
+
+def pay(order_id):
+    order = repo.get(order_id)
+    if order is None:
+        raise HTTPException(404)            # instead: raise OrderNotFound, let the adapter map it
+
+# 3. a controller that skips the use case
+@app.post("/orders/{id}/cancel")
+def cancel(id: str, repo: PostgresOrders):  # violation: the adapter names another adapter
+    repo.cancel(id)                         # instead: container["cancel_order"](id)
+
+# the adapter maps the application's error to the protocol's status
+@app.exception_handler(OrderNotFound)
+def not_found(request, exc):
+    return JSONResponse({"error": "order_not_found"}, status_code=404)''',
    "lang": "python"},
   {"name": "Enforcing it: the architecture test that fails the build",
-   "body": "A rule that is not checked is a rule that holds until a deadline. The enforcement is a test that reads the import graph and asserts the directions: domain imports nothing from the project, application imports domain but not adapters, adapters may import both. Every language has a tool for it, and the tool matters less than the fact that it runs on every pull request. The second half of enforcement is the baseline, because an existing codebase will have hundreds of violations and a check that fails everything on day one gets deleted. A baseline that can only shrink is what turns the rule from an aspiration into a ratchet.",
-   "code": r'''# Python: an import contract, in CI
-[importlinter]
-root_package = app
+   "body": "A rule that is not checked is a rule that holds until a deadline. The enforcement is a test that reads the import graph and asserts the allowed directions: nothing under domain imports application, adapters or infrastructure, nothing under application imports adapters, infrastructure or the web framework, and no module imports a database driver outside the adapters that own it. Written as a test, it runs in a second, fails with the file and the line that broke it, and appears in the same pull request that would have introduced the violation. Two refinements make it survive contact with a real codebase. Allow an explicit exception list with a comment, so a deliberate choice is recorded rather than silently permitted. And check imports rather than calls, because the dependency rule is about what the code names, and a test that inspects imports is the one people cannot argue with.",
+   "code": r'''# tests/test_architecture.py: the rule as a failing test, with named exceptions
+import ast
+import pathlib
 
-[importlinter:contract:clean]
-name = dependencies point inward
-type = layers
-layers =
-    app.infrastructure
-    app.adapters
-    app.application
-    app.domain
+FORBIDDEN = {
+    "domain": {"application", "adapters", "infrastructure", "fastapi", "sqlalchemy", "stripe"},
+    "application": {"adapters", "infrastructure", "fastapi", "sqlalchemy", "stripe"},
+    "adapters": {"infrastructure"},           # adapters may not depend on the composition root
+}
 
-# and a ratchet, so an existing codebase can adopt it without a rewrite
-lint-imports --baseline .importlinter.baseline''',
-   "lang": "ini"},
+def module_ring(path: pathlib.Path) -> str:
+    return path.relative_to("src").parts[0]
+
+def imports(path: pathlib.Path) -> set[str]:
+    tree = ast.parse(path.read_text())
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module.split(".")[0])
+    return found
+
+def test_dependency_rule():
+    violations = []
+    for path in pathlib.Path("src").rglob("*.py"):
+        ring = module_ring(path)
+        for name in imports(path) & FORBIDDEN.get(ring, set()):
+            violations.append(f"{path}: {ring} imports {name}")
+    assert not violations, "\n".join(violations)''',
+   "lang": "python"},
   {"name": "When clean architecture is overkill",
-   "body": "It is overkill when the application is a thin layer over a database, which is most internal tools and admin panels: the rules are validation, the reads are queries, and an interface per table adds files without adding a decision. It is overkill when the framework is the product, such as a small service whose value is one integration. And it is overkill when the team cannot maintain the boundary, because a half applied structure is worse than a simple one: it has the indirection and the coupling, and the indirection is the part people notice. The honest version is to apply the dependency rule where the rules are valuable, which is usually the domain, and to let the rest be direct.",
-   "code": r'''# the question that decides it
-# how many business rules are there, and do they change independently of storage?
-#   many and yes  -> the boundary pays for itself
-#   few or no     -> a service over the ORM is honest and cheaper
+   "body": "It is overkill when the application is a thin layer over a database, which is most internal tools and admin panels: the use case is a select, the entity is a row, and four folders of indirection add a file per CRUD screen in exchange for a boundary nobody will cross. It is also overkill when the domain has no rules worth protecting, since the whole structure exists to keep rules independent of delivery, and with no rules there is nothing to protect. The signals that it is worth it are concrete: the rules are non-trivial and change often, there is more than one delivery mechanism or more than one will be added, the team is large enough that a boundary has to be enforced rather than remembered, or the tests are slow because everything needs a database. The honest position in an interview is that the pattern is a tool with a cost, and the cost is indirection paid up front for a benefit that arrives when the domain and the delivery mechanism start changing at different speeds.",
+   "code": r'''# the decision, made from the shape of the work rather than from taste
+def worth_it(rules: int, delivery_mechanisms: int, teams: int,
+             test_suite_seconds: int, crud_only: bool) -> tuple[bool, str]:
+    if crud_only and rules <= 2:
+        return False, "a thin layer over the database: the indirection has nothing to protect"
+    score = 0
+    score += 2 if rules >= 5 else 0            # rules that change and need testing
+    score += 2 if delivery_mechanisms >= 2 else 0   # an API now, a queue or a CLI later
+    score += 1 if teams >= 3 else 0            # a boundary has to be enforced, not remembered
+    score += 1 if test_suite_seconds > 120 else 0   # the database is in the way of the tests
+    if score >= 3:
+        return True, "the domain and the delivery mechanism change at different speeds"
+    return False, "start flat, and introduce the boundary when the rules or the surfaces multiply"
 
-# the middle position that works for most teams
-# domain: plain objects with the rules, no framework imports
-# application: use cases where the orchestration is not trivial
-# everything else: direct, because a repository per table is ceremony''',
-   "lang": "bash"},
+print(worth_it(rules=1, delivery_mechanisms=1, teams=1, test_suite_seconds=20, crud_only=True))
+print(worth_it(rules=9, delivery_mechanisms=3, teams=4, test_suite_seconds=400, crud_only=False))''',
+   "lang": "python"},
+  {"name": "Anemic domain model",
+   "body": "An anemic domain model is a set of data classes with getters and setters and a service layer that holds all the rules, and it is the shape most clean architecture codebases drift into because it is the easiest thing to write. The cost is that the invariants live nowhere: an order can be constructed in an invalid state, a status can be set to anything from anywhere, and every service that touches the entity re-implements part of the rule. The fix is not to forbid data classes, it is to decide where each rule lives and to make the illegal state unrepresentable: a constructor that validates, methods that express intentions (pay, cancel, ship) rather than setters, and value objects for the fields that carry rules, money with a currency, an id with a format. The judgement worth stating in an interview is that a fully anemic model is fine for a reporting or integration layer, where the data genuinely has no behaviour, and wrong for the core of a system that charges money.",
+   "code": r'''# anemic: any state is reachable, and every caller has to remember the rules
+class AnemicOrder:
+    def __init__(self):
+        self.status = None
+        self.total = 0
+        self.paid_at = None
+
+# rich enough: illegal states are unrepresentable and the rule has one home
+from dataclasses import dataclass, field
+from decimal import Decimal
+from datetime import datetime, timezone
+
+@dataclass(frozen=True)
+class Money:
+    amount: Decimal
+    currency: str
+
+    def __post_init__(self):
+        if self.amount < 0:
+            raise ValueError("money cannot be negative")
+
+@dataclass
+class Order:
+    id: str
+    total: Money
+    _status: str = field(default="draft", repr=False)
+    _paid_at: datetime | None = field(default=None, repr=False)
+
+    @property
+    def status(self) -> str:
+        return self._status
+
+    def pay(self, at: datetime | None = None) -> None:
+        if self._status != "draft":
+            raise ValueError(f"cannot pay a {self._status} order")
+        self._status, self._paid_at = "paid", at or datetime.now(timezone.utc)
+
+    def cancel(self) -> None:
+        if self._status == "paid":
+            raise ValueError("a paid order must be refunded, not cancelled")
+        self._status = "cancelled"''',
+   "lang": "python"},
+  {"name": "Transaction boundaries and use cases",
+   "body": "In clean architecture the use case is the transaction boundary, and that is the reason the boundary and the unit of work have to be designed together. One use case is one unit of work: it loads what it needs, applies the rules, saves, and commits or rolls back as a whole. Two consequences follow. A use case must not call another use case that commits, because a nested commit splits one business operation into two transactions and a failure between them leaves half a change. And the repository port must not commit behind the use case's back, since a save that commits on its own makes the boundary a decoration. The practical shape is a unit of work passed into the use case or owned by the composition root, with the commit at the edge of the use case and the domain unaware of it, plus the rule that anything crossing a process boundary, an email, a payment, a message, happens after the commit rather than inside it.",
+   "code": r'''# one use case, one transaction: the commit is at the edge of the use case
+from contextlib import contextmanager
+
+class UnitOfWork:
+    def __init__(self, session):
+        self.session = session
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.session.commit()            # exactly one commit, at the boundary
+        else:
+            self.session.rollback()
+        return False
+
+class PlaceOrder:
+    def __init__(self, uow_factory, orders, stock, outbox):
+        self.uow_factory, self.orders, self.stock, self.outbox = uow_factory, orders, stock, outbox
+
+    def __call__(self, command) -> str:
+        with self.uow_factory() as uow:       # everything below is one transaction
+            order = self.orders.create(command)
+            self.stock.reserve(order)         # a port, inside the same unit of work
+            self.orders.save(order)
+            self.outbox.add("order.placed", {"order_id": order.id})   # after the commit, by a relay
+        return order.id                       # no email, no payment, no message sent inside''',
+   "lang": "python"},
+  {"name": "Anti-corruption layer",
+   "body": "An anti-corruption layer is the translation layer between your model and somebody else's, and its job is to stop their vocabulary and their quirks from leaking into your domain. It appears wherever you integrate with a system you do not control: a legacy ERP, a partner API, a payment provider, a message schema from another team. The layer owns three things: the mapping from their shape to yours, the handling of their failure modes, and the decision about what their concepts mean in your language. Without it, the vendor's field names appear in your entities and their timezone bug becomes your domain's rule. Two practices make it work. Model your side first and write the translation as an explicit function with a test per case, so a change in their payload fails one test rather than corrupting data. And treat the layer as an adapter in the clean architecture sense, sitting outside the domain, so the direction of the dependency stays inward.",
+   "code": r'''# the vendor's shape stays outside: one translation, tested per case
+from dataclasses import dataclass
+from decimal import Decimal
+from datetime import datetime, timezone
+
+@dataclass(frozen=True)
+class Shipment:                    # our model, in our words
+    id: str
+    status: str
+    dispatched_at: datetime | None
+
+VENDOR_STATUS = {                  # their words, mapped once, in one place
+    "IN_TRANSIT": "in_transit",
+    "DELIVERED": "delivered",
+    "EX": "exception",
+}
+
+class LegacyShippingAdapter:
+    def __init__(self, client) -> None:
+        self.client = client
+
+    def get(self, shipment_id: str) -> Shipment:
+        raw = self.client.fetch_shipment(shipment_id)      # their payload, their field names
+        try:
+            status = VENDOR_STATUS[raw["STATUS_CD"]]
+        except KeyError:
+            status = "unknown"                             # their new code does not crash us
+        dispatched = raw.get("DISPATCH_DT")
+        return Shipment(
+            id=raw["SHIP_NO"].strip(),
+            status=status,
+            dispatched_at=(datetime.fromisoformat(dispatched).replace(tzinfo=timezone.utc)
+                           if dispatched else None),      # their naive local time, fixed here
+        )''',
+   "lang": "python"},
+  {"name": "Trade-offs with microservices and DDD",
+   "body": "Clean architecture, domain-driven design and microservices are three decisions that get conflated, and the interview answer is to separate them. Clean architecture is about the direction of dependencies inside one deployable: it says nothing about how many services there are, and a monolith can follow it perfectly. DDD is about modelling: bounded contexts, aggregates, a ubiquitous language, and it is the discipline that tells you what the domain layer contains. Microservices are about deployment boundaries: independent processes, independent data, independent failure. They compose, and the composition that works is bounded contexts first, then a clean architecture inside each one, then a service boundary only where the context needs a separate runtime or a separate team. The composition that fails is splitting services first and discovering the boundaries afterwards, because then every service is a distributed transaction and the domain layer has nothing coherent to model.",
+   "code": r'''# three separate decisions, and the order that keeps them from collapsing into one
+DECISIONS = {
+    "clean_architecture": "dependency direction inside one deployable: domain <- application <- adapters",
+    "ddd": "model boundaries: one bounded context, one ubiquitous language, aggregates as consistency units",
+    "microservices": "runtime boundaries: separate process, separate data, separate failure and team",
+}
+
+def sequence(needs: dict) -> list[str]:
+    steps = []
+    if needs.get("complex_rules"):
+        steps.append("ddd: find the bounded contexts and the invariants first")
+    if needs.get("long_lived_domain"):
+        steps.append("clean_architecture: keep the rules independent of delivery")
+    if needs.get("independent_scaling") or needs.get("separate_teams"):
+        steps.append("microservices: split where the context and the team boundary already agree")
+    else:
+        steps.append("stay one deployable: a distributed transaction is not a feature")
+    return steps
+
+for step in sequence({"complex_rules": True, "long_lived_domain": True, "separate_teams": True}):
+    print("-", step)''',
+   "lang": "python"},
  ],
  "worked": [
   {"title": "The discount rule that needed a database to test",
