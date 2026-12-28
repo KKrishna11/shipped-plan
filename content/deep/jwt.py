@@ -20,8 +20,10 @@ PAGE = {
       'code': r"""eyJhbGciOiJSUzI1NiIsImtpZCI6ImsyMDI2LTEyIn0.eyJzdWIiOiJ1c2VyXzQyIiwiYXVkIjoiaHR0cHM6Ly9hcGkuZXhhbXBsZS5jb20iLCJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJleHAiOjE3Njc0NDAwMDAsInNjb3BlIjoib3JkZXJzOnJlYWQifQ.c2lnbmF0dXJl
 
 # decode the payload, no key needed
-echo '<payload>' | base64 -d
-{"sub":"user_42","aud":"https://api.example.com","iss":"https://auth.example.com","exp":1767440000,"scope":"orders:read"}""",
+python3 -c "import base64,sys;p=sys.argv[1].split('.')[1];print(base64.urlsafe_b64decode(p+'='*(-len(p)%4)).decode())" '<the token above>'
+{"sub":"user_42","aud":"https://api.example.com","iss":"https://auth.example.com","exp":1767440000,"scope":"orders:read"}
+
+# the signature is over the exact bytes of header.payload, so never re-serialise""",
       'lang': 'bash',
     },
     {
@@ -55,7 +57,16 @@ if (!claims.sub) throw new Error('missing subject');""",
       'name': 'Keys, rotation, and JWKS',
       'body': r"""A signing key has a lifetime, and rotating it without breaking verification is the operational part of JWTs. The standard approach is a JSON Web Key Set: the issuer publishes its public keys at a well-known URL, each with a kid, and signs tokens with the current private key while the header names the kid. A verifier fetches the set, caches it, and looks up the key by kid. Rotation then means adding a new key to the set, waiting long enough for caches to refresh, switching signing to the new key, and only then removing the old one. That overlap window is the thing teams get wrong: removing the old key immediately invalidates every token signed with it and every verifier whose cache still holds the old set. Cache the set with a TTL, refresh on an unknown kid at most once, and rate-limit that refresh so a forged kid cannot make you hammer the issuer. Keep private keys in a managed store, never in the repository, and prefer a KMS or HSM for signing so the key never exists in application memory as plain text.""",
       'code': r"""GET https://auth.example.com/.well-known/jwks.json
-{"keys":[{"kty":"RSA","kid":"k2026-12","use":"sig","alg":"RS256","n":"...","e":"AQAB"}]}
+{
+  "keys": [
+    {
+      "kty": "RSA", "kid": "k2026-12", "use": "sig", "alg": "RS256",
+      "n": "ibMi9XE-oFZk_W4qzI6qyOGG7RQalxuqzXxdzy-duF8Y7G8DiEtrIoAmHDbI3vsmJqnJXKSmGmUJ4JkbZj81xuoAfOcuJ93zGUnn0CnStr1wPI9OQTPt4JLj94eO36d4d-DTMYcyWB5_CbR5cC0DCHpF_kVHFuFZiVthJgD-NNht6R4Q0lZmEGv_0bEhwz-NsPNltl_feXtQR5e6e0k1gsa6rVslPyaJp7vp8blK6BK76uzRUHXNHqPcOcIRQeCZyTS60EwowWrPpn0w1DOPEFKrtkQgjJbLtp4lT8op2z8kI_ywlA5uARq-Q67KAX7nPKo-pzXClP1_FRXg9VDo6Q",
+      "e": "AQAB"
+    }
+  ]
+}
+# during a rotation the set holds two keys, the old kid and the new one
 
 # rotation order
 1. publish new key in JWKS (both keys present)
@@ -68,13 +79,13 @@ if (!claims.sub) throw new Error('missing subject');""",
       'name': 'Where the token lives in the browser',
       'body': r"""A browser has to keep the token somewhere, and every option is a trade. localStorage is readable by any JavaScript on the page, so one XSS bug exfiltrates every token; it is also sent by no request automatically, so you must attach it, which is why many tutorials use it. A non-HttpOnly cookie is also readable by JavaScript. An HttpOnly, Secure, SameSite cookie is not readable by script, which removes the exfiltration path, but the browser sends it automatically, so you now need CSRF protection: SameSite=Lax or Strict, plus a CSRF token for state-changing requests, or a double-submit cookie. In-memory storage loses the token on refresh and forces a silent re-auth. The honest summary: keep the access token in memory where you can, keep the refresh token in an HttpOnly Secure cookie scoped to the refresh endpoint, and treat XSS as the threat that decides everything, because no storage choice survives script execution in your origin.""",
       'code': r"""// refresh token: HttpOnly, Secure, SameSite=Strict, path-scoped
-Set-Cookie: rt=...; HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=2592000
+Set-Cookie: rt=8f3c1d9a7b2e4c60a1d5e9f0b3c7a2d4; HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=2592000
 
 // access token: memory only, sent explicitly
 fetch('/api/orders', { headers: { Authorization: `Bearer ${accessToken}` } })
 
 // state-changing request also needs CSRF protection when cookies are involved
-X-CSRF-Token: <token bound to the session>""",
+X-CSRF-Token: 4b1f7c02e8d94a15""",
       'lang': 'http',
     },
     {
@@ -122,6 +133,91 @@ for (const [name, token, expected] of cases) {
   assert.throws(() => verifyRequest(token), new RegExp(expected), name);
 }""",
       'lang': 'js',
+    },
+    {
+      'name': "Token size and statelessness",
+      'body': r"""Statelessness is the property that makes a JWT cheap. The resource server verifies a signature with a key it already holds and answers without asking the issuer or a session store, so a request needs no lookup and no shared database, which is why tokens suit a fleet of services that share nothing but a public key. The cost is paid at the edges: nothing can be revoked before it expires, and every claim is a snapshot of the moment it was signed.
+
+Size is the part teams meet by accident. Base64url inflates JSON by about a third, and the signature adds characters of its own: 342 for a 2048-bit RSA key, 43 for HS256. Measured on a real token: sub, iss, aud, exp and one scope is 243 bytes as HS256 and 542 as RS256; add twenty roles and ten groups and the same token becomes 657 and 956 bytes. The header goes out on every request, so a 2 KB token on forty requests per page is 80 KB of upload per page view, and it will not sit comfortably inside a 4 KB cookie next to the rest of the session. If permissions must travel, carry a role or group identifier and resolve the list on the server, and keep claims to facts the verifier cannot look up cheaply.
+
+The mistake this prevents: putting the whole permission list in the token to avoid one database read. A removed permission then stays valid until the token expires, the header grows past what a proxy will accept, and the fix requires both a revocation story and a smaller claim set that the design deliberately avoided.""",
+      'code': r"""// measure before you argue about it
+const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+const claims = { sub: 'user_42', iss: 'https://auth.example.com',
+                 aud: 'https://api.example.com', exp: 1767440000, scope: 'orders:read' };
+const header = { alg: 'HS256', typ: 'JWT' };
+const signingInput = b64(header) + '.' + b64(claims);
+const sig = crypto.createHmac('sha256', 'k').update(signingInput).digest('base64url');
+console.log((signingInput + '.' + sig).length);       // 243 bytes
+
+// the same claims with 20 roles and 10 groups, HS256 and RS256
+// 657 bytes and 956 bytes; the RS256 signature alone is 342 characters
+
+// what travels instead of a role list
+{ "sub": "user_42", "tenant": "t_9", "roles_ref": "u42", "tv": 3 }""",
+      'lang': "js",
+    },
+    {
+      'name': "Introspection",
+      'body': r"""The alternative to local verification is asking the issuer about the token on every request, which is what token introspection does. The resource server posts the token to the issuer's introspection endpoint, authenticating as itself, and receives a JSON object whose first field is active. When active is true the response may carry scope, client_id, username, exp and token_type; when it is false the token is expired, revoked, malformed or simply unknown to that issuer, and all four must be treated as a refusal without trying to guess which.
+
+Introspection buys immediate revocation and works for opaque tokens that carry no claims at all, which is why high-value APIs and banks use it. It costs a round trip on the request path, so it is normally paired with a short cache, a few seconds, keyed on a hash of the token, and with a rule that refuses rather than allows when the issuer is unreachable. It also keeps the token small and unreadable: an opaque string plus a lookup tells the client nothing about the user.
+
+The mistake this prevents: calling introspection on every request with no cache and no timeout budget. The issuer becomes a hard dependency with the latency of your slowest hop, and its outage becomes an authentication outage across every service that trusted it.""",
+      'code': r"""POST /oauth/introspect
+Authorization: Basic <resource-server client id and secret>
+Content-Type: application/x-www-form-urlencoded
+
+token=8f3c1d9a7b2e4c60a1d5e9f0b3c7a2d4&token_type_hint=access_token
+
+200 OK
+{
+  "active": true,
+  "scope": "orders:read",
+  "client_id": "store-web",
+  "username": "user_42",
+  "token_type": "Bearer",
+  "exp": 1767440000
+}
+
+# an expired, revoked or foreign token returns exactly this, and nothing else
+{ "active": false }
+
+# the request path around it
+cache key = sha256(token), ttl 5s
+issuer timeout -> refuse the request (fail closed), never allow""",
+      'lang': "http",
+    },
+    {
+      'name': "The OIDC id_token, and what it is not",
+      'body': r"""An OpenID Connect id_token is a JWT with a narrower job than an access token: it tells the client who just authenticated, and when. It arrives at sign-in from the token endpoint, and its claims are iss, sub, aud, exp, iat, and often nonce, auth_time, acr and amr. Four checks decide whether it can be trusted. The signature must verify against the provider's published keys; iss must be the provider you configured; aud must contain the client_id of the application that asked; and nonce must match the value that client generated for this login. Without the audience and nonce checks, any other application registered with the same provider can produce a token that verifies against the same keys.
+
+The id_token is not an API credential. Sending it to your own APIs is a common and damaging mistake, because those APIs would be checking an audience that names the client rather than themselves, which means a token minted for any client of the provider passes. Use the access token for APIs, use the id_token only inside the client that performed the login, and store its sub as the local user key, since sub is stable for that user at that issuer and the email claim is not.
+
+The mistake this prevents: accepting an id_token that verifies, without checking aud and nonce. The token is genuine, the signature is valid, and the attacker has signed in as a user of a different application on the same identity provider.""",
+      'code': r"""// id_token payload from a sign-in at auth.example.com for client store-web
+{
+  "iss": "https://auth.example.com",
+  "sub": "user_42",
+  "aud": "store-web",
+  "exp": 1767440000,
+  "iat": 1767439700,
+  "nonce": "n-7f3a91c2",
+  "auth_time": 1767439698,
+  "amr": ["pwd", "otp"]
+}
+
+// the four checks, in order, before any claim is used
+const header = decodeHeader(idToken);
+const key = jwks[header.kid];
+verifySignature(idToken, key, { algorithms: ['RS256'] });
+if (payload.iss !== 'https://auth.example.com') throw new Error('bad issuer');
+if (![].concat(payload.aud).includes('store-web')) throw new Error('bad audience');
+if (payload.nonce !== session.nonce) throw new Error('bad nonce');
+if (payload.exp + 60 < nowSeconds()) throw new Error('expired');
+
+// the API never sees this token: it takes the access token, aud = https://api.example.com""",
+      'lang': "js",
     },
   ],
   'worked': [
