@@ -343,3 +343,53 @@ VIDEOS["typescript"] = {
         "why": "Three minutes through Partial, Pick, Omit, Record and ReturnType, from the person who wrote the book on TypeScript. Fast enough to watch twice before a review.",
     },
 }
+VIDEOS["expressjs"] = {
+    "The request lifecycle and middleware order": {
+        "id": "lY6icfhap2o",
+        "title": "Learn Express Middleware In 14 Minutes",
+        "channel": "Web Dev Simplified", "length": "14:48", "views": "466.4K",
+        "why": "Builds the chain by adding one middleware at a time and logging what runs, so the order stops being abstract. The most-watched explanation of the thing this page is entirely about.",
+    },
+    "Routing, params and the handler contract": {
+        "id": "AUQYBbeELSA",
+        "title": "Route Parameters in Express.js | Dynamic Routes, URL Params & Handling Spaces",
+        "channel": "Thapa Technical", "length": "11:24", "views": "10.7K",
+        "why": "Covers dynamic routes and the awkward parts people hit in week one, including spaces and encoded values in params. Indian channel, plain English, and closer to real routing than a hello-world route.",
+    },
+    "Validation at the edge, and the status codes that follow": {
+        "id": "L6BE-U3oy80",
+        "title": "Learn Zod In 30 Minutes",
+        "channel": "Web Dev Simplified", "length": "31:03", "views": "208.1K",
+        "why": "The schema library this page validates with, taught end to end: objects, arrays, refinements and the error object with field paths. The error object is what makes a 400 useful to a client.",
+    },
+    "Async handlers: the rejection Express does not catch": {
+        "id": "EUYnERcOGpA",
+        "title": "The ABSOLUTE BEST Way to Handle Errors in EXPRESS JS",
+        "channel": "Alex Rusin", "length": "15:48", "views": "14.8K",
+        "why": "Starts from the async handler that hangs the request and builds the wrapper that fixes it, which is the single most common Express bug. Small channel, exact topic.",
+    },
+    "The error middleware contract": {
+        "id": "EJLckmUhAco",
+        "title": "#95 Development & Production Error | Error Handling in Express | A Complete NODE JS Course",
+        "channel": "procademy", "length": "9:18", "views": "7.7K",
+        "why": "Shows the four-argument handler and, more usefully, the difference between the development answer and the production one, which is where leaking a stack trace becomes a real decision.",
+    },
+    "Auth middleware: sessions, tokens, and where the user lives": {
+        "id": "g09PoiCob4Y",
+        "title": "Backend Complete Course | NodeJS, ExpressJS, JWT, PostgreSQL, Prisma...",
+        "channel": "PedroTech", "length": "3:02:37", "views": "402.7K",
+        "why": "A three-hour build rather than a snippet: JWT issuing, verification middleware, refresh and protected routes in a real project. Watch the auth section for the middleware pattern this concept describes.",
+    },
+    "Structure for a real service": {
+        "id": "sbt9XbAXb94",
+        "title": "Node JS Express Project Structure : Best Practices",
+        "channel": "ToThePointCode", "length": "5:47", "views": "36.6K",
+        "why": "Six minutes on where files go and why, which is the question every junior asks on their first week in a real Express repo. Short enough to watch before you scaffold.",
+    },
+    "Tests, shutdown and the 3am questions": {
+        "id": "r5L1XRZaCR0",
+        "title": "Testing Express REST API With Jest & Supertest",
+        "channel": "TomDoesTech", "length": "55:43", "views": "141.6K",
+        "why": "Tests a real API against the app object with no listening port, including the failure paths. Long, but the first half hour covers the setup and the patterns you need.",
+    },
+}

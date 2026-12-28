@@ -69,3 +69,16 @@ KINDS["typescript"] = [
     "debugging",
     "debugging",
 ]
+
+KINDS["expressjs"] = [
+    "fundamentals",
+    "fundamentals",
+    "fundamentals",
+    "practical",
+    "practical",
+    "practical",
+    "practical",
+    "system design",
+    "debugging",
+    "debugging",
+]

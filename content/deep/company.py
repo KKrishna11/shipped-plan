@@ -326,3 +326,52 @@ COMPANY["typescript"] = [
         ],
     },
 ]
+
+COMPANY["expressjs"] = [
+    {
+        "title": "The checkout API that charged twice on retry",
+        "context": "A marketplace moved checkout to Express. The mobile client retried on any response slower than five seconds, and the endpoint created an order and charged the card on every call. A slow gateway on a Friday turned 60 retries into 60 charges, and the support team found out from customers.",
+        "question": "Which of your endpoints would behave correctly if the client sent the same request three times?",
+        "flow": [
+            {"step": "The client retried on timeout, which is correct behaviour for an unreliable network, and the server treated each retry as a new order.",
+             "code": "// client: retry on timeout   // server: insert a new order every time"},
+            {"step": "The fix started at the server: an idempotency key that the client sends and the database enforces with a unique constraint.",
+             "code": "insert into orders (id, user_id, idem_key, total) values ($1,$2,$3,$4)\non conflict (idem_key) do nothing returning *"},
+            {"step": "A retry with the same key now returns the stored order instead of charging again.",
+             "code": "const existing = await repo.byKey(key)\nif (existing) return res.status(200).json(existing)"},
+            {"step": "The charge itself also took the key, so even a crash between the insert and the charge cannot double-bill on the next attempt.",
+             "code": "await payments.charge({ idempotencyKey: `order:${orderId}` })"},
+        ],
+        "failures": [
+            {"what": "The first fix was a debounce in the mobile client.",
+             "why": "A client-side fix protects only that client version, and the retry that caused the incident came from an app already installed on thousands of phones.",
+             "fix": "Put the guarantee on the server, where every client and every retry meets it, and enforce it in the database rather than in application code."},
+            {"what": "The unique constraint was added on order id, not on the idempotency key.",
+             "why": "Every retry had a new generated id, so the constraint never fired and the duplicates kept happening while the logs looked healthy.",
+             "fix": "Constrain the key the client sends, and test the retry path explicitly rather than the happy path three times."},
+        ],
+    },
+    {
+        "title": "The report endpoint that hung every night",
+        "context": "A B2B analytics product generated a PDF report inside an Express handler. It worked for months at two seconds. Then a customer with ten times the data asked for a year of history, the handler ran for nine minutes, and the load balancer timed out at sixty seconds. Every retry added another nine-minute job, and the box ran out of memory at midnight.",
+        "question": "Which of your handlers do real work inline that should be a job with a status?",
+        "flow": [
+            {"step": "The handler did the whole job synchronously in the request, so its cost was unbounded and its lifetime was tied to the client.",
+             "code": "router.get(\"/reports/:id\", wrap(async (req, res) => {\n  const pdf = await buildPdf(req.params.id, req.query.from, req.query.to)\n  res.send(pdf)\n}))"},
+            {"step": "The first fix raised the proxy timeout, which moved the failure to the customer with the most data and made the memory spike worse.",
+             "code": "# proxy_read_timeout 900s   (moved the cliff, did not remove it)"},
+            {"step": "The job became a queued task with a status row, and the endpoint returned 202 with a url to poll.",
+             "code": "const job = await queue.add(\"report\", { reportId, from, to })\nres.status(202).json({ jobId: job.id, statusUrl: `/reports/jobs/${job.id}` })"},
+            {"step": "The worker streamed the PDF to object storage and updated the row, so memory stayed flat regardless of the range requested.",
+             "code": "const out = storage.createWriteStream(key)\nawait renderer.pipe(range, out)"},
+        ],
+        "failures": [
+            {"what": "The queue was added without a dedupe key, so a customer tapping refresh queued six identical jobs.",
+             "why": "A 202 invites polling and retries, so the same request arrives repeatedly and each one became a worker task on the same data.",
+             "fix": "Use the job id derived from report id and range, so the second request returns the existing job instead of starting another."},
+            {"what": "The status endpoint reported done as soon as the row was updated, before the file was readable.",
+             "why": "Two writes were treated as one: the row update and the object upload. The client fetched a url that returned 404 for a few seconds.",
+             "fix": "Write the file first, then mark the row ready, and have the status endpoint check the object exists before saying done."},
+        ],
+    },
+]

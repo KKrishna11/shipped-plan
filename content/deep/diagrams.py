@@ -1012,3 +1012,44 @@ DIAGRAMS["typescript"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["expressjs"] = {"concept": {
+  "The request lifecycle and middleware order": {
+    "svg": chain([
+      {"t": "A request arrives", "s": "one connection, one req/res pair", "f": "fails here: no request id, so nothing downstream can be traced"},
+      {"t": "Identity and logging", "s": "id first, then the logger", "f": "fails here: a logger mounted before the id logs undefined"},
+      {"t": "Parse, then validate", "s": "body limit, then the schema", "f": "fails here: validating before parsing, so every body looks empty"},
+      {"t": "Authenticate, then authorise", "s": "who is calling, then what they may touch", "f": "fails here: a user id taken from the body instead of the token"},
+      {"t": "The handler answers once", "s": "one status, one body", "f": "fails here: sending twice, which throws after the first response"},
+      {"t": "The error handler is last", "s": "four arguments, after the routes", "f": "fails here: mounted before the routes, so it never sees their errors"},
+    ]),
+    "caption": "The order a request travels in, and the mistake at each step.",
+    "steps": steps(
+      ("A request arrives", "starts the chain", "a req and res object", "no request id means every later log line is anonymous"),
+      ("Identity and logging", "makes the request traceable", "an id on the request, in every log line", "a logger mounted before the id logs undefined for every request"),
+      ("Parse, then validate", "turns bytes into a known shape", "a size limit and a schema", "validating before parsing, or parsing with no limit, both end badly"),
+      ("Authenticate, then authorise", "decides who and what", "req.user from a verified token", "taking a user id from the body is an authorisation bug, not a validation one"),
+      ("The handler answers once", "owns the response", "one status code and one body", "calling res.json twice throws after headers are sent, and the log blames the wrong line"),
+      ("The error handler is last", "owns everything unexpected", "a stable code plus the request id", "an error handler registered early never sees route errors"),
+    ),
+  },
+  "Async handlers: the rejection Express does not catch": {
+    "svg": chain([
+      {"t": "The handler is async", "s": "it returns a promise", "f": "fails here: assuming Express awaits it"},
+      {"t": "Something inside throws", "s": "a query, a fetch, a parse", "f": "fails here: the throw becomes an unhandled rejection"},
+      {"t": "Express 4 ignores the promise", "s": "nothing calls next(err)", "f": "fails here: waiting for an error handler that never runs"},
+      {"t": "The request hangs", "s": "until the client times out", "f": "fails here: blaming the proxy or the network"},
+      {"t": "The wrapper forwards it", "s": "Promise.resolve(fn).catch(next)", "f": "fails here: wrapping some routes and not the rest"},
+      {"t": "The error handler answers", "s": "one status, one log line", "f": "fails here: an unhandled rejection that also crashed the process"},
+    ]),
+    "caption": "Why an async handler needs a wrapper, and what the client sees without one.",
+    "steps": steps(
+      ("The handler is async", "returns a promise", "an async function passed to a route", "assuming Express awaits the promise is the root of the bug"),
+      ("Something inside throws", "becomes a rejected promise", "a thrown error from a query or fetch", "a rejection with no catch is invisible to Express 4"),
+      ("Express 4 ignores the promise", "calls neither the handler nor next", "no next(err) call", "the default handler never runs, so no status is sent"),
+      ("The request hangs", "until the client gives up", "a timeout at the client or the proxy", "a 504 from the proxy is the symptom, not the cause"),
+      ("The wrapper forwards it", "converts the rejection into next(err)", "one wrap helper used everywhere", "wrapping some routes and not others leaves a random hang in the rest"),
+      ("The error handler answers", "returns a defined status", "a code plus the request id", "an unhandled rejection in an old Node version also takes the process down"),
+    ),
+  },
+}}

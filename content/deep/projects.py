@@ -318,3 +318,64 @@ PROJECTS["typescript"] = [
         "learn": "A type system is only as good as the build that enforces it.",
     },
 ]
+
+PROJECTS["expressjs"] = [
+    {
+        "title": "An orders API you would let take real money",
+        "brief": "Build a small Express service with one resource: validated create, ownership-checked read, idempotent retries, one error handler, request ids in every log line, and tests for each failure path.",
+        "time": "A weekend",
+        "stack": "Node, Express, Postgres, Zod, Vitest, supertest",
+        "steps": [
+            {"text": "Write the schema first, and take the request type from it.", "code": "const Body = z.object({ items: z.array(Item).min(1) })"},
+            {"text": "Keep routes thin and put the rule in a service that takes plain values.", "code": "export async function createOrder(body, userId, key) { ... }"},
+            {"text": "Enforce the idempotency key with a unique constraint, and return the stored row on a repeat.", "code": "on conflict (idem_key) do nothing returning *"},
+            {"text": "Add one error handler that logs the stack with the request id and returns a stable code.", "code": "res.status(known ? err.status : 500).json({ error, requestId })"},
+            {"text": "Test the 400, the 404, the duplicate and the happy path against the app object, with no listening port.", "code": "await request(app).post(\"/orders\").send(body)"},
+        ],
+        "done": [
+            "The same idempotency key twice produces one row and one charge.",
+            "No endpoint returns a 500 for a bad request.",
+            "Every log line for a request carries the same id, and the id is in the error body.",
+            "Tests cover the duplicate and the not-found path, not only the happy path.",
+        ],
+        "learn": "Idempotency and error shape are the two things that separate a demo API from one you can put in front of money.",
+    },
+    {
+        "title": "A webhook receiver with a replay test",
+        "brief": "Take a real provider webhook (Stripe, Razorpay or GitHub), verify its signature over the raw body, store events idempotently, and prove a replay changes nothing.",
+        "time": "An evening",
+        "stack": "Node, Express, Postgres, the provider's CLI for replays",
+        "steps": [
+            {"text": "Mount a raw parser on that one route only, so the signature has the exact bytes.", "code": "app.post(\"/webhooks\", express.raw({ type: \"application/json\" }), handler)"},
+            {"text": "Verify before parsing or trusting anything.", "code": "if (!verify(raw, req.get(\"signature\"), secret)) return res.sendStatus(400)"},
+            {"text": "Insert on the provider event id with on-conflict-do-nothing.", "code": "on conflict (event_id) do nothing"},
+            {"text": "Answer 200 immediately and queue the slow work.", "code": "res.status(200).json({ received: true })"},
+            {"text": "Replay the same event three times from the provider dashboard and show one row.", "code": "select count(*) from payment_events where event_id = $1  -- 1"},
+        ],
+        "done": [
+            "A replayed event produces no second row and no second side effect.",
+            "A forged signature returns 400 and is logged.",
+            "The response time is under 50ms with the slow work queued.",
+            "The replay test is a script someone else can run.",
+        ],
+        "learn": "A webhook is an untrusted, repeated, out-of-order message. Signature, idempotency and speed are the three properties that make it safe.",
+    },
+    {
+        "title": "A service that survives its own deploys",
+        "brief": "Add graceful shutdown, a health check that queries the database, and a load test that runs across a rolling restart, then prove nothing was cut.",
+        "time": "A day",
+        "stack": "Node, Express, Postgres, k6 or autocannon, Docker",
+        "steps": [
+            {"text": "Handle SIGTERM: stop accepting, finish in-flight, close the pool, exit.", "code": "server.close(async () => { await pool.end(); process.exit(0) })"},
+            {"text": "Add a hard timeout so a stuck request cannot hold a deploy.", "code": "setTimeout(() => process.exit(1), 10_000).unref()"},
+            {"text": "Make the health check depend on the database, not on the process being up.", "code": "await db.query(\"select 1\")"},
+            {"text": "Run a load test across a deploy and record the error count.", "code": "k6 run load.js   # expect 0 request errors, latency spike allowed"},
+        ],
+        "done": [
+            "Zero reset connections across a rolling restart under load.",
+            "The health check fails within seconds of the database stopping.",
+            "The load test output is committed as evidence.",
+        ],
+        "learn": "Deploy safety is a property of the process lifecycle, not of the framework.",
+    },
+]
