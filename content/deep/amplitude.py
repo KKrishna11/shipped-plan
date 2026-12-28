@@ -102,6 +102,234 @@ deletion request: amplitude.deleteUser(user_id) + warehouse delete
 cost review: top 5 events by volume, keep 2, sample the rest""",
       'lang': 'text',
     },
+  {"name": "Sessions, DAU/WAU/MAU and stickiness",
+   "body": "A session is a definition, not a fact: usually a run of events with no gap longer than thirty minutes. Change the gap and every session metric changes, so pick one, write it down, and never compare a dashboard that uses a different one. Daily, weekly and monthly active users answer different questions, and the ratio of daily to monthly is the stickiness number an interviewer will ask for, because it says how much of the monthly audience comes back on a given day. A product with high monthly and low daily has a habit problem, not an acquisition problem.",
+   "code": r'''from datetime import datetime, timedelta
+
+GAP = timedelta(minutes=30)
+
+EVENTS = [
+    {"user": "u1", "at": datetime(2026, 12, 1, 9, 0)},
+    {"user": "u1", "at": datetime(2026, 12, 1, 9, 10)},
+    {"user": "u1", "at": datetime(2026, 12, 1, 11, 0)},     # 110 minutes later: a new session
+    {"user": "u2", "at": datetime(2026, 12, 1, 9, 5)},
+    {"user": "u2", "at": datetime(2026, 12, 2, 9, 5)},
+]
+
+def sessions(events):
+    by_user = {}
+    for e in events:
+        by_user.setdefault(e["user"], []).append(e["at"])
+    count = 0
+    for user, times in by_user.items():
+        times.sort()
+        count += 1
+        for prev, cur in zip(times, times[1:]):
+            if cur - prev > GAP:
+                count += 1
+    return count
+
+print("sessions:", sessions(EVENTS))          # sessions: 4
+
+DAU, MAU = 1200, 9000
+print("stickiness %.2f" % (DAU / MAU))        # stickiness 0.13''',
+   "lang": "python"},
+  {"name": "Activation and churn are definitions, not events",
+   "body": "Activation is the moment a new account has done enough to get value, and churn is the absence of that value for long enough. Neither is a single event you can instrument by accident: write the definition as a rule with a window, agree it with the product owner, and keep it stable long enough to compare months. A definition that changes with every experiment cannot be trended. The most common interview mistake is treating churn as a cancellation event, which misses every silent user who simply stopped, and understates churn by the whole of that group.",
+   "code": r'''from datetime import datetime, timedelta
+
+SIGNUP = datetime(2026, 11, 1)
+ACTIVATION_RULE = {"within_days": 7}
+CHURN_RULE = {"days_silent": 30}
+
+ACCOUNTS = {
+    "acct-1": [datetime(2026, 11, 2), datetime(2026, 11, 20)],
+    "acct-2": [datetime(2026, 11, 9)],
+    "acct-3": [datetime(2026, 11, 1)],
+}
+
+def activated(events, signup=SIGNUP, rule=ACTIVATION_RULE):
+    deadline = signup + timedelta(days=rule["within_days"])
+    return any(signup <= e <= deadline for e in events)
+
+def churned(events, today, rule=CHURN_RULE):
+    return (today - max(events)).days >= rule["days_silent"]
+
+TODAY = datetime(2026, 12, 28)
+print("activated:", [a for a, ev in ACCOUNTS.items() if activated(ev)])
+# activated: ['acct-1', 'acct-3']
+print("churned:", [a for a, ev in ACCOUNTS.items() if churned(ev, TODAY)])
+# churned: ['acct-1', 'acct-2', 'acct-3']
+print("activated and then churned:", [a for a, ev in ACCOUNTS.items()
+                                       if activated(ev) and churned(ev, TODAY)])
+# activated and then churned: ['acct-1', 'acct-3']''',
+   "lang": "python"},
+  {"name": "Sampling, volume and the bias it hides",
+   "body": "High-volume events get sampled, either by the SDK, by the pipeline or by your own code, and a sampled count is only usable if you know the rate and apply it consistently. The trap is sampling the events that are cheap rather than the users: sampling by event biases every per-user metric, because heavy users contribute more events and survive sampling more often. Sample by user id hash instead, keep the rate with the data, and multiply back before you plot. Then sanity check against a source that is not sampled, such as billing, before you present a number that moved.",
+   "code": r'''import hashlib
+
+SAMPLE_RATE = 0.1          # keep one user in ten, whole users only
+
+def keep(user_id, rate=SAMPLE_RATE):
+    bucket = int(hashlib.sha256(user_id.encode()).hexdigest()[:8], 16) % 1000
+    return bucket < rate * 1000
+
+USERS = ["u%d" % i for i in range(1000)]
+kept = [u for u in USERS if keep(u)]
+print("kept %d of %d users" % (len(kept), len(USERS)))     # kept 108 of 1000 users
+
+RAW_EVENTS_KEPT = 9700
+scaled = RAW_EVENTS_KEPT / SAMPLE_RATE
+print("scaled event estimate: %d" % scaled)                # scaled event estimate: 97000
+
+# sampling by event instead of by user biases every per-user metric:
+# a user with 50 events is 50 times more likely to appear than a user with 1.''',
+   "lang": "python"},
+  {"name": "Attribution: UTM parameters, first touch and last touch",
+   "body": "Attribution is a rule about credit, and the rule changes the answer, so name it before you show the number. First touch credits the campaign that introduced the user; last touch credits the one that was there at signup. Neither is wrong, they answer different questions, and mixing them in one report produces an argument. Parse the UTM parameters at landing, store them on the user once, and keep the raw string so a later question can be answered without a new release. Organic and direct traffic will be a large share, and that is information rather than noise.",
+   "code": r'''from urllib.parse import urlparse, parse_qs
+
+VISITS = [
+    {"user": "u1", "url": "https://app.example.com/?utm_source=newsletter&utm_medium=email&utm_campaign=launch"},
+    {"user": "u1", "url": "https://app.example.com/?utm_source=google&utm_medium=cpc&utm_campaign=brand"},
+    {"user": "u2", "url": "https://app.example.com/pricing"},
+]
+
+def utm(url):
+    q = parse_qs(urlparse(url).query)
+    return {k: q[k][0] for k in ("utm_source", "utm_medium", "utm_campaign") if k in q}
+
+touches = {}
+for v in VISITS:
+    touches.setdefault(v["user"], []).append(utm(v["url"]))
+
+for user, rows in touches.items():
+    first = rows[0] or {"utm_source": "direct"}
+    last = rows[-1] or {"utm_source": "direct"}
+    print(user, "first:", first.get("utm_source"), "last:", last.get("utm_source"))
+# u1 first: newsletter last: google
+# u2 first: direct last: direct''',
+   "lang": "python"},
+  {"name": "Instrumentation QA before it reaches the warehouse",
+   "body": "Bad events are cheap to fix on the client and expensive to fix after a quarter of reports used them. Validate at the edge: required properties present, types correct, enumerations closed, no free text where a category belongs, and no personal data in a property that was not approved. Fail the build in staging rather than dropping events silently in production, because a silently dropped event looks like a feature nobody uses. Keep one test per critical event that asserts the exact payload, and review the tracking plan like an API change.",
+   "code": r'''PLAN = {
+    "report_created": {
+        "required": {"report_id": str, "template": str, "duration_ms": int},
+        "enums": {"template": {"daily", "weekly", "custom"}},
+    },
+}
+
+def validate(name, props):
+    spec = PLAN.get(name)
+    if spec is None:
+        return ["event %r is not in the tracking plan" % name]
+    errors = []
+    for field, kind in spec["required"].items():
+        if field not in props:
+            errors.append("missing %s" % field)
+        elif not isinstance(props[field], kind):
+            errors.append("%s must be %s" % (field, kind.__name__))
+    for field, allowed in spec.get("enums", {}).items():
+        if field in props and props[field] not in allowed:
+            errors.append("%s must be one of %s" % (field, sorted(allowed)))
+    return errors
+
+print(validate("report_created", {"report_id": "r-1", "template": "daily", "duration_ms": 420}))
+# []
+print(validate("report_created", {"report_id": "r-1", "template": "Daily", "duration_ms": "420"}))
+# ['duration_ms must be int', "template must be one of ['custom', 'daily', 'weekly']"]
+print(validate("report_creatd", {}))
+# ["event 'report_creatd' is not in the tracking plan"]''',
+   "lang": "python"},
+  {"name": "Keep the raw event: export, not just dashboards",
+   "body": "A dashboard answers the questions someone thought of in advance. The raw event, exported to the warehouse with its properties and timestamps, answers the question someone asks next quarter, and it is the only way to recompute a metric whose definition changed. Export the event stream on a schedule, keep the user id and the anonymous id so identity merges stay reproducible, and treat the export as the source of truth for anything financial or contractual. When a dashboard number and the warehouse disagree, the warehouse wins, because you can see the rows.",
+   "code": r'''import json
+
+# the event as it arrives, kept whole rather than pre-aggregated
+RAW = [
+    {"event_type": "report_created", "user_id": "u1", "device_id": "d9", "time": "2026-12-01T09:00:00Z",
+     "event_properties": {"template": "daily", "duration_ms": 420}},
+    {"event_type": "report_created", "user_id": "u1", "device_id": "d9", "time": "2026-12-02T09:10:00Z",
+     "event_properties": {"template": "weekly", "duration_ms": 610}},
+    {"event_type": "report_exported", "user_id": None, "device_id": "d9", "time": "2026-12-02T09:12:00Z",
+     "event_properties": {"format": "csv"}},
+]
+
+def rows(raw):
+    out = []
+    for e in raw:
+        out.append({"event": e["event_type"], "identity": e["user_id"] or e["device_id"],
+                    "time": e["time"], "props": json.dumps(e["event_properties"], sort_keys=True)})
+    return out
+
+for r in rows(RAW):
+    print(r["event"], r["identity"], r["props"])
+# report_created u1 {"duration_ms": 420, "template": "daily"}
+# report_created u1 {"duration_ms": 610, "template": "weekly"}
+# report_exported d9 {"format": "csv"}
+
+print("the anonymous event keeps device_id, so a later identity merge can still claim it")''',
+   "lang": "python"},
+  {"name": "Path analysis: what users do next",
+   "body": "A funnel assumes the path; path analysis finds it. Count the transitions between consecutive events per user and you get the real sequence, including the loop back to the settings screen that nobody knew about. Read it for two things: where users go instead of the next funnel step, and where the same two events repeat, which is usually a UI loop rather than engagement. Keep the window short and the event set small, because a path chart over thirty events is a hairball that hides the one transition worth fixing.",
+   "code": r'''from collections import Counter
+
+SEQUENCES = {
+    "u1": ["app_open", "report_view", "report_create", "report_export"],
+    "u2": ["app_open", "report_view", "settings_open", "settings_open", "app_close"],
+    "u3": ["app_open", "report_view", "report_create", "app_close"],
+}
+
+transitions = Counter()
+for events in SEQUENCES.values():
+    for a, b in zip(events, events[1:]):
+        transitions[(a, b)] += 1
+
+for (a, b), n in transitions.most_common(5):
+    print("%-14s -> %-14s %d" % (a, b, n))
+# app_open       -> report_view    3
+# report_view    -> report_create  2
+# report_create  -> report_export  1
+# report_view    -> settings_open  1
+# settings_open  -> settings_open  1
+
+loops = {k: v for k, v in transitions.items() if k[0] == k[1]}
+print("repeated same-event steps:", loops)
+# repeated same-event steps: {('settings_open', 'settings_open'): 1}''',
+   "lang": "python"},
+  {"name": "Consent, deletion and retention",
+   "body": "A product analytics tool is a personal data store, and three obligations come with it: collect only what consent covers, delete what a person asks you to delete, and stop keeping what you no longer need. Deletion is the hard one, because the same person appears in the event stream, in the warehouse export, in saved cohorts and in experiment assignments. Keep a suppression list keyed by the identity, delete from every store, and let the suppression list stop a later backfill or re-import from resurrecting the user. Test the deletion path with a real request, because an untested deletion process is a promise rather than a control.",
+   "code": r'''STORE = {
+    "events": [{"user": "u1", "event": "report_created"}, {"user": "u2", "event": "app_open"}],
+    "warehouse": [{"user": "u1", "event": "report_created"}],
+    "cohorts": [{"name": "power users", "members": ["u1", "u2"]}],
+}
+SUPPRESSED = set()
+
+def delete(identity):
+    removed = {}
+    STORE["events"] = [e for e in STORE["events"] if e["user"] != identity]
+    STORE["warehouse"] = [e for e in STORE["warehouse"] if e["user"] != identity]
+    for c in STORE["cohorts"]:
+        before = len(c["members"])
+        c["members"] = [m for m in c["members"] if m != identity]
+        removed[c["name"]] = before - len(c["members"])
+    SUPPRESSED.add(identity)
+    return removed
+
+print(delete("u1"))                                    # {'power users': 1}
+print(STORE["events"], STORE["warehouse"], SUPPRESSED)
+# [{'user': 'u2', 'event': 'app_open'}] [] {'u1'}
+
+def ingest(event):
+    """A backfill must not resurrect a deleted identity."""
+    if event["user"] in SUPPRESSED:
+        return "dropped: suppressed"
+    STORE["events"].append(event)
+    return "stored"
+
+print(ingest({"user": "u1", "event": "app_open"}))     # dropped: suppressed''',
+   "lang": "python"},
   ],
   'worked': [
     {
@@ -286,6 +514,16 @@ cost review: top 5 events by volume, keep 2, sample the rest""",
       'q': 'A funnel shows a 60 percent drop at one step. What do you do next?',
       'a': 'Check the data before the design: is the event firing reliably on all clients, is the property type consistent, is the step reachable on mobile? Then look at what happens immediately before the drop-off and at the segment where it is worst. A funnel tells you where, never why, so the next step is evidence from sessions, support, or an instrumented follow-up event.',
     },
+  {"q": "How do you define a session, and why does the definition matter?",
+   "a": "Usually a run of events with no gap longer than thirty minutes. The gap is a choice, and every session metric moves when it changes, so fix it, write it down, and never compare dashboards that use different values."},
+  {"q": "How would you define activation and churn for a B2B product?",
+   "a": "As rules with windows: activation is the first time an account reaches the value moment within N days of signup, churn is no event for N days rather than a cancellation, because most churn is silent. Agree the rule with the product owner and keep it stable so months are comparable."},
+  {"q": "Why sample by user and not by event?",
+   "a": "Sampling by event makes heavy users more likely to appear, so every per-user metric is biased upward. Sampling by a hash of the user id keeps whole users, keeps the rate with the data, and lets you scale back up without changing the shape of the population."},
+  {"q": "First touch or last touch attribution?",
+   "a": "Neither is universally right: first touch answers which channel introduces users, last touch answers which channel closes them. Name the rule on the report, store the raw UTM string at landing so you can recompute either, and expect direct and organic to take a large share."},
+  {"q": "What does a deletion request have to touch?",
+   "a": "The event stream, the warehouse export, saved cohorts and experiment assignments, plus a suppression list keyed by identity so a later backfill cannot bring the user back. Test it with a real request, because an untested deletion path is a promise rather than a control."},
   ],
   'practice': [
     {
