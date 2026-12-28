@@ -171,6 +171,7 @@ function viewHome(data) {
         "where to start, what depends on what, and what you build to prove each one.</p>" +
       coverageLine(data.counts) +
       '<div class="hero-actions"><a class="btn" href="#/contents">See every skill</a>' +
+        '<a class="btn ghost" href="#/tracks">Browse by track</a>' +
         '<a class="btn ghost" href="#/portfolio">Your portfolio</a></div>' +
     "</section>" +
     '<h2 class="section">The path</h2>' +
@@ -265,6 +266,7 @@ function viewContents(data) {
     '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Every skill</span></div>' +
     '<h1 class="plan-title">The sheet, column by column</h1>' +
     '<p class="lede">Same order as your sheet, so you can open them side by side and check every column lines up.</p>' +
+    '<p class="track-link"><a href="#/tracks">Or browse the nine tracks &rsaquo;</a></p>' +
     coverageLine(data.counts) +
     '<p class="interview-line"><span class="itag">' + interviewCount + ' carry interview questions</span>' +
     "Start with those if a placement season is close.</p>" +
@@ -676,6 +678,110 @@ function viewDeep(slug) {
 }
 
 
+
+/* ---------- tracks: the sheet's columns, grouped into nine areas ---------- */
+var TRACKS = [
+  { name: "Foundations", note: "The languages and libraries everything else is written in.",
+    cols: ["Programming Languages", "Python Libraries"] },
+  { name: "Frontend", note: "What the user touches, and the tools that build it.",
+    cols: ["Frontend Technologies"] },
+  { name: "Backend", note: "Servers, APIs, databases, auth and messaging.",
+    cols: ["Backend Frameworks & Runtime", "API Development", "SQL Databases", "NoSQL Databases",
+           "ORM & Database Tools", "Streaming & Messaging", "Authentication & Security"] },
+  { name: "Data", note: "Moving and predicting on the data a product collects.",
+    cols: ["Data Engineering", "Forecasting & Predictive Models"] },
+  { name: "Cloud and DevOps", note: "Where it runs, how it ships, and how you know it is up.",
+    cols: ["Cloud Platforms", "DevOps", "Monitoring & Observability", "Networking & Infrastructure"] },
+  { name: "AI and agents", note: "Models, retrieval, fine-tuning and the systems built on them.",
+    cols: ["AI & Machine Learning", "LLM Engineering", "Machine Learning & Deep Learning",
+           "Agentic AI & Google Cloud", "AI Automation"] },
+  { name: "Testing and quality", note: "How you know it works before someone else finds out.",
+    cols: ["Testing & Quality"] },
+  { name: "Commerce and content", note: "Stores, catalogues, search and the analytics around them.",
+    cols: ["E-Commerce Development", "SEO & Analytics", "Product Analytics & Marketing", "Search Technologies"] },
+  { name: "Architecture and the job", note: "Design at scale, the enterprise world, and how teams actually work.",
+    cols: ["System Design", "Architecture Patterns", "Enterprise Platforms", "BPM & Workflow Tools",
+           "Project Management", "Real-Time Systems"] }
+];
+
+function trackOfCategory(name) {
+  for (var i = 0; i < TRACKS.length; i++) if (TRACKS[i].cols.indexOf(name) > -1) return i;
+  return -1;
+}
+
+function viewTracks(data) {
+  var byTrack = TRACKS.map(function () { return []; });
+  var loose = [];
+  var seenSlug = {};
+  data.categories.forEach(function (c) {
+    var ti = trackOfCategory(c.name);
+    c.entries.forEach(function (e) {
+      if (seenSlug[e.slug]) return;
+      seenSlug[e.slug] = true;
+      var row = { name: e.name, slug: e.slug, cat: c.name, hasPage: !!e.hasPage, deep: !!(window.DEEP && window.DEEP[e.slug]) };
+      if (ti < 0) loose.push(row); else byTrack[ti].push(row);
+    });
+  });
+  var total = byTrack.reduce(function (n, list) { return n + list.length; }, 0) + loose.length;
+
+  function entryEl(r) {
+    var done = !!store.shipped[r.slug];
+    return '<li><a class="tk-entry' + (done ? " done" : "") + '" href="#/skill/' + r.slug + '">' +
+      '<span class="te-name">' + esc(r.name) + "</span>" +
+      '<span class="te-cat">' + esc(r.cat) + "</span>" +
+      (done ? '<span class="te-done" aria-label="shipped">done</span>' : "") + "</a></li>";
+  }
+
+  var html = TRACKS.map(function (t, i) {
+    var list = byTrack[i];
+    var cols = t.cols.map(function (c) { return '<span class="tk-col">' + esc(c) + "</span>"; }).join("");
+    return '<section class="tk-sec" id="t-' + slugify(t.name) + '" data-track="' + esc(t.name.toLowerCase()) + '">' +
+      '<header class="tk-head"><div class="tk-top"><h2 class="tk-name">' + esc(t.name) + "</h2>" +
+      '<span class="tk-count"><b>' + list.length + "</b> skills</span></div>" +
+      '<p class="tk-note">' + esc(t.note) + "</p>" +
+      '<div class="tk-cols">' + cols + "</div></header>" +
+      '<ul class="tk-list">' + list.map(entryEl).join("") + "</ul></section>";
+  }).join("");
+
+  if (loose.length) {
+    html += '<section class="tk-sec" id="t-other"><header class="tk-head"><div class="tk-top">' +
+      '<h2 class="tk-name">Other columns</h2><span class="tk-count"><b>' + loose.length + "</b> skills</span></div>" +
+      '<p class="tk-note">Sheet columns that no track claims yet.</p></header>' +
+      '<ul class="tk-list">' + loose.map(entryEl).join("") + "</ul></section>";
+  }
+
+  main.innerHTML = '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Tracks</span></div>' +
+    '<h1 class="plan-title">The 190, grouped into tracks</h1>' +
+    '<p class="lede">Nine areas, built from the sheet&rsquo;s own columns so nothing is invented. Every column the sheet has sits under exactly one track, and each track shows the columns it holds.</p>' +
+    '<p class="track-total"><b>' + total + "</b> distinct skills across <b>" + TRACKS.length + "</b> tracks</p>" +
+    '<div class="finder"><input id="track-q" class="finder-q" type="search" placeholder="Filter by skill, column or track" aria-label="Filter the tracks" autocomplete="off">' +
+    '<div class="finder-chips"><span id="track-shown" class="finder-count"></span></div></div>' +
+    '<div id="track-body">' + html + "</div>";
+
+  var q = document.getElementById("track-q");
+  function apply() {
+    var term = q.value.trim().toLowerCase();
+    var shown = 0;
+    [].forEach.call(document.querySelectorAll(".tk-sec"), function (sec) {
+      var tname = sec.getAttribute("data-track") || "";
+      var visible = 0;
+      [].forEach.call(sec.querySelectorAll(".tk-entry"), function (a) {
+        var hay = a.textContent.toLowerCase() + " " + tname;
+        var hit = !term || hay.indexOf(term) > -1;
+        a.parentNode.hidden = !hit;
+        if (hit) visible++;
+      });
+      sec.hidden = visible === 0;
+      shown += visible;
+    });
+    document.getElementById("track-shown").textContent = shown + " of " + total + " skills";
+  }
+  q.addEventListener("input", apply);
+  apply();
+  document.title = "Tracks — Shipped";
+  (function () { var tm = document.querySelector(".topbar-meta"); if (tm) tm.textContent = TRACKS.length + " tracks"; })();
+}
+
 /* ---------- site-wide search ---------- */
 var ROOT = (function () {
   var sc = document.querySelector('script[src*="app.js"]');
@@ -894,6 +1000,7 @@ function route() {
     }
     if (seg[0] === "portfolio") return viewPortfolio(data);
     if (seg[0] === "search") return viewSearch(data, decodeURIComponent(seg[1] || ""));
+    if (seg[0] === "tracks") return viewTracks(data);
     return viewHome(data);
   }
   getData().then(paint).catch(function () {
