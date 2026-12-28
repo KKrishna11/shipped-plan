@@ -809,3 +809,21 @@ DIAGRAMS["bigquery"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["javascript"]["concept"]["Promises and async/await"] = {
+    "svg": chain([
+      {"t": "Request 1 starts", "s": "await fetch(a) suspends this function only", "f": "fails here: assuming await blocks the thread, so people write sync code after it and wonder why the UI froze"},
+      {"t": "Request 2 starts", "s": "a second await inside the same function", "f": "fails here: two awaits written one after the other, so the second waits for the first for no reason"},
+      {"t": "Promise.all", "s": "both in flight, one wait", "f": "fails here: all or nothing, so one 404 kills the page that could have shown the rest"},
+      {"t": "allSettled and filter", "s": "partial results with statuses", "f": "fails here: no error policy, so a rejected promise disappears as an unhandled rejection"},
+      {"t": "Render", "s": "results in, placeholders for failures", "f": "fails here: no cancellation, so a stale response overwrites a newer one"},
+    ]),
+    "caption": "Two requests, and the five ways async code goes wrong.",
+    "steps": steps(
+      ("Request 1 starts", "suspends one function, not the thread", "a pending promise", "await does not block the page: the rest of the program keeps running, which is why code after an await can run before the write it depends on"),
+      ("Request 2 starts", "either waits or runs alongside", "two promises", "sequential awaits double the wall clock for no reason: start both, then await both"),
+      ("Promise.all", "waits for all of them once", "an array of results", "all-or-nothing means one failure rejects everything: use it only when every result is required"),
+      ("allSettled and filter", "separates fulfilled from rejected", "results with statuses", "without an error policy a rejected promise becomes an unhandled rejection and the failure is invisible"),
+      ("Render", "shows what arrived", "rows with placeholders for failures", "without cancellation a slow response can overwrite a newer one: abort the previous request when a new one starts"),
+    ),
+  }
