@@ -42,3 +42,12 @@ s("function-calling-and-structured-outputs",
   "The model proposes, code acts. Tool arguments are untrusted input, write tools need approval and idempotency, and the loop needs a step cap.",
   "An agent with three tools and a step budget: look up an order, read the policy, and issue a refund that cannot spend twice.",
   "The failures are argument injection, loops with no cap, vague descriptions that pick the wrong tool, and a retry that refunds twice.")
+
+s("fine-tuning-lora-and-qlora",
+  "When fine-tuning beats prompting, how LoRA adapters work, rank and alpha, target modules, QLoRA and 4-bit bases, dataset construction, hyperparameters, evaluation against a prompt baseline, and serving adapters.",
+  "Fine-tuning is the last lever, not the first, and it changes behaviour rather than adding knowledge. The dataset and the eval set decide whether it worked.",
+  [("LoRA paper", "https://arxiv.org/abs/2106.09685"),
+   ("Hugging Face PEFT", "https://huggingface.co/docs/peft/index")],
+  "A low-rank update to a few projections captures most of what full fine-tuning buys, and 4-bit bases make it fit on one GPU. Adapters are small enough to keep one per tenant.",
+  "A LoRA adapter that beats your prompt baseline on a held-out set, with the dataset, the eval numbers and the refusal behaviour still intact.",
+  "The failures are fine-tuning to add facts, template drift between training and serving, evaluating on the training data, and shipping without a baseline to compare against.")
