@@ -1053,3 +1053,43 @@ DIAGRAMS["expressjs"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["system-design"].setdefault("concept", {})["Caching, and its only real problem"] = {
+  "svg": chain([
+    {"t": "A cache is added", "s": "because the query is slow", "f": "fails here: caching before measuring, so the slow path is still unknown"},
+    {"t": "The first read misses", "s": "fetch, store, return", "f": "fails here: no TTL, so the value is right until the data changes and wrong for ever after"},
+    {"t": "The data changes", "s": "write to the database", "f": "fails here: writing only to the cache, or only to the database, and calling it done"},
+    {"t": "A stale read appears", "s": "two users see different values", "f": "fails here: blaming the cache instead of the invalidation rule"},
+    {"t": "Invalidate on write", "s": "delete the key, or version it", "f": "fails here: delete-then-write, which lets a concurrent read repopulate the old value"},
+    {"t": "Measure the hit rate", "s": "and the p99 with the cache", "f": "fails here: shipping a cache nobody measures, so a 30 percent hit rate hides for months"},
+  ]),
+  "caption": "The only real problem with a cache is invalidation, and this is where it goes wrong.",
+  "steps": steps(
+    ("A cache is added", "answers a measured problem", "a latency number before and after", "caching before measuring hides the real slow path behind a warm key"),
+    ("The first read misses", "populates the entry", "fetch, store, return", "no TTL means the value is correct until the first change and wrong afterwards"),
+    ("The data changes", "must invalidate", "a write that touches the cache too", "writing only one of the two stores is the origin of every stale read"),
+    ("A stale read appears", "is the symptom", "two users, two values", "blaming the cache misses that the invalidation rule is the bug"),
+    ("Invalidate on write", "is the actual design", "delete the key after the commit, or version it", "delete-then-write lets a concurrent read repopulate the old value: order matters"),
+    ("Measure the hit rate", "proves it works", "hit rate and p99 with and without", "an unmeasured cache can sit at a 30 percent hit rate for months"),
+  ),
+}
+
+DIAGRAMS["kafka"]["concept"]["Consumer groups and offsets"] = {
+  "svg": chain([
+    {"t": "A consumer group subscribes", "s": "one group id, many instances", "f": "fails here: two services sharing a group id, so each gets half the messages"},
+    {"t": "Partitions are assigned", "s": "one consumer per partition", "f": "fails here: more consumers than partitions, so the extras sit idle"},
+    {"t": "Each consumer commits offsets", "s": "what it has processed", "f": "fails here: auto-commit before the work finishes, so a crash loses messages"},
+    {"t": "A consumer dies", "s": "the group rebalances", "f": "fails here: long processing between polls, so the broker evicts a healthy consumer"},
+    {"t": "Processing resumes", "s": "from the last committed offset", "f": "fails here: assuming exactly-once when the write is not idempotent"},
+    {"t": "Lag is watched", "s": "committed offset versus the log end", "f": "fails here: alerting on consumer CPU instead of lag"},
+  ]),
+  "caption": "How a consumer group divides the work, and where the messages get lost.",
+  "steps": steps(
+    ("A consumer group subscribes", "is the unit of parallelism", "one group id per service", "two services sharing a group id split the messages between them and each does half the work"),
+    ("Partitions are assigned", "one consumer per partition", "partitions >= consumers", "extra consumers beyond the partition count sit idle and the parallelism stops there"),
+    ("Each consumer commits offsets", "records progress", "commit after the work, not before", "auto-commit before processing loses messages on a crash, silently"),
+    ("A consumer dies", "triggers a rebalance", "a session timeout that fits the work", "processing longer than max.poll.interval.ms evicts a healthy consumer and rebalances the group repeatedly"),
+    ("Processing resumes", "from the committed offset", "at-least-once plus an idempotent write", "claiming exactly-once without an idempotent sink is how duplicates reach the database"),
+    ("Lag is watched", "is the health metric", "lag per partition, not CPU", "CPU can look healthy while the consumer is a million messages behind"),
+  ),
+}
