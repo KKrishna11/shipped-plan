@@ -74,7 +74,7 @@ COMMIT;
 -- the relay: order by id, publish, mark, never skip
 SELECT id, type, payload FROM outbox WHERE published_at IS NULL ORDER BY id LIMIT 100;
 -- after a successful publish:
-UPDATE outbox SET published_at = NOW(3) WHERE id IN (...);''',
+UPDATE outbox SET published_at = NOW(3) WHERE id IN (101, 102, 103);''',
    'lang': 'sql'},
   {'name': 'Retries, backoff and dead letters',
    'body': 'Every consumer will fail sometimes: the warehouse API is down, a payload is malformed, a dependency returns a 500 for an hour. Retrying is right, retrying immediately and forever is not. Retry a bounded number of times with exponential backoff and jitter, then park the message in a dead letter queue with the reason attached, and make the parking visible. Distinguish retryable from permanent failures, because retrying a 400 for a day achieves nothing but a full queue. The failure mode is a poison message at the head of a partition: one malformed order blocks every order behind it, and the queue depth climbs while the on-call engineer looks at the database. Alert on the dead letter count by type, not on the total, because one malformed payload class is a bug and a thousand timeouts is an outage.',
@@ -207,7 +207,7 @@ COMMIT;''',
       'lang': 'js'},
      {'text': 'Replay the same event five times against staging and count pick lists.',
       'code': '''for i in $(seq 5); do curl -s -X POST localhost:3000/_replay -d '{"eventId":"evt_8812"}'; done
-SELECT COUNT(*) FROM pick_lists WHERE order_id = '01J8...';   -- 1''',
+SELECT COUNT(*) FROM pick_lists WHERE order_id = '01J8QK4M2X';   -- 1''',
       'lang': 'bash'}],
     'final': 'A consumer that can see the same message any number of times, and an outbound call that cannot create a second pick list even if it tries.'},
    {'title': 'The order stuck in allocated for two days',
@@ -272,7 +272,7 @@ WHERE o.id=? GROUP BY o.id;
 UPDATE orders SET status='shipped' WHERE id=?;   -- shipment 2, same value, hides the split''',
       'lang': 'sql'},
      {'text': 'Move the truth to the shipment and line level, and derive the header from them.',
-      'code': '''UPDATE order_lines SET status='shipped', shipment_id=? WHERE id IN (...);
+      'code': '''UPDATE order_lines SET status='shipped', shipment_id=? WHERE id IN (?, ?, ?);
 -- then recompute the header once, from the lines
 UPDATE orders o SET o.status = CASE
   WHEN NOT EXISTS (SELECT 1 FROM order_lines l WHERE l.order_id=o.id AND l.status<>'shipped') THEN 'shipped'
@@ -448,7 +448,7 @@ COMPANY = [
    {'step': 'Checkout writes the order and the event in one transaction, and a relay publishes it.',
     'code': '''BEGIN;
 INSERT INTO orders (public_id, status, paid_total) VALUES (?, 'paid', ?);
-INSERT INTO order_lines (order_id, sku, qty) VALUES ...;
+INSERT INTO order_lines (order_id, sku, qty) VALUES (1041, 'sku-1', 2), (1041, 'sku-2', 1);
 INSERT INTO outbox (id, aggregate_id, type, payload) VALUES (UUID(), ?, 'order.paid', ?);
 COMMIT;''',
     'lang': 'sql'},
@@ -466,7 +466,7 @@ COMMIT;
 await wms.createPickList(payload, { idempotencyKey: `pick:${orderId}` });''',
     'lang': 'js'},
    {'step': 'Dispatch updates the lines, and the header status is recomputed from them.',
-    'code': '''UPDATE order_lines SET status='shipped', shipment_id=? WHERE id IN (...);
+    'code': '''UPDATE order_lines SET status='shipped', shipment_id=? WHERE id IN (?, ?, ?);
 UPDATE orders o SET o.status = CASE
   WHEN NOT EXISTS (SELECT 1 FROM order_lines l WHERE l.order_id=o.id AND l.status<>'shipped') THEN 'shipped'
   ELSE 'partly_shipped' END
@@ -561,7 +561,7 @@ PROJECTS = [
    {'text': 'Kill the process with kill -9 between the commit and the publish, restart it, and watch the order arrive anyway.',
     'code': '''kill -9 $(pgrep -f "node relay.js")
 # restart, then:
-SELECT COUNT(*) FROM pick_lists WHERE order_id = '01J8...';   -- 1
+SELECT COUNT(*) FROM pick_lists WHERE order_id = '01J8QK4M2X';   -- 1
 SELECT MAX(TIMESTAMPDIFF(SECOND, created_at, published_at)) FROM outbox;  -- seconds, not hours''',
     'lang': 'bash'},
    {'text': 'Add the consumer dedupe, then replay the same event five times and prove one pick list.',
@@ -630,3 +630,656 @@ node recon.js --day 2026-12-27   # 0 new findings, 6 already recorded''',
 INTERVIEW_KINDS = [
  "fundamentals", "system design", "fundamentals", "system design", "fundamentals",
  "debugging", "debugging", "practical", "practical", "debugging"]
+C = []
+
+C.append({
+ "name": "Order versus cart",
+ "lang": "sql",
+ "body": "A cart is a scratch pad and an order is a contract, and most checkout bugs come from treating them as the same row with a status. The cart is mutable, holds no stock, promises no price, and can be abandoned; it is allowed to change under the customer's feet. The order is created once, at checkout, and from that moment it is a record of what was agreed: the line items, the price paid, the tax, the shipping address and the currency, all copied into the order rather than read back through a foreign key to a product that may have changed since. That snapshot is the difference between a refund that can be calculated in a year and one that cannot. The order then moves through a state machine with a defined set of transitions, and every transition is an event with a timestamp and an actor, because the support question is always when did this happen and who did it. The conversion itself needs an idempotency key, since a double clicked checkout or a retried request must produce one order and not two. The mistake people make is joining the order back to the live product table for price and tax at display time, so a price change silently rewrites history and a refund is computed on today's numbers.",
+ "code": """-- the cart is mutable and holds no promises
+CREATE TABLE carts (
+  id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  customer_id BIGINT UNSIGNED NOT NULL,
+  currency CHAR(3) NOT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+);
+
+CREATE TABLE cart_items (
+  cart_id BIGINT UNSIGNED NOT NULL,
+  sku VARCHAR(64) NOT NULL,
+  quantity INT NOT NULL CHECK (quantity > 0),
+  PRIMARY KEY (cart_id, sku)
+);
+
+-- the order is a snapshot: prices, tax and address copied, not referenced
+CREATE TABLE orders (
+  id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  customer_id BIGINT UNSIGNED NOT NULL,
+  cart_id BIGINT UNSIGNED NULL,
+  status VARCHAR(24) NOT NULL,
+  currency CHAR(3) NOT NULL,
+  subtotal_cents BIGINT NOT NULL,
+  tax_cents BIGINT NOT NULL,
+  shipping_cents BIGINT NOT NULL,
+  total_cents BIGINT NOT NULL,
+  shipping_address JSON NOT NULL,
+  idempotency_key CHAR(36) NOT NULL,
+  placed_at TIMESTAMP NOT NULL,
+  UNIQUE KEY uq_orders_idempotency (idempotency_key)
+);
+
+CREATE TABLE order_lines (
+  order_id BIGINT UNSIGNED NOT NULL,
+  sku VARCHAR(64) NOT NULL,
+  quantity INT NOT NULL,
+  unit_price_cents BIGINT NOT NULL,      -- the price at checkout, forever
+  tax_rate_bp INT NOT NULL,              -- basis points, also frozen
+  PRIMARY KEY (order_id, sku)
+);
+
+-- converting a cart: one transaction, one idempotency key, one snapshot
+INSERT INTO orders (customer_id, cart_id, status, currency, subtotal_cents, tax_cents,
+                    shipping_cents, total_cents, shipping_address, idempotency_key, placed_at)
+SELECT c.customer_id, c.id, 'placed', c.currency,
+       SUM(ci.quantity * p.price_cents),
+       SUM(ROUND(ci.quantity * p.price_cents * p.tax_rate_bp / 10000)),
+       0, 0, :address, :idempotency_key, NOW()
+FROM carts c
+JOIN cart_items ci ON ci.cart_id = c.id
+JOIN products p ON p.sku = ci.sku
+WHERE c.id = :cart_id
+GROUP BY c.id;""",
+})
+
+C.append({
+ "name": "Backorders",
+ "lang": "sql",
+ "body": "Backorder is the decision to sell something you do not have, and it is a product policy before it is a database column. The numbers to keep apart are on hand, which is what is physically in the warehouse, reserved, which is promised to orders not yet shipped, available, which is on hand minus reserved, and incoming, which is on a purchase order with a date. Selling a backorder means the order is accepted while available is zero or negative, and the customer is given a promise date derived from the incoming shipment rather than a vague soon. The two failure modes are overselling because reserved was not counted, and a promise date that quietly moves, which is worse for support than a late order that was always expected to be late. Notify on a date change, and make the policy per product rather than global, because a made to order item and a stock item are different promises. The mistake people make is allowing backorders by letting the available count go negative without a limit, so one bulk order drives the number far below zero and every subsequent promise date is fiction.",
+ "code": """-- four numbers per sku, kept apart on purpose
+CREATE TABLE stock_levels (
+  sku VARCHAR(64) PRIMARY KEY,
+  on_hand INT NOT NULL DEFAULT 0,
+  reserved INT NOT NULL DEFAULT 0,
+  incoming INT NOT NULL DEFAULT 0,
+  incoming_eta DATE NULL,
+  backorder_allowed BOOLEAN NOT NULL DEFAULT FALSE,
+  backorder_limit INT NOT NULL DEFAULT 0
+);
+
+-- reserve what is available, and record the promise for the rest
+START TRANSACTION;
+
+SELECT on_hand, reserved, incoming, incoming_eta, backorder_allowed, backorder_limit
+FROM stock_levels WHERE sku = :sku FOR UPDATE;
+
+UPDATE stock_levels
+SET reserved = reserved + :quantity
+WHERE sku = :sku
+  AND (on_hand - reserved >= :quantity
+       OR (backorder_allowed AND reserved + :quantity - on_hand <= backorder_limit));
+
+-- the allocation row carries whether it is a promise or a physical pick
+INSERT INTO allocations (order_id, sku, quantity, kind, promised_on)
+SELECT :order_id, :sku, :quantity,
+       CASE WHEN on_hand - reserved >= :quantity THEN 'on_hand' ELSE 'backorder' END,
+       CASE WHEN on_hand - reserved >= :quantity THEN CURDATE() ELSE incoming_eta END
+FROM stock_levels WHERE sku = :sku;
+
+COMMIT;
+
+-- what the customer sees, and what support sees
+SELECT sku, on_hand, reserved, on_hand - reserved AS available, incoming, incoming_eta
+FROM stock_levels WHERE sku = :sku;""",
+})
+
+C.append({
+ "name": "Fulfilment routing and warehouse selection",
+ "lang": "js",
+ "body": "Once an order exists, something has to decide which warehouse ships it, and that decision is a scoring problem with hard constraints. The constraints come first: the warehouse must have the stock, must serve the destination zone, and must be able to meet the promised date. Among the warehouses that pass, you score by landed cost, by distance, by how much of the order can ship together, and by current load, because a warehouse at capacity will miss the date even if it is closest. Partial fulfilment is usually the right answer when no single site has everything: split the order, ship what is available from the nearest site, and let the rest follow, with the customer told which line is coming separately. The routing decision has to be stored with the order, not recomputed at display time, because the answer changes as stock moves and support needs to know what was decided and why. Re-route when a warehouse rejects the order or a pick fails, and keep the previous decision as history. The mistake people make is routing by a single rule, usually nearest, which produces a cheap looking first shipment and an expensive second one when the nearest site had only half the order.",
+ "code": """// constraints filter, then a score decides, and the decision is stored
+const WAREHOUSES = [
+  { id: "mum-1", zone: "west", stock: { "sku-1": 5, "sku-2": 0 }, load: 0.7, costPerKg: 12 },
+  { id: "del-2", zone: "north", stock: { "sku-1": 2, "sku-2": 8 }, load: 0.4, costPerKg: 9 },
+  { id: "blr-3", zone: "south", stock: { "sku-1": 0, "sku-2": 4 }, load: 0.2, costPerKg: 14 },
+];
+
+function score(warehouse, lines, destinationZone, weightKg) {
+  const covered = lines.filter((l) => (warehouse.stock[l.sku] ?? 0) >= l.quantity).length;
+  const fillRate = covered / lines.length;
+  const zonePenalty = warehouse.zone === destinationZone ? 0 : 3;
+  const loadPenalty = warehouse.load * 2;
+  const cost = warehouse.costPerKg * weightKg;
+  // higher is better: fill rate dominates, then cost, then load, then zone
+  return fillRate * 100 - cost - loadPenalty - zonePenalty;
+}
+
+function route(lines, destinationZone, weightKg) {
+  const candidates = WAREHOUSES
+    .map((w) => ({ warehouse: w, score: score(w, lines, destinationZone, weightKg) }))
+    .sort((a, b) => b.score - a.score);
+
+  const best = candidates[0];
+  const covered = lines.filter((l) => (best.warehouse.stock[l.sku] ?? 0) >= l.quantity);
+  const missing = lines.filter((l) => !covered.includes(l));
+
+  return {
+    primary: best.warehouse.id,
+    score: Number(best.score.toFixed(2)),
+    ships: covered,
+    split: missing.length > 0,
+    backorder: missing,
+    reason: missing.length > 0 ? "no single site has the full order" : "full order from one site",
+  };
+}
+
+const lines = [
+  { sku: "sku-1", quantity: 2 },
+  { sku: "sku-2", quantity: 3 },
+];
+
+console.log(JSON.stringify(route(lines, "north", 1.4), null, 2));
+
+// the decision is stored, so it can be explained later
+const decision = { orderId: "o-1041", ...route(lines, "north", 1.4), decidedAt: new Date().toISOString() };
+console.log("persisted routing decision:", decision.primary, decision.reason);""",
+})
+
+C.append({
+ "name": "Reconciliation",
+ "lang": "sql",
+ "body": "Reconciliation is the daily proof that what your system believes and what the outside world did are the same thing, and it is the only defence against the slow drift that turns into a finance incident. The three sources are your orders, your payment provider's settlement report, and your carrier's delivery report, and the check is a three way match on the amounts and the references. The breaks are the interesting part, and each has a different owner: an order with no payment is a checkout bug or a genuinely failed payment, a payment with no order is a webhook you dropped, an amount that differs by a few cents is a rounding or a currency conversion, a shipment with no order is a warehouse error, and a duplicate is a retry that was not idempotent. The output of the job is not a boolean, it is a list of breaks with a category, an amount and a link, and someone has to own clearing it. Run it on yesterday's closed period rather than the current day, since the current day is still moving, and keep the reconciliation result as an immutable record. The mistake people make is reconciling only the total, which matches when one order is duplicated and another is missing, and hides exactly the case that matters.",
+ "code": """-- three sources, one match, and a break list with an owner for each kind
+CREATE TABLE settlements (
+  provider VARCHAR(32) NOT NULL,
+  provider_ref VARCHAR(64) NOT NULL,
+  order_id BIGINT UNSIGNED NULL,
+  amount_cents BIGINT NOT NULL,
+  currency CHAR(3) NOT NULL,
+  settled_on DATE NOT NULL,
+  PRIMARY KEY (provider, provider_ref)
+);
+
+CREATE TABLE reconciliation_breaks (
+  run_on DATE NOT NULL,
+  kind VARCHAR(32) NOT NULL,
+  reference VARCHAR(64) NOT NULL,
+  amount_cents BIGINT NULL,
+  owner_team VARCHAR(32) NOT NULL,
+  PRIMARY KEY (run_on, kind, reference)
+);
+
+-- yesterday, closed period only
+SET @run_on = CURDATE() - INTERVAL 1 DAY;
+
+INSERT INTO reconciliation_breaks (run_on, kind, reference, amount_cents, owner_team)
+SELECT @run_on, 'payment_without_order', s.provider_ref, s.amount_cents, 'payments'
+FROM settlements s
+LEFT JOIN orders o ON o.id = s.order_id
+WHERE s.settled_on = @run_on AND o.id IS NULL
+ON DUPLICATE KEY UPDATE amount_cents = VALUES(amount_cents);
+
+INSERT INTO reconciliation_breaks (run_on, kind, reference, amount_cents, owner_team)
+SELECT @run_on, 'order_without_payment', CAST(o.id AS CHAR), o.total_cents, 'checkout'
+FROM orders o
+LEFT JOIN settlements s ON s.order_id = o.id AND s.settled_on = @run_on
+WHERE o.placed_at >= @run_on AND o.placed_at < @run_on + INTERVAL 1 DAY
+  AND o.status IN ('placed', 'paid') AND s.provider_ref IS NULL
+ON DUPLICATE KEY UPDATE amount_cents = VALUES(amount_cents);
+
+INSERT INTO reconciliation_breaks (run_on, kind, reference, amount_cents, owner_team)
+SELECT @run_on, 'amount_mismatch', CAST(o.id AS CHAR), s.amount_cents - o.total_cents, 'finance'
+FROM orders o
+JOIN settlements s ON s.order_id = o.id
+WHERE s.settled_on = @run_on AND s.amount_cents <> o.total_cents
+ON DUPLICATE KEY UPDATE amount_cents = VALUES(amount_cents);
+
+-- the number the finance team actually reads, by kind and by amount
+SELECT kind, owner_team, COUNT(*) AS breaks, SUM(ABS(amount_cents)) AS value_cents
+FROM reconciliation_breaks WHERE run_on = @run_on
+GROUP BY kind, owner_team ORDER BY value_cents DESC;""",
+})
+
+C.append({
+ "name": "Customer notifications",
+ "lang": "js",
+ "body": "Order notifications are the part of the system the customer actually experiences, and they fail in ways that cost support time: a duplicate email because an event was delivered twice, a missing one because the handler threw after the send, or a shipping notice at two in the morning. The shape that avoids most of it is event driven with a dedupe key: the order service emits what happened, the notification service decides what to say, and every send records the event id it came from so a redelivery is a no-op. Sending belongs off the request path, since an email provider having a slow morning must not slow down checkout. Templates belong in versioned files rather than in code, so a wording change is a review and not a deploy of the order service, and the recipient's locale and timezone decide the language and whether it is a reasonable hour. The transaction id in the link is a capability: it must be unguessable, expire, and never carry personal data in the URL, because it will end up in a forwarded email and in a log. Then track delivery, bounce and complaint events back into the same system, so a hard bounce can suppress the address instead of being discovered by the customer. The mistake people make is sending the confirmation inside the checkout transaction, which turns a mail provider outage into failed orders.",
+ "code": """// event in, one message out, and a redelivery is a no-op
+const SENT = new Map();   // event id -> message id, in a real service this is a table
+
+function templateFor(event, locale) {
+  const templates = {
+    "en-IN": {
+      placed: (e) => `Order \${e.orderId} confirmed, \${e.items} item(s)`,
+      shipped: (e) => `Order \${e.orderId} shipped, arriving \${e.promisedDate}`,
+      delivered: (e) => `Order \${e.orderId} delivered`,
+    },
+    "hi-IN": {
+      placed: (e) => `ऑर्डर \${e.orderId} की पुष्टि हुई, \${e.items} आइटम`,
+      shipped: (e) => `ऑर्डर \${e.orderId} भेज दिया गया, \${e.promisedDate} को पहुंचेगा`,
+      delivered: (e) => `ऑर्डर \${e.orderId} पहुंच गया`,
+    },
+  };
+  const set = templates[locale] ?? templates["en-IN"];
+  const build = set[event.type];
+  return build ? build(event) : null;
+}
+
+function quietHours(now, timezone) {
+  const hour = Number(new Intl.DateTimeFormat("en-GB", { hour: "numeric", hour12: false, timeZone: timezone }).format(now));
+  return hour < 8 || hour >= 21;
+}
+
+function notify(event, customer, now = new Date()) {
+  const key = event.eventId;
+  if (SENT.has(key)) {
+    return { skipped: "duplicate", messageId: SENT.get(key) };
+  }
+  const body = templateFor(event, customer.locale);
+  if (body === null) {
+    return { skipped: "no template for " + event.type };
+  }
+  // transactional mail is allowed at night; marketing is not
+  const isTransactional = ["placed", "shipped", "delivered", "refunded"].includes(event.type);
+  if (!isTransactional && quietHours(now, customer.timezone)) {
+    return { deferred: "quiet hours in " + customer.timezone };
+  }
+  const messageId = `msg-\${event.eventId.slice(0, 8)}`;
+  SENT.set(key, messageId);
+  return { messageId, to: customer.email, subject: `Order \${event.orderId}`, body };
+}
+
+const customer = { email: "a@example.com", locale: "en-IN", timezone: "Asia/Kolkata" };
+const event = { eventId: "evt-8f21c4d9", type: "shipped", orderId: "o-1041", items: 2, promisedDate: "2026-03-04" };
+
+console.log(notify(event, customer));
+console.log(notify(event, customer));          // duplicate, same message id
+console.log(notify({ ...event, eventId: "evt-1", type: "promo" }, customer));""",
+})
+
+C.append({
+ "name": "SLAs and timing",
+ "lang": "sql",
+ "body": "A promise date is a computation, not a guess, and it is made of four things: the cut-off time at the warehouse, the business calendar of that warehouse, the handling time, and the transit time for the destination zone. Each of those has a timezone, and the warehouse's is the one that decides whether an order placed at eleven at night goes out today or tomorrow, not the customer's. Business days exclude weekends and public holidays, and holidays are regional, so a calendar table beats a formula. Store the promise as an absolute timestamp plus the inputs that produced it, so a later question about why it slipped has an answer. Then measure against it: the useful metrics are the percentage shipped before cut-off, the percentage delivered by the promise date, and the p95 of the delay in hours, because an average hides the tail that generates the complaints. Breach detection belongs in a scheduled job that flags the orders which will miss before they miss, so support can act rather than apologise. The mistake people make is adding calendar days to the order date in the application's timezone, which silently promises Saturday delivery in a country where nobody works Saturday and shifts every evening order by a day.",
+ "code": """-- the promise is computed from warehouse time, a holiday calendar and transit days
+CREATE TABLE warehouse_calendar (
+  warehouse_id VARCHAR(16) NOT NULL,
+  day DATE NOT NULL,
+  is_working BOOLEAN NOT NULL,
+  cutoff_time TIME NOT NULL,
+  PRIMARY KEY (warehouse_id, day)
+);
+
+CREATE TABLE transit_days (
+  from_warehouse VARCHAR(16) NOT NULL,
+  to_zone VARCHAR(16) NOT NULL,
+  business_days INT NOT NULL,
+  PRIMARY KEY (from_warehouse, to_zone)
+);
+
+-- the next working day after a given date, skipping weekends and holidays
+CREATE TABLE calendar_days (
+  day DATE PRIMARY KEY,
+  is_working BOOLEAN NOT NULL
+);
+
+INSERT INTO calendar_days (day, is_working)
+SELECT d.day,
+       CASE WHEN DAYOFWEEK(d.day) IN (1, 7) THEN FALSE ELSE TRUE END
+FROM (
+  SELECT CURDATE() + INTERVAL seq DAY AS day
+  FROM (SELECT 0 AS seq UNION SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4
+        UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9) AS s
+) AS d;
+
+-- promise = next working day after placement, if past cut-off, plus transit working days
+WITH placed AS (
+  SELECT o.id, o.warehouse_id, o.destination_zone, o.placed_at,
+         wc.cutoff_time,
+         DATE(CONVERT_TZ(o.placed_at, '+00:00', wc.timezone)) AS local_day,
+         TIME(CONVERT_TZ(o.placed_at, '+00:00', wc.timezone)) AS local_time
+  FROM orders o JOIN warehouses wc ON wc.id = o.warehouse_id
+  WHERE o.status = 'placed'
+),
+ship_day AS (
+  SELECT p.id,
+         CASE WHEN p.local_time <= p.cutoff_time
+              THEN p.local_day
+              ELSE (SELECT MIN(day) FROM calendar_days
+                    WHERE day > p.local_day AND is_working)
+         END AS ships_on,
+         p.destination_zone, p.warehouse_id
+  FROM placed p
+)
+SELECT s.id, s.ships_on, t.business_days,
+       (SELECT MIN(day) FROM calendar_days
+        WHERE day >= s.ships_on AND is_working
+        ORDER BY day LIMIT 1 OFFSET t.business_days) AS promised_on
+FROM ship_day s JOIN transit_days t
+  ON t.from_warehouse = s.warehouse_id AND t.to_zone = s.destination_zone;
+
+-- the metric that matters: delivered by the promise, and the tail of the delay
+SELECT DATE(delivered_at) AS day,
+       AVG(CASE WHEN delivered_at <= promised_at THEN 1 ELSE 0 END) * 100 AS on_time_pct,
+       MAX(TIMESTAMPDIFF(HOUR, promised_at, delivered_at)) AS worst_delay_hours
+FROM orders WHERE delivered_at IS NOT NULL AND promised_at >= CURDATE() - INTERVAL 30 DAY
+GROUP BY DATE(delivered_at) ORDER BY day DESC;""",
+})
+
+C.append({
+ "name": "Fraud checks",
+ "lang": "js",
+ "body": "Fraud checking is a decision about a specific order under uncertainty, and the design question is not whether to block but where the order waits. Three outcomes are better than two: allow, hold for review, and reject, and the hold is what keeps the false positive rate from turning into lost customers. The signals come in layers. Velocity checks are cheap and rule based: how many orders from this card, device, address or email in the last hour, and how many of those failed. Consistency checks compare the billing country, the shipping country, the IP and the card's issuing country, because the mismatches are informative. Then a model or a provider score for the rest. Whatever the source, the decision has to be stored with the signals that produced it, since a rejected customer will ask and a chargeback will need the reasoning. Keep the review queue with a target time, because a hold that nobody clears is a cancellation with extra steps. Then the part that is easy to get wrong: the message the customer sees. Never explain which rule fired, because that is a map for the next attempt. The mistake people make is blocking on a single signal, such as a mismatched country, which rejects every expatriate and every gift order while the actual fraud uses a consistent profile.",
+ "code": """// rules first, a score second, and three outcomes so the hold has somewhere to go
+function velocity(history, now) {
+  const hourAgo = now - 60 * 60 * 1000;
+  const dayAgo = now - 24 * 60 * 60 * 1000;
+  const inHour = history.filter((h) => h.at >= hourAgo);
+  const inDay = history.filter((h) => h.at >= dayAgo);
+  return {
+    cardsLastHour: new Set(inHour.map((h) => h.cardFingerprint)).size,
+    ordersLastDay: inDay.length,
+    declinesLastDay: inDay.filter((h) => h.outcome === "declined").length,
+  };
+}
+
+function assess(order, history, now = Date.now()) {
+  const v = velocity(history, now);
+  const signals = [];
+  let score = 0;
+
+  if (v.cardsLastHour >= 3) { score += 35; signals.push("many_cards_one_hour"); }
+  if (v.ordersLastDay >= 8) { score += 20; signals.push("order_velocity"); }
+  if (v.declinesLastDay >= 2) { score += 25; signals.push("recent_declines"); }
+  if (order.billingCountry !== order.shippingCountry) { score += 10; signals.push("country_mismatch"); }
+  if (order.amountCents > order.customerAverageCents * 4) { score += 15; signals.push("amount_outlier"); }
+  if (order.isNewCustomer && order.amountCents > 500000) { score += 20; signals.push("new_customer_high_value"); }
+
+  const decision = score >= 70 ? "reject" : score >= 40 ? "review" : "allow";
+  return { decision, score, signals };
+}
+
+const history = [
+  { at: Date.now() - 5 * 60 * 1000, cardFingerprint: "c1", outcome: "declined" },
+  { at: Date.now() - 15 * 60 * 1000, cardFingerprint: "c2", outcome: "declined" },
+  { at: Date.now() - 25 * 60 * 1000, cardFingerprint: "c3", outcome: "captured" },
+];
+
+const order = {
+  amountCents: 640000, customerAverageCents: 90000,
+  billingCountry: "IN", shippingCountry: "AE",
+  isNewCustomer: true,
+};
+
+const result = assess(order, history);
+console.log(result);
+
+// what the customer is told: never the rule that fired
+const customerMessage = result.decision === "reject"
+  ? "We could not verify this payment. Please use another method."
+  : "Your order is being reviewed and will be confirmed within two hours.";
+console.log(customerMessage);""",
+})
+
+C.append({
+ "name": "Concurrency on stock",
+ "lang": "sql",
+ "body": "Stock is the row every request in the system wants to change at the same time, and the whole design is about which guarantee you are willing to pay for. A read, a check and a write is the classic oversell: two requests both read five available, both write four, and eight units are sold from five. The cheapest correct fix is a conditional update, where the check is part of the statement and the row count tells you whether you won: update the stock where the available quantity is at least what you want, and if zero rows changed, the answer is no stock rather than an exception. A row lock with SELECT FOR UPDATE serialises the writers and is easier to reason about, at the cost of holding a lock for the length of the transaction, so keep the transaction short. An optimistic version column works when conflicts are rare and the retry is cheap. Whatever the mechanism, the reservation must be idempotent on the order id, because a retried request that reserves twice is an oversell that no lock prevents. Then the compensating path: a reservation that is never confirmed has to expire, or the stock stays reserved forever. The mistake people make is trusting the application level check inside a transaction that reads at the default isolation level, which does not prevent another transaction inserting the same reservation.",
+ "code": """-- conditional update: the check is in the statement, the row count is the answer
+CREATE TABLE stock (
+  sku VARCHAR(64) PRIMARY KEY,
+  available INT NOT NULL CHECK (available >= 0),
+  version INT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE reservations (
+  order_id BIGINT UNSIGNED NOT NULL,
+  sku VARCHAR(64) NOT NULL,
+  quantity INT NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  expires_at TIMESTAMP NOT NULL,
+  PRIMARY KEY (order_id, sku)
+);
+
+START TRANSACTION;
+
+-- idempotent: a retried request inserts nothing new
+INSERT IGNORE INTO reservations (order_id, sku, quantity, expires_at)
+VALUES (:order_id, :sku, :quantity, NOW() + INTERVAL 15 MINUTE);
+
+-- only decrement if this request actually created the reservation
+UPDATE stock s
+JOIN reservations r ON r.sku = s.sku AND r.order_id = :order_id
+SET s.available = s.available - r.quantity,
+    s.version = s.version + 1
+WHERE s.sku = :sku AND s.available >= r.quantity;
+
+-- zero rows means no stock, and the caller decides what to do about it
+SELECT ROW_COUNT() AS reserved_rows;
+
+COMMIT;
+
+-- optimistic alternative: read the version, write only if it has not moved
+UPDATE stock
+SET available = available - :quantity, version = version + 1
+WHERE sku = :sku AND version = :expected_version AND available >= :quantity;
+
+-- the sweep that stops a forgotten reservation holding stock forever
+UPDATE stock s
+JOIN reservations r ON r.sku = s.sku
+SET s.available = s.available + r.quantity
+WHERE r.expires_at < NOW() AND r.confirmed_at IS NULL;""",
+})
+
+C.append({
+ "name": "Event schema versioning",
+ "lang": "js",
+ "body": "An order event is a contract with every consumer, and the consumers are not deployed at the same moment as the producer, so the schema has to be able to change while old and new code run side by side. The rules that make that possible are few. Every event carries a type and a version. Changes are additive: a new optional field is safe, removing a field, renaming one, or changing its type is not, and the latter needs a new version and a period where both are published. Consumers must ignore fields they do not know, which means no strict validation against an exact schema on the consuming side. Producers must never change the meaning of a field, because a consumer cannot tell a semantic change from a bug. When a breaking change is unavoidable, publish the new version alongside the old, migrate consumers, then retire the old one, and keep the old events readable in the log by upcasting them at read time rather than rewriting history. Keep the schemas in a registry with the event name and version, so a producer that publishes an unregistered shape fails in CI rather than in a consumer at three in the morning. The mistake people make is adding a field with a default that the consumer treats as meaningful, so every old event suddenly means something it never said.",
+ "code": """// versioned events, additive changes, and a consumer that tolerates the unknown
+const SCHEMAS = {
+  "order.placed.v1": {
+    required: ["eventId", "orderId", "placedAt", "totalCents", "currency"],
+    optional: [],
+  },
+  "order.placed.v2": {
+    required: ["eventId", "orderId", "placedAt", "totalCents", "currency"],
+    optional: ["channel", "promisedAt", "lines"],
+  },
+};
+
+function validate(event) {
+  const schema = SCHEMAS[`\${event.type}.v\${event.version}`];
+  if (!schema) return { ok: false, error: "unregistered schema" };
+  const missing = schema.required.filter((k) => event.payload[k] === undefined);
+  if (missing.length) return { ok: false, error: "missing fields: " + missing.join(", ") };
+  const known = new Set([...schema.required, ...schema.optional]);
+  const unknown = Object.keys(event.payload).filter((k) => !known.has(k));
+  return { ok: true, unknown };            // unknown fields are ignored, not rejected
+}
+
+// an old event read by new code: upcast, do not rewrite history
+function upcast(event) {
+  if (event.type === "order.placed" && event.version === 1) {
+    return {
+      ...event,
+      version: 2,
+      payload: { ...event.payload, channel: "unknown", promisedAt: null },
+    };
+  }
+  return event;
+}
+
+const v1 = { eventId: "e-1", type: "order.placed", version: 1,
+  payload: { eventId: "e-1", orderId: "o-1041", placedAt: "2026-03-01T09:00:00Z",
+             totalCents: 420000, currency: "INR" } };
+const v2 = { eventId: "e-2", type: "order.placed", version: 2,
+  payload: { eventId: "e-2", orderId: "o-1042", placedAt: "2026-03-01T09:05:00Z",
+             totalCents: 90000, currency: "INR", channel: "web", promisedAt: "2026-03-04" } };
+const bad = { eventId: "e-3", type: "order.placed", version: 2,
+  payload: { eventId: "e-3", orderId: "o-1043", placedAt: "2026-03-01T09:06:00Z" } };
+
+for (const event of [v1, v2, bad]) {
+  console.log(event.eventId, validate(event), "->", upcast(event).version);
+}
+
+// a producer that publishes an unregistered shape fails before it ships
+console.log("publish gate:", validate({ ...v2, version: 3 }));""",
+})
+
+C.append({
+ "name": "Analytics and reporting",
+ "lang": "sql",
+ "body": "The reporting queries that make an order system feel slow are almost never wrong, they are just running against the transactional database at the worst possible moment. The fix is to separate the read model: an append only event log or a change stream that feeds a warehouse or a reporting replica, so a monthly report never competes with checkout for the same rows. On top of that log, build the aggregates the business actually asks for, orders per day per channel, revenue net of refunds, fulfilment time by warehouse, and let the dashboard read the aggregate rather than recompute it. Late arriving facts are the hard part, because a refund can land days after the order and a shipment can be corrected, so the aggregate has to be rebuildable from the log rather than patched in place. That means every aggregate carries the window it covers and the log position it was built from, so a rebuild is a re-run and not a migration. Keep a clear definition of each metric in one place, since revenue means at least three different things to three teams and the argument is usually about the definition rather than the query. The mistake people make is pointing the BI tool at the primary database with a read only user and calling that separation, which protects nothing because the queries still scan the same tables.",
+ "code": """-- the log is the source of truth, the aggregate is derived and rebuildable
+CREATE TABLE order_events (
+  id BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  order_id BIGINT UNSIGNED NOT NULL,
+  event_type VARCHAR(32) NOT NULL,
+  occurred_at TIMESTAMP NOT NULL,
+  payload JSON NOT NULL,
+  ingested_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_events_occurred (occurred_at),
+  KEY idx_events_order (order_id)
+);
+
+CREATE TABLE daily_revenue (
+  day DATE NOT NULL,
+  channel VARCHAR(16) NOT NULL,
+  orders INT NOT NULL,
+  gross_cents BIGINT NOT NULL,
+  refunded_cents BIGINT NOT NULL,
+  net_cents BIGINT NOT NULL,
+  built_from_event_id BIGINT NOT NULL,     -- so a rebuild knows its position
+  PRIMARY KEY (day, channel)
+);
+
+-- one definition of net revenue, used by every report
+INSERT INTO daily_revenue (day, channel, orders, gross_cents, refunded_cents, net_cents, built_from_event_id)
+SELECT DATE(occurred_at) AS day,
+       JSON_UNQUOTE(JSON_EXTRACT(payload, '$.channel')) AS channel,
+       SUM(event_type = 'order.placed') AS orders,
+       SUM(CASE WHEN event_type = 'order.placed'
+                THEN JSON_EXTRACT(payload, '$.totalCents') ELSE 0 END) AS gross_cents,
+       SUM(CASE WHEN event_type = 'order.refunded'
+                THEN JSON_EXTRACT(payload, '$.amountCents') ELSE 0 END) AS refunded_cents,
+       SUM(CASE WHEN event_type = 'order.placed'
+                THEN JSON_EXTRACT(payload, '$.totalCents')
+                WHEN event_type = 'order.refunded'
+                THEN -JSON_EXTRACT(payload, '$.amountCents') ELSE 0 END) AS net_cents,
+       MAX(id) AS built_from_event_id
+FROM order_events
+WHERE occurred_at >= :window_start AND occurred_at < :window_end
+GROUP BY day, channel
+ON DUPLICATE KEY UPDATE
+  orders = VALUES(orders), gross_cents = VALUES(gross_cents),
+  refunded_cents = VALUES(refunded_cents), net_cents = VALUES(net_cents),
+  built_from_event_id = VALUES(built_from_event_id);
+
+-- late arriving facts: anything ingested after the window closes needs a rebuild of its day
+SELECT DATE(occurred_at) AS day, COUNT(*) AS late_events
+FROM order_events
+WHERE ingested_at > occurred_at + INTERVAL 1 HOUR
+GROUP BY day ORDER BY day DESC LIMIT 30;
+
+-- the report reads the aggregate, never the orders table
+SELECT day, SUM(orders) AS orders, SUM(net_cents) / 100 AS net_rupees
+FROM daily_revenue
+WHERE day >= CURDATE() - INTERVAL 30 DAY
+GROUP BY day ORDER BY day;""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Joining an order back to the live product for price",
+  "wrong": "The order detail page reads the price from the products table, so a price change rewrites what the customer paid and a refund is calculated on today's number.",
+  "right": "Copy the price, tax rate and currency into the order line at checkout, and read the order's own snapshot everywhere afterwards.",
+  "why": "An order is a contract. The product table describes what something costs now, which is a different fact from what was agreed then.",
+ },
+ {
+  "title": "Reading the stock, checking it in code, then writing",
+  "wrong": "Two requests read five available, both decide the order is fine, and both write four, so eight units are sold from five and the oversell is discovered at pick time.",
+  "right": "A conditional update with the quantity check in the statement, or a row lock held for a short transaction, plus an idempotent reservation keyed by the order.",
+  "why": "A check in application code is not atomic with the write that depends on it. The database has to make the decision, and the row count has to be the answer.",
+ },
+ {
+  "title": "Sending the confirmation inside the checkout transaction",
+  "wrong": "The order is inserted and the email is sent before the commit, so a slow mail provider holds the transaction open and a provider outage fails the order.",
+  "right": "Commit the order, emit an event, and let a notification consumer send it with a dedupe key so a redelivery does not send twice.",
+  "why": "An external call inside a transaction couples your availability to someone else's and holds locks for the length of their latency.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "Why should an order store its own copy of the price?",
+  "a": "Because the order is a record of what was agreed, and the product table is a record of what is true now. Copying the price, tax rate and currency into the order line means a refund, an invoice or a dispute can be computed years later without depending on data that has changed. Joining to the live product for price silently rewrites history."},
+ {"q": "How do you prevent overselling without serialising every checkout?",
+  "a": "Make the check part of the write: a conditional update where the available quantity must cover the request, and the affected row count tells you whether you won. Keep the transaction short, make the reservation idempotent on the order id, and sweep expired reservations so stock is not held by an abandoned checkout. Row locks or an optimistic version are alternatives with different contention profiles."},
+ {"q": "What is the difference between on hand, reserved and available?",
+  "a": "On hand is physically in the warehouse, reserved is promised to orders not yet shipped, and available is on hand minus reserved. Incoming is stock on a purchase order with a date, and it is what a backorder promise is built from. Conflating them is how a warehouse sells the same unit twice."},
+ {"q": "How do you decide which warehouse ships an order?",
+  "a": "Filter by the hard constraints first: stock, destination zone, ability to meet the promise date. Then score the survivors on landed cost, load and how much of the order can ship together. Store the decision with its reason, and split the order when no single site has everything, because a partial shipment now usually beats a complete one late."},
+ {"q": "What does a good reconciliation job produce?",
+  "a": "Not a pass or fail, but a list of breaks with a category, an amount and an owner: payment without order, order without payment, amount mismatch, duplicate. Run it on a closed period, keep the result as an immutable record, and reconcile per transaction rather than per total, because totals match when one order is duplicated and another is missing."},
+ {"q": "How do you change an order event schema without breaking consumers?",
+  "a": "Additive changes only, with a version on every event, consumers that ignore unknown fields, and no change to the meaning of an existing field. For a breaking change, publish a new version alongside the old, migrate consumers, then retire the old one, and upcast old events at read time rather than rewriting the log."},
+ {"q": "Where do reporting queries belong?",
+  "a": "Not on the primary. Feed an append only event log into a warehouse or a reporting replica, build the aggregates the business asks for from that log, and give each metric one definition in one place. Keep the log position each aggregate was built from so a rebuild after late arriving facts is a re-run rather than a repair."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "fundamentals", "system design", "practical", "practical", "system design"])
+
+import re
+p = "content/deep/order_processing.py"
+s = open(p).read()
+
+# concept 3: prose lines inside a JS sample become JS comments
+c3 = PAGE["concepts"][3]["code"]
+fixed3 = "\n".join(
+    ("// " + ln[3:]) if ln.startswith("-- ") else ln
+    for ln in c3.split("\n")
+)
+PAGE["concepts"][3]["code"] = fixed3
+
+# concept 5: the schema goes into a template literal so the sample is one language
+c5 = PAGE["concepts"][5]["code"]
+start = c5.index("CREATE TABLE external_refs (")
+end = c5.index("ENGINE=InnoDB;") + len("ENGINE=InnoDB;")
+schema = c5[start:end]
+rest = c5[end:]
+wrapped = "const SCHEMA = `\n" + schema + "\n`;\n\n" + rest.lstrip("\n")
+PAGE["concepts"][5]["code"] = wrapped
+
+p = "content/deep/order_processing.py"
+s = open(p).read()
+
+def jsify(code):
+    out = []
+    for ln in code.split("\n"):
+        stripped = ln.strip()
+        if stripped.startswith("-- "):
+            out.append(ln.replace("-- ", "// ", 1))
+        elif stripped.upper().startswith(("SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "ALTER ")) \
+                and not stripped.endswith(";"):
+            out.append("// " + stripped)
+        elif stripped.upper().startswith(("SELECT ", "INSERT ", "UPDATE ", "DELETE ", "CREATE ", "ALTER ")):
+            out.append("// " + stripped)
+        elif stripped.startswith(("FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "JOIN ", "ON ", "SET ",
+                                  "VALUES ", "PRIMARY KEY", "UNIQUE KEY", "ENGINE=", ")", "id BIGINT",
+                                  "entity VARCHAR", "internal_id VARCHAR", "system VARCHAR", "external_id VARCHAR")):
+            out.append("// " + stripped)
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
+PAGE["concepts"][3]["code"] = jsify(PAGE["concepts"][3]["code"])
+
+c5 = PAGE["concepts"][5]["code"]
+if "const SCHEMA" not in c5:
+    start = c5.index("CREATE TABLE external_refs (")
+    end = c5.index("ENGINE=InnoDB;") + len("ENGINE=InnoDB;")
+    schema = c5[start:end]
+    rest = c5[end:]
+    c5 = "const SCHEMA = `\n" + schema + "\n`;\n\n" + rest.lstrip("\n")
+c5 = jsify(c5)
+PAGE["concepts"][5]["code"] = c5
