@@ -667,3 +667,145 @@ print(sim.table(), verdict)      # AOV up, contribution per session down, guardr
 INTERVIEW_KINDS = [
  "fundamentals", "debugging", "practical", "system design", "fundamentals",
  "practical", "practical", "debugging", "system design", "debugging"]
+
+# the standard interview concepts the eight above do not cover
+PAGE['concepts'] += [
+ {'name': 'Subscriptions and replenishment',
+  'body': "A subscription breaks AOV as a metric, because the order the customer placed is not the decision the customer made. A subscriber who takes 200 grams of coffee every fortnight has an order value of maybe 600 and a monthly value of 1,300, and a business that reports only AOV will read a subscription programme as a downgrade. Report two numbers instead: value per delivery and value per customer per month, plus the share of revenue that is recurring. The second thing subscriptions change is the discount. A subscribe-and-save rate is a permanent margin cost, not a promotion, and the break-even is churn: a 10 percent discount on a customer who stays 18 months is cheaper than the same discount on a customer who cancels after two deliveries, and most programmes only measure the first. Replenishment timing is the third. A predicted next-order date is only as good as the consumption data behind it, and a customer who runs out is a customer who buys the competitor this week, so ask for consumption, allow a skip, and never make cancelling harder than subscribing.",
+  'code': r'''-- value per customer per month, not per order, with the churn that decides it
+WITH subs AS (
+  SELECT customer_id,
+         MIN(placed_at) AS started_at,
+         MAX(placed_at) AS last_at,
+         COUNT(*)       AS deliveries,
+         SUM(goods)     AS goods
+  FROM orders
+  WHERE subscription_id IS NOT NULL AND status = 'fulfilled'
+  GROUP BY customer_id
+)
+SELECT COUNT(*)                                                      AS subscribers,
+       ROUND(AVG(goods / deliveries), 2)                             AS value_per_delivery,
+       ROUND(AVG(goods / GREATEST(1, EXTRACT(MONTH FROM AGE(last_at, started_at)))), 2)
+                                                                     AS value_per_month,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE last_at < now() - interval '60 days')
+             / COUNT(*), 1)                                          AS churned_pct
+FROM subs;''',
+  'lang': 'sql'},
+ {'name': 'The LTV and AOV trade-off',
+  'body': "AOV and lifetime value pull in opposite directions more often than the growth deck admits. The levers that raise AOV, bundles, quantity breaks, thresholds and paid shipping, all raise the cost of the first order, and the first order is where a new customer decides whether to come back. A store that pushes a 4,000 rupee first basket gets a better AOV and a worse second-order rate, and the second-order rate is where the profit is, because the first order pays for acquisition and the rest pays for the business. The way to see it is cohort revenue over a fixed window, not AOV by month: take the customers acquired in a month, follow their contribution for six or twelve months, and compare cohorts against each other rather than comparing one cohort with itself over time. The other half is payback. If the first order now costs the customer 40 percent more, the acquisition cost a channel can bear falls, and a campaign that looked fine at 300 CAC is not fine at 220. Report payback months next to AOV and the argument settles itself with numbers instead of taste.",
+  'code': r'''# cohort contribution over 12 months: the number AOV cannot show you
+import pandas as pd
+
+orders = pd.read_sql("""
+  SELECT o.customer_id,
+         date_trunc('month', c.first_order_at) AS cohort,
+         o.placed_at,
+         SUM(oi.qty * oi.unit_price - oi.line_discount) AS goods,
+         SUM(oi.qty * oi.unit_cost)                     AS cogs
+  FROM orders o
+  JOIN order_items oi ON oi.order_id = o.id
+  JOIN customers c    ON c.id = o.customer_id
+  WHERE o.status = 'fulfilled'
+  GROUP BY 1, 2, 3
+""", con=db)
+
+orders["margin"] = orders.goods - orders.cogs
+orders["month_n"] = ((orders.placed_at - orders.cohort) / pd.Timedelta(days=30)).round().astype(int)
+
+cohort = (orders[orders.month_n.between(0, 11)]
+          .pivot_table(index="cohort", columns="month_n", values="margin", aggfunc="sum")
+          .fillna(0))
+print(cohort.cumsum(axis=1).round(0))     # cumulative margin per cohort, month 0 to 11''',
+  'lang': 'python'},
+ {'name': 'Cart abandonment',
+  'body': "Most carts are abandoned, and most of the reasons sit in the checkout rather than in the customer. The measurement comes first: abandonment is not one number but a funnel, so instrument each step, cart view, address, shipping method, payment, confirmation, and compare the drop between them. A cliff at the shipping step is a shipping price problem. A cliff at the account step is a forced registration problem. A cliff at payment is often a card that failed silently, which is the worst one, because the customer believes they ordered. The recovery email is the visible half and the easier half to get wrong: send it once within the hour and once the next day, include the cart, and keep a holdout group that gets nothing, or you will book revenue that would have happened anyway as recovery revenue. The structural fixes are worth more than the emails. Show shipping cost and the delivery date before checkout, allow guest checkout, keep the form to the fields you actually use, offer the wallet the market uses, and never time out a session in the middle of a payment.",
+  'code': r'''-- the funnel, step by step, so the cliff is visible
+WITH events AS (
+  SELECT session_id,
+         MAX(CASE WHEN step = 'cart_view'    THEN 1 ELSE 0 END) AS viewed,
+         MAX(CASE WHEN step = 'address'      THEN 1 ELSE 0 END) AS addressed,
+         MAX(CASE WHEN step = 'shipping'     THEN 1 ELSE 0 END) AS chose_shipping,
+         MAX(CASE WHEN step = 'payment'      THEN 1 ELSE 0 END) AS paid,
+         MAX(CASE WHEN step = 'confirmation' THEN 1 ELSE 0 END) AS confirmed
+  FROM checkout_events
+  WHERE ts >= now() - interval '30 days'
+  GROUP BY session_id
+)
+SELECT COUNT(*) FILTER (WHERE viewed)                                        AS carts,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE addressed) / NULLIF(COUNT(*) FILTER (WHERE viewed), 0), 1)
+                                                                             AS pct_address,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE chose_shipping) / NULLIF(COUNT(*) FILTER (WHERE addressed), 0), 1)
+                                                                             AS pct_shipping,
+       ROUND(100.0 * COUNT(*) FILTER (WHERE confirmed) / NULLIF(COUNT(*) FILTER (WHERE viewed), 0), 1)
+                                                                             AS pct_done
+FROM events;''',
+  'lang': 'sql'},
+ {'name': 'Pricing psychology: anchoring and the decoy',
+  'body': "Three effects are real enough to plan around and small enough to be oversold. Anchoring: the first price a customer sees shifts what the next one feels like, so an assortment ordered from expensive to cheap makes the middle item look reasonable, and a struck-through original price makes the current one look like a decision. Decoy: a third option that is clearly worse than the one you want to sell makes that option easier to choose, which is why the largest size is often priced just above the middle one. Framing: the same price described per day, per use or per month feels different, and the per-unit price is the honest version that also happens to sell multi-packs. What to be careful about. These effects are measured on averages and evaporate for a customer who already knows the market, they decay as customers learn the pattern, and several are regulated where a reference price has to be a genuine previous price. Test them, keep the test honest with a control, and never let a pricing trick substitute for a product that is worth the money.",
+  'code': r'''// three options, one deliberately dominated, so the middle one is easy to choose
+const PLANS = [
+  { id: 'basic',     price: 49900, seats: 3,  api: false, label: 'Basic' },
+  { id: 'team',      price: 99900, seats: 10, api: true,  label: 'Team' },        // the target
+  { id: 'team-lite', price: 94900, seats: 3,  api: false, label: 'Team Lite' },   // decoy
+];
+
+// per-unit framing computed from the price, so the copy cannot drift from the number
+function display(plan) {
+  const perSeat = Math.round(plan.price / plan.seats);
+  return {
+    headline: `${(plan.price / 100).toFixed(0)}/mo`,
+    perSeat: `${(perSeat / 100).toFixed(0)} per seat`,
+    upsell: plan.id === 'team'
+      ? `${plan.seats - 3} more seats and the API for ${((plan.price - 94900) / 100).toFixed(0)} more`
+      : null,
+  };
+}
+
+console.log(PLANS.map((p) => ({ ...p, ...display(p) })));''',
+  'lang': 'js'},
+ {'name': 'Gift with purchase',
+  'body': "A gift with purchase is a threshold with a product attached, and it works for a reason a discount does not: the customer values the gift at its retail price while you pay its cost, so a gift worth 500 that costs you 120 buys more behaviour than a 120 discount. Four rules keep it from becoming a quiet loss. The gift belongs to the order, not the line, so a partial return does not leave the customer holding a free item they no longer qualified for; decide up front whether a return below the threshold claws the gift back, and put that in the terms. The gift SKU needs its own inventory and its own reorder point, because a promotion that runs out of gifts mid-campaign is a support queue. The cost has to enter the margin calculation at cost, not at the retail value the marketing slide uses. And the incrementality check is the same as any threshold: compare customers who crossed it against a matched group who did not see the offer, and look at contribution rather than orders. A gift that lifts AOV and cuts contribution per session is a campaign you ran for the screenshot.",
+  'code': r'''-- gift eligibility and its true cost, computed at order time
+WITH basket AS (
+  SELECT o.id AS order_id,
+         SUM(oi.qty * oi.unit_price - oi.line_discount) AS goods
+  FROM orders o
+  JOIN order_items oi ON oi.order_id = o.id
+  WHERE o.placed_at >= now() - interval '7 days'
+  GROUP BY o.id
+)
+SELECT b.order_id,
+       b.goods,
+       CASE WHEN b.goods >= 2500 THEN 'tote-bag' END                  AS gift_sku,
+       COALESCE(g.cost, 0)                                            AS gift_cost,
+       ROUND(100.0 * COALESCE(g.cost, 0) / NULLIF(b.goods, 0), 2)     AS gift_pct_of_basket
+FROM basket b
+LEFT JOIN sku_costs g ON g.sku = 'tote-bag'
+WHERE b.goods >= 2000
+ORDER BY b.goods DESC
+LIMIT 50;''',
+  'lang': 'sql'},
+ {'name': 'Loyalty and rewards',
+  'body': "A points programme is a discount with a delay, and the delay is the only thing that makes it different from cutting prices. Three design choices decide whether it pays. What earns points: revenue earns points for big baskets, which raises AOV and rewards the customers who were already spending, while frequency or category breadth earns points for the behaviour you actually want to change. What the tiers gate: free shipping and early access cost you less than a percentage off and feel like status, which is the point of a tier. And what the liability is: every point issued is a future obligation, so finance needs an outstanding balance and a breakage estimate, and a programme that quietly issues 4 percent of revenue in points has given away 4 percent of revenue whether or not anyone redeems. The measurement that matters is incremental behaviour, and the only way to see it is a holdout: enrol a random slice, compare their contribution and repeat rate against an equivalent slice that was never offered the programme, and report the difference. Most programmes look successful on redemption rates and have never been tested that way.",
+  'code': r'''# points issued, redeemed and outstanding: the liability finance needs
+import pandas as pd
+
+ledger = pd.read_sql("""
+  SELECT date_trunc('month', ts)                     AS month,
+         SUM(points) FILTER (WHERE kind = 'earn')     AS issued,
+         -SUM(points) FILTER (WHERE kind = 'redeem')  AS redeemed,
+         -SUM(points) FILTER (WHERE kind = 'expire')  AS expired
+  FROM loyalty_ledger
+  WHERE ts >= now() - interval '12 months'
+  GROUP BY 1
+  ORDER BY 1
+""", con=db)
+
+ledger["outstanding"] = (ledger.issued - ledger.redeemed - ledger.expired).cumsum()
+ledger["breakage_pct"] = (1 - ledger.redeemed / ledger.issued).round(3) * 100
+ledger["liability"] = (ledger.outstanding * 0.01).round(2)     # 100 points = 1 unit of value
+
+print(ledger.tail(12).to_string(index=False))
+print("outstanding liability:", ledger.liability.iloc[-1])''',
+  'lang': 'python'},
+]
