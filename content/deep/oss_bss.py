@@ -308,7 +308,10 @@ PROJECTS = [
  "service_spec": "FIBRE-500",
  "resources": [{"type": "olt_port", "qty": 1}, {"type": "ip_block", "qty": 1}]}'''},
     {"text": "Write the decomposition as a pure function from order line to service order plus resource requests.",
-     "code": r'''def decompose(line, catalogue): return ServiceOrder(spec=..., resources=[...])'''},
+     "code": r'''def decompose(line, catalogue):
+    spec = catalogue.specification_for(line.offer_id, line.offer_version)
+    resources = [catalogue.resource_for(component) for component in spec.components]
+    return ServiceOrder(spec=spec, resources=resources)'''},
     {"text": "Add a variant with no code change and confirm the same function produces the right decomposition.",
      "code": r'''# FIBRE-1000: same shape, different spec and resources -> still no code change'''},
    ],
@@ -378,3 +381,608 @@ VIDEOS = {
  "Revenue assurance and reconciliation": {"id": "x-6g8UqVQhE", "title": "Revenue Assurance and Fraud Management in Telecom", "channel": "Zoe Talent Solutions Learning", "length": "1:25", "views": "1,557", "why": "A short definition of revenue assurance and fraud management as a discipline, useful as a starting frame. Very short, so pair it with the reconciliation queries on this page."},
  "Modernisation: from monolith to composable, and 5G": {"id": "-wlBflJuniM", "title": "Amdocs 5G Value Plane's Role in 5G Monetization", "channel": "Six Five Media", "length": "4:02", "views": "9,215", "why": "A vendor perspective on why 5G monetisation needs a different BSS model, which is the commercial argument behind most modernisation programmes."},
 }
+C = []
+
+C.append({
+ "name": "OSS and BSS: the split that matters",
+ "lang": "text",
+ "body": "The split is not organisational, it is about what the system is a record of. BSS is everything that touches the customer and the money: the product catalogue, the order, the bill, the payment, the care interaction, the balance. OSS is everything that touches the network and the service: what is deployed where, what is provisioned, whether it is working, and what to do when it is not. The two meet at the service order, which is the point where a commercial decision becomes a set of technical actions, and that seam is where most telecom projects fail, because the catalogue says a product exists in commercial terms and the inventory has to translate it into ports, circuits, VLANs and credentials. The useful mental model is that BSS answers what did the customer buy and what do they owe, OSS answers what is actually delivering it. Neither owns the truth about the other, so the integration is a contract with an identifier that both sides agree on, and the reconciliation between them is a permanent job rather than a migration task. The mistake people make is letting the billing system hold the only copy of what the customer has, so the network inventory drifts and the first symptom is a customer being billed for a service nobody provisioned.",
+ "code": """customer
+  |
+  |  BSS                                   OSS
+  |  product catalogue  ---------------->  service catalogue
+  |  product order      -- service order ->  service order management
+  |  customer account                       inventory (logical + physical)
+  |  bill / invoice      <- usage/events --  mediation, assurance
+  |  care, ticketing    <- alarms --------  fault management
+  |
+  +-- the identifier both sides agree on: service id, not product id
+
+# the seam, in one line: a product order becomes a service order
+product_order(PRD-1041) -> service_order(SRV-7781) -> inventory(resource ids)""",
+})
+
+C.append({
+ "name": "The customer journey: order to bill to assure",
+ "lang": "text",
+ "body": "The end to end flow is the thing to be able to draw on a whiteboard, because every integration in a telecom runs along it. A customer orders a product, the order is decomposed into the services that make it up, each service is decomposed into the resources that deliver it, the resources are provisioned, the service is activated, usage starts flowing into mediation, the bill is produced, and assurance watches the service for as long as it exists. Each step has its own system, its own identifier and its own failure mode, and the customer experiences the sum: an order that completed commercially but whose provisioning failed is a customer who is billed for nothing, and a provisioning that succeeded while the order stayed open is a customer who calls twice. That is why the flow needs a state model that spans the systems rather than a status field per system, and why every transition emits an event with the identifier that ties the steps together. The flow also has a fallback path at each step, because the real world has partial success: a service that is provisioned but not tested, a bill that is produced but held, an alarm that is raised on a service that was cancelled yesterday. The mistake people make is optimising one step, usually the order capture screen, without measuring the end to end time from order to first bill, which is the number the customer and the regulator both care about.",
+ "code": """# the flow, with the state that has to be visible across systems
+1  order captured          CRM            order id
+2  order decomposed        SOM            service order ids, one per service
+3  service decomposed      inventory      resource ids: port, circuit, vlan, cpe
+4  resources reserved      inventory      reservation with an expiry
+5  provisioning dispatched activation     work order or API call
+6  service activated       activation     tested, then committed
+7  usage flowing           mediation      CDR or event stream
+8  rated and billed        billing        invoice line per service
+9  assured                 assurance      SLA, alarms, tickets
+10 terminated              all            service closed, resources released
+
+# the two numbers that matter more than any step's duration
+order_to_activate_days = activated_at - order_created_at
+order_to_first_bill_days = first_invoice_at - order_created_at
+
+# and the failure that has no owner until it is measured
+SELECT count(*) FROM services s
+WHERE s.status = 'active'
+  AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.service_id = s.service_id);""",
+})
+
+C.append({
+ "name": "BSS: product catalogue, order management, billing",
+ "lang": "text",
+ "body": "Three systems, three different ideas of what a product is. The catalogue holds the commercial definition: the product, its versions, its prices, its eligibility rules, its charges, its discounts, and the relationship between a bundle and its components. The order management system holds the intent: what the customer asked for, in what configuration, with which promotions, and where it is in the fulfilment process. The billing system holds the money: the recurring and one off charges that become invoice lines, the balances, the tax treatment and the payment. The catalogue is versioned and time bound, because a price that changed in April must still produce the March bill correctly, so a product version is a row with an effective date rather than an edit. The order references the catalogue version it was priced against, which is how a quote stays valid while the catalogue moves. Billing is the system that gets audited, so every invoice line has to be traceable to a charge, a price, a quantity and a period, and the sum of the lines has to equal the invoice total to the paisa. The mistake people make is treating the catalogue as configuration in the application, so a pricing change is a deploy and the history of what a customer was charged for is a database backup rather than a query.",
+ "code": """-- the catalogue is versioned and time bound; the order pins the version it priced
+CREATE TABLE product_offer (
+  offer_id      VARCHAR(32) PRIMARY KEY,
+  name          VARCHAR(128) NOT NULL,
+  version       INT NOT NULL,
+  valid_from    DATE NOT NULL,
+  valid_to      DATE NULL,
+  UNIQUE KEY uq_offer_version (offer_id, version, valid_from)
+);
+
+CREATE TABLE product_charge (
+  offer_id      VARCHAR(32) NOT NULL,
+  version       INT NOT NULL,
+  charge_type   VARCHAR(16) NOT NULL,     -- recurring | one_off | usage
+  amount_cents  BIGINT NOT NULL,
+  currency      CHAR(3) NOT NULL,
+  period_months INT NULL,
+  tax_code      VARCHAR(16) NOT NULL,
+  PRIMARY KEY (offer_id, version, charge_type)
+);
+
+CREATE TABLE customer_order (
+  order_id      VARCHAR(32) PRIMARY KEY,
+  customer_id   VARCHAR(32) NOT NULL,
+  offer_id      VARCHAR(32) NOT NULL,
+  offer_version INT NOT NULL,             -- the price the customer agreed to
+  ordered_at    TIMESTAMP NOT NULL,
+  status        VARCHAR(24) NOT NULL,
+  quote_total_cents BIGINT NOT NULL
+);
+
+-- every invoice line traces back to a charge and a period
+CREATE TABLE invoice_line (
+  invoice_id    VARCHAR(32) NOT NULL,
+  line_no       INT NOT NULL,
+  service_id    VARCHAR(32) NOT NULL,
+  charge_type   VARCHAR(16) NOT NULL,
+  amount_cents  BIGINT NOT NULL,
+  tax_cents     BIGINT NOT NULL,
+  period_start  DATE NOT NULL,
+  period_end    DATE NOT NULL,
+  PRIMARY KEY (invoice_id, line_no)
+);
+
+-- the check that has to pass before an invoice is released
+SELECT i.invoice_id,
+       i.total_cents,
+       SUM(l.amount_cents + l.tax_cents) AS line_sum
+FROM invoices i JOIN invoice_line l ON l.invoice_id = i.invoice_id
+GROUP BY i.invoice_id, i.total_cents
+HAVING i.total_cents <> SUM(l.amount_cents + l.tax_cents);""",
+})
+
+C.append({
+ "name": "OSS: inventory, provisioning, assurance",
+ "lang": "text",
+ "body": "Inventory is the model of what exists and how it is connected, and it is the hardest data in the business because it describes a physical world that changes without telling the database. It has two layers that must stay in sync: the logical layer, which is the service as the customer bought it, and the physical layer, which is the port, the fibre, the rack, the card, the VLAN and the CPE that deliver it. Provisioning is the act of turning a service order into changes on that equipment, either through an API on a modern device or through a work order for a technician, and the difference between those two paths is most of the operational cost. Assurance is the loop that closes: alarms and performance data come in from the network, are correlated to services rather than to devices, and produce tickets and SLA reports. The correlation is the valuable part, because a single fibre cut raises a thousand device alarms and one customer facing incident. Then the reconciliation that keeps inventory honest, discovering what is actually configured on the devices and comparing it with what the inventory says, because a provisioning that half succeeded leaves both wrong. The mistake people make is treating inventory as a diagram rather than a database with a schema, so nobody can answer the question that matters during an incident: which customers are affected by this card.",
+ "code": """-- logical and physical, joined by the service that the customer sees
+CREATE TABLE service (
+  service_id    VARCHAR(32) PRIMARY KEY,
+  customer_id   VARCHAR(32) NOT NULL,
+  offer_id      VARCHAR(32) NOT NULL,
+  status        VARCHAR(24) NOT NULL,        -- reserved | provisioning | active | ceased
+  activated_at  TIMESTAMP NULL
+);
+
+CREATE TABLE service_resource (
+  service_id    VARCHAR(32) NOT NULL,
+  resource_type VARCHAR(16) NOT NULL,        -- port | circuit | vlan | cpe | ip
+  resource_id   VARCHAR(64) NOT NULL,
+  role          VARCHAR(16) NOT NULL,        -- primary | backup | access
+  PRIMARY KEY (service_id, resource_type, resource_id)
+);
+
+CREATE TABLE network_element (
+  element_id    VARCHAR(64) PRIMARY KEY,
+  kind          VARCHAR(32) NOT NULL,
+  site_id       VARCHAR(32) NOT NULL,
+  management_ip VARCHAR(45) NULL,
+  vendor        VARCHAR(32) NOT NULL,
+  model         VARCHAR(64) NOT NULL
+);
+
+-- the question during an incident: which customers does this card affect
+SELECT DISTINCT s.service_id, s.customer_id
+FROM service_resource sr
+JOIN service s ON s.service_id = sr.service_id
+WHERE sr.resource_id = :card_id AND s.status = 'active';
+
+-- reconciliation: what the device says against what the inventory believes
+SELECT sr.service_id, sr.resource_id
+FROM service_resource sr
+LEFT JOIN device_config dc
+  ON dc.resource_id = sr.resource_id AND dc.collected_at > NOW() - INTERVAL 1 DAY
+WHERE sr.resource_type = 'vlan' AND dc.resource_id IS NULL;   -- in inventory, not on the box""",
+})
+
+C.append({
+ "name": "TM Forum standards: eTOM, SID and Open APIs",
+ "lang": "text",
+ "body": "The TM Forum frameworks exist because every telecom builds the same systems and the vocabulary differs enough to make integration a translation project. eTOM is the process map: the business processes from strategy to fulfilment, assurance and billing, and the value is that two teams can point at the same box in the same diagram instead of arguing about scope. SID is the information model: the entities and their relationships, customer, product, service, resource, and the distinction between the product a customer buys and the service that delivers it, which is the distinction that keeps the catalogue and the inventory from merging into one confused table. The Open APIs are the practical part: REST specifications with a shared shape for product ordering, customer management, service inventory, trouble ticketing and billing, and a conformance programme so a vendor's implementation can be tested. Using them is not a guarantee of a good design, but it is a large shortcut on the interfaces you would otherwise invent, and it makes replacing a vendor a project rather than a rewrite. The trap is treating the standard as the domain model of your business, since the SID is a reference model to map to rather than a schema to implement literally. The mistake people make is adopting the API names without the semantics, so the product order endpoint exists but the decomposition into services happens in a spreadsheet.",
+ "code": """# the standard's own vocabulary, which is what the integration actually shares
+TMF620  Product Catalog Management     offers, prices, eligibility
+TMF622  Product Ordering              the customer's intent, decomposed
+TMF637  Product Inventory             what the customer has
+TMF638  Service Inventory             the services delivering it
+TMF639  Resource Inventory            the equipment and ports
+TMF629  Customer Management           the party
+TMF666  Account Management            the billing account
+TMF678  Customer Bill Management      invoices and line items
+TMF621  Trouble Ticket                faults and their lifecycle
+TMF641  Service Ordering              the seam into OSS
+
+# SID's distinction, which is the one that keeps systems separate
+Customer --buys--> Product (commercial, priced)
+Product --implemented_by--> Service (technical, assured)
+Service --delivered_by--> Resource (physical or logical)
+
+# a product order, decomposed, in the shape the API expects
+{
+  "productOrderItem": [
+    {
+      "id": "1",
+      "action": "add",
+      "product": { "productOffering": { "id": "OFR-1041", "version": 3 } },
+      "productOrderItemRelationship": [
+        { "id": "2", "relationshipType": "bundles" }
+      ]
+    }
+  ]
+}""",
+})
+
+C.append({
+ "name": "Mediation and rating for usage-based services",
+ "lang": "sql",
+ "body": "Usage is where telecom billing gets hard, because the bill depends on data that arrives late, in volume and in the provider's own format. Mediation is the pipeline that normalises it: collect the records from the network elements, parse and validate them, deduplicate, enrich with the customer and the service, and hand them to rating, which turns a quantity into money using the tariff that was in force when the usage happened. The three details that decide whether the bill is right are the timestamp, since rating must use the tariff effective at the usage time rather than at the processing time; the duplicate, since the same record can arrive twice from a retry and billing it twice is a customer complaint; and the late record, since a record that arrives after the bill is closed needs a specific treatment rather than being silently dropped. Volume decides the architecture: mediation is a batch or streaming pipeline with a defined lag, and the lag is a number the business has to accept, because a real time balance and a monthly bill have different tolerance. Then the rounding, which has to be specified and tested, since a fraction of a paisa per record across millions of records is a reconciliation break. The mistake people make is rating at the moment of ingestion, so a tariff change in the middle of a period is applied to the whole period rather than to the part after the change.",
+ "code": """-- raw usage, then rated usage, then the aggregate the bill reads
+CREATE TABLE usage_raw (
+  record_id     VARCHAR(64) PRIMARY KEY,       -- the provider's id, for deduplication
+  service_id    VARCHAR(32) NOT NULL,
+  usage_type    VARCHAR(16) NOT NULL,          -- data | voice | sms
+  quantity      BIGINT NOT NULL,               -- bytes, seconds or count
+  started_at    TIMESTAMP NOT NULL,
+  ingested_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  source        VARCHAR(32) NOT NULL
+);
+
+CREATE TABLE tariff (
+  tariff_id     VARCHAR(32) NOT NULL,
+  usage_type    VARCHAR(16) NOT NULL,
+  unit_price_micros BIGINT NOT NULL,           -- price per unit, in millionths
+  valid_from    TIMESTAMP NOT NULL,
+  valid_to      TIMESTAMP NULL,
+  PRIMARY KEY (tariff_id, usage_type, valid_from)
+);
+
+-- rating: the tariff in force at the usage time, not at the ingestion time
+INSERT INTO usage_rated (record_id, service_id, usage_type, quantity, amount_micros, tariff_id)
+SELECT r.record_id, r.service_id, r.usage_type, r.quantity,
+       ROUND(r.quantity * t.unit_price_micros) AS amount_micros,
+       t.tariff_id
+FROM usage_raw r
+JOIN service s ON s.service_id = r.service_id
+JOIN tariff t ON t.usage_type = r.usage_type
+  AND r.started_at >= t.valid_from
+  AND (t.valid_to IS NULL OR r.started_at < t.valid_to)
+WHERE NOT EXISTS (SELECT 1 FROM usage_rated u WHERE u.record_id = r.record_id)
+  AND r.started_at >= :period_start AND r.started_at < :period_end;
+
+-- late records: usage that arrived after the bill for its period was closed
+SELECT COUNT(*) AS late_records, SUM(quantity) AS late_quantity
+FROM usage_raw r
+WHERE r.started_at < :period_end
+  AND r.ingested_at > :bill_closed_at
+  AND NOT EXISTS (SELECT 1 FROM usage_rated u WHERE u.record_id = r.record_id);
+
+-- the bill reads the aggregate, and the total has to reconcile to the lines
+SELECT service_id, usage_type, SUM(quantity) AS quantity,
+       ROUND(SUM(amount_micros) / 10000) AS amount_cents
+FROM usage_rated
+WHERE started_at >= :period_start AND started_at < :period_end
+GROUP BY service_id, usage_type;""",
+})
+
+C.append({
+ "name": "Revenue assurance and reconciliation",
+ "lang": "sql",
+ "body": "Revenue assurance is the discipline of proving that everything delivered was billed, everything billed was collected, and the numbers in the ledger match the numbers in the network. The leaks are systematic rather than dramatic: a service that was activated but whose order never reached billing, a tariff that was applied to the wrong period, a discount that stayed active after it expired, a usage record dropped by mediation, a payment applied to the wrong account. Each one is small and each one repeats every month, which is why the control is a reconciliation with a known expected value rather than a report someone reads. The design is a set of independent reconciliations, each comparing two sources that should agree, with a tolerance and an owner: provisioned services against billed services, rated usage against mediated usage, invoice totals against invoice lines, payments against bank settlement, and the general ledger against the billing system. Then the trend, because a break that appears in one period is an incident and a break that grows every period is a process. Report the value at risk rather than the count, since a thousand breaks of a rupee each and one break of a million are different problems. The mistake people make is reconciling totals only, which net out when one service is billed twice and another is missed.",
+ "code": """-- the four reconciliations that catch almost everything, each with a tolerance
+-- 1. provisioned but not billed: the leak that grows with every activation
+SELECT s.service_id, s.customer_id, s.activated_at
+FROM service s
+LEFT JOIN invoice_line l ON l.service_id = s.service_id
+WHERE s.status = 'active'
+  AND s.activated_at < :period_end
+  AND l.service_id IS NULL;
+
+-- 2. billed but not provisioned: the fastest way to lose a customer
+SELECT l.service_id, SUM(l.amount_cents) AS billed_cents
+FROM invoice_line l
+LEFT JOIN service s ON s.service_id = l.service_id
+WHERE l.period_start = :period_start AND s.service_id IS NULL
+GROUP BY l.service_id;
+
+-- 3. mediated usage that never got rated
+SELECT COUNT(*) AS unrated, SUM(quantity) AS quantity
+FROM usage_raw r
+LEFT JOIN usage_rated u ON u.record_id = r.record_id
+WHERE r.started_at >= :period_start AND r.started_at < :period_end
+  AND u.record_id IS NULL;
+
+-- 4. discounts that outlived their end date
+SELECT d.service_id, d.discount_id, d.ends_on, SUM(l.amount_cents) AS leaked_cents
+FROM discount d
+JOIN invoice_line l ON l.service_id = d.service_id AND l.charge_type = 'discount'
+WHERE d.ends_on < :period_start AND l.period_start >= d.ends_on
+GROUP BY d.service_id, d.discount_id, d.ends_on;
+
+-- the report finance reads: value at risk, by control and by owner
+SELECT control, owner, breaks, value_cents,
+       ROUND(100.0 * breaks / NULLIF(total_rows, 0), 3) AS break_pct
+FROM revenue_assurance_run
+WHERE run_on = :run_on
+ORDER BY value_cents DESC;""",
+})
+
+C.append({
+ "name": "Modernisation: from monolith to composable",
+ "lang": "text",
+ "body": "The old stack is usually a single vendor suite that does everything adequately and nothing well, with the catalogue, the order, the inventory and the billing welded together by a data model nobody fully understands. The modernisation that works is not a rewrite, it is a decomposition along the seams that already exist: the catalogue, the order orchestration, the inventory and the billing each become a service with a published API, and the old suite keeps running behind one or more of them until the traffic has moved. The order of the moves matters. Start with the catalogue, because it is read heavy, changes often and is the thing the business wants to change without a release. Then the order orchestration, which is where the integration complexity lives and where a clean API pays back fastest. Leave the billing for last, because it is the system with the audit trail and the regulator's attention, and migrating it is a project with a parallel run and a reconciliation rather than a cutover. Throughout, the identifiers are the hard part: a customer, a service and an account each exist in both worlds, so the mapping table is the asset that makes the migration reversible. The mistake people make is starting with billing because it is the most painful, which puts the audit trail in flux while everything else is also changing.",
+ "code": """# the order that keeps the risk contained, and the asset that makes it reversible
+phase 1  catalogue extracted      read API in front of the old suite, writes still there
+phase 2  order orchestration      new service owns the order, calls the old suite for fulfilment
+phase 3  inventory               new model, reconciled daily against the devices and the old suite
+phase 4  billing                 parallel run: old and new invoice, compared line by line
+phase 5  decommission            old suite read only, then off
+
+# the identifier map, which is the thing that makes a rollback possible
+CREATE TABLE id_map (
+  entity_type  VARCHAR(16) NOT NULL,     -- customer | service | account
+  legacy_id    VARCHAR(64) NOT NULL,
+  new_id       VARCHAR(64) NOT NULL,
+  created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (entity_type, legacy_id),
+  UNIQUE KEY uq_new (entity_type, new_id)
+);
+
+# the parallel run that decides whether billing can move
+SELECT COUNT(*) AS compared,
+       SUM(CASE WHEN ABS(old_total_cents - new_total_cents) > 0 THEN 1 ELSE 0 END) AS mismatches,
+       SUM(ABS(old_total_cents - new_total_cents)) AS value_at_risk_cents
+FROM invoice_compare
+WHERE period_start = :period_start;
+
+# the exit criteria, written before the project starts
+# mismatches = 0 for two consecutive billing periods
+# every service in the new inventory reconciles to a device
+# rollback tested: flip the read path back to the old suite in under 15 minutes""",
+})
+
+C.append({
+ "name": "CPQ and catalogue-driven fulfilment",
+ "lang": "sql",
+ "body": "Configure, price, quote is the part of BSS that decides what a customer can buy, in what combination, at what price, and it is the system where a flexible product becomes a supportable order. Configuration is the rules: which components can combine, which are mutually exclusive, which require another, and which are only available in a region or to a segment. Pricing is the calculation: the base charge, the recurring charge, the one off, the discount, the proration for a mid period start, and the tax, all with a defined order of operations so the answer is reproducible. Quoting is the artefact: a time bounded offer with the exact configuration and price, which the order then references rather than recomputing, so a price change between quote and order does not change what the customer agreed to. The fulfilment half is the consequence: every configurable option has to map to something the OSS can actually deliver, and an option with no mapping is a product that can be sold and not provisioned. That is why the catalogue needs a service specification behind each product offering, and why the mapping is tested at the point the product is published rather than when a customer orders it. The mistake people make is building the configuration rules in the order capture UI, so the API, the partner channel and the call centre each enforce a different subset of them.",
+ "code": """-- rules, price, quote: the three tables that make a configurable product safe to sell
+CREATE TABLE config_rule (
+  rule_id       VARCHAR(32) PRIMARY KEY,
+  offer_id      VARCHAR(32) NOT NULL,
+  rule_type     VARCHAR(24) NOT NULL,     -- requires | excludes | max_count | segment_only
+  subject_code  VARCHAR(64) NOT NULL,
+  target_code   VARCHAR(64) NULL,
+  limit_value   INT NULL,
+  effective_from DATE NOT NULL
+);
+
+CREATE TABLE price_component (
+  offer_id      VARCHAR(32) NOT NULL,
+  component_code VARCHAR(64) NOT NULL,
+  charge_type   VARCHAR(16) NOT NULL,
+  amount_cents  BIGINT NOT NULL,
+  proration     VARCHAR(16) NOT NULL,     -- none | daily | monthly
+  tax_code      VARCHAR(16) NOT NULL,
+  PRIMARY KEY (offer_id, component_code)
+);
+
+CREATE TABLE quote (
+  quote_id      VARCHAR(32) PRIMARY KEY,
+  customer_id   VARCHAR(32) NOT NULL,
+  offer_id      VARCHAR(32) NOT NULL,
+  offer_version INT NOT NULL,
+  configuration JSON NOT NULL,
+  total_cents   BIGINT NOT NULL,
+  valid_until   TIMESTAMP NOT NULL,       -- the price is held until this moment
+  status        VARCHAR(16) NOT NULL
+);
+
+-- proration for a mid period start, specified rather than improvised
+SELECT q.quote_id,
+       SUM(CASE WHEN p.proration = 'daily'
+                THEN ROUND(p.amount_cents * (:days_remaining / :days_in_period))
+                ELSE p.amount_cents END) AS first_period_cents
+FROM quote q
+JOIN price_component p ON p.offer_id = q.offer_id
+WHERE q.quote_id = :quote_id
+GROUP BY q.quote_id;
+
+-- the check that stops a product being sold before it can be provisioned
+SELECT o.offer_id
+FROM product_offer o
+LEFT JOIN service_specification ss ON ss.offer_id = o.offer_id
+WHERE o.status = 'published' AND ss.offer_id IS NULL;""",
+})
+
+C.append({
+ "name": "Interconnect and settlement",
+ "lang": "sql",
+ "body": "Interconnect is the part of telecom where the counterparty is another operator, and settlement is the money that moves between them. Every call or message that crosses a network boundary is chargeable to somebody, and the records that prove it are exchanged in a standard format, validated, disputed and netted. The flow is: each side records the traffic it handed over, the records are exchanged and matched, the differences are disputed with evidence, the agreed volume is rated at the interconnect tariff, and the net balance is settled. The hard parts are all about disagreement. The two sides count the same traffic with different clocks, different rounding and different definitions of a billable event, so a tolerance is part of the contract rather than a sign of sloppiness. Records arrive in a fixed width format with a specification that changes, and a parser that silently misreads a field produces a settlement that is wrong by a percentage nobody notices until the audit. Disputes need the raw records retained for the period the contract allows, which is often years. Then the netting: a monthly settlement is a net position, not a payment per record, and the reconciliation has to show how the net was reached. The mistake people make is treating interconnect as an accounting problem, when the failures are data problems, and the fix is validating the files against the specification before they reach the rating engine.",
+ "code": """-- records in, matched, disputed, rated, netted
+CREATE TABLE interconnect_cdr (
+  record_id     VARCHAR(64) PRIMARY KEY,
+  direction     VARCHAR(8) NOT NULL,          -- inbound | outbound
+  partner_id    VARCHAR(32) NOT NULL,
+  a_number      VARCHAR(32) NOT NULL,
+  b_number      VARCHAR(32) NOT NULL,
+  started_at    TIMESTAMP NOT NULL,
+  duration_sec  INT NOT NULL,
+  source_file   VARCHAR(128) NOT NULL,
+  ingested_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE interconnect_tariff (
+  partner_id    VARCHAR(32) NOT NULL,
+  destination   VARCHAR(16) NOT NULL,         -- zone or prefix group
+  rate_micros_per_min BIGINT NOT NULL,
+  valid_from    DATE NOT NULL,
+  valid_to      DATE NULL,
+  PRIMARY KEY (partner_id, destination, valid_from)
+);
+
+CREATE TABLE interconnect_dispute (
+  dispute_id    VARCHAR(32) PRIMARY KEY,
+  partner_id    VARCHAR(32) NOT NULL,
+  period_start  DATE NOT NULL,
+  record_count  INT NOT NULL,
+  value_cents   BIGINT NOT NULL,
+  status        VARCHAR(16) NOT NULL,         -- open | accepted | rejected
+  evidence_path VARCHAR(256) NOT NULL
+);
+
+-- matching: what we recorded against what the partner says, within tolerance
+SELECT w.destination,
+       COUNT(*) AS our_records,
+       SUM(w.duration_sec) AS our_seconds,
+       SUM(p.duration_sec) AS partner_seconds,
+       SUM(w.duration_sec) - SUM(p.duration_sec) AS delta_seconds
+FROM interconnect_cdr w
+LEFT JOIN partner_cdr p
+  ON p.partner_id = w.partner_id AND p.record_id = w.record_id
+WHERE w.direction = 'outbound' AND w.partner_id = :partner
+  AND w.started_at >= :period_start AND w.started_at < :period_end
+GROUP BY w.destination
+HAVING ABS(SUM(w.duration_sec) - SUM(p.duration_sec)) > :tolerance_seconds;
+
+-- the net settlement, from the agreed records only
+SELECT SUM(ROUND(c.duration_sec / 60.0 * t.rate_micros_per_min) / 10000) AS net_cents
+FROM interconnect_cdr c
+JOIN interconnect_tariff t
+  ON t.partner_id = c.partner_id
+ AND t.destination = :destination
+ AND DATE(c.started_at) >= t.valid_from
+ AND (t.valid_to IS NULL OR DATE(c.started_at) < t.valid_to)
+WHERE c.partner_id = :partner AND c.direction = 'outbound'
+  AND c.started_at >= :period_start AND c.started_at < :period_end;""",
+})
+
+C.append({
+ "name": "Data migration and cutover",
+ "lang": "sql",
+ "body": "A BSS or OSS migration is a data project with a deadline, and the deadline is a billing period or a contract date rather than a sprint. The plan that works has four parts. A mapping from the old model to the new one, written down and reviewed, with a decision for every field that has no home and every field that has two candidates. A migration that is repeatable, so it can run against a fresh copy of production as many times as needed, which means idempotent loads keyed on the legacy identifier and a full reload rather than an incremental patch. A reconciliation after each run, comparing counts, sums and a sample of records between the old and the new system, with a tolerance agreed before the run rather than after. And a cutover plan with a freeze window, a rollback that is a decision made in advance, and the parallel run that proves the new system produces the same bill before it produces the real one. The detail that decides success is the identifier: every migrated entity keeps its legacy id in a mapping table, so support can find a customer by the number they quote and a rollback does not orphan the data. The mistake people make is migrating the data and then discovering that the invoices, the open orders and the in-flight provisioning are not part of the model, so the first bill after cutover is missing everything that was mid-flight.",
+ "code": """-- a repeatable migration: keyed on the legacy id, reloadable, reconciled
+CREATE TABLE migration_run (
+  run_id        BIGINT UNSIGNED PRIMARY KEY AUTO_INCREMENT,
+  source        VARCHAR(32) NOT NULL,
+  started_at    TIMESTAMP NOT NULL,
+  finished_at   TIMESTAMP NULL,
+  status        VARCHAR(16) NOT NULL
+);
+
+CREATE TABLE customer_migrated (
+  legacy_id     VARCHAR(64) PRIMARY KEY,
+  new_id        VARCHAR(64) NOT NULL UNIQUE,
+  run_id        BIGINT UNSIGNED NOT NULL,
+  migrated_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- idempotent load: rerun the whole thing, do not patch it
+INSERT INTO customer (id, email, name, created_at)
+SELECT UUID(), LOWER(TRIM(l.email)), l.name, l.created_at
+FROM legacy_customer l
+WHERE NOT EXISTS (SELECT 1 FROM customer_migrated m WHERE m.legacy_id = l.id);
+
+INSERT INTO customer_migrated (legacy_id, new_id, run_id)
+SELECT l.id, c.id, :run_id
+FROM legacy_customer l
+JOIN customer c ON c.email = LOWER(TRIM(l.email))
+WHERE NOT EXISTS (SELECT 1 FROM customer_migrated m WHERE m.legacy_id = l.id);
+
+-- reconciliation: counts, sums and the things that are mid-flight
+SELECT 'customers' AS entity,
+       (SELECT COUNT(*) FROM legacy_customer) AS legacy,
+       (SELECT COUNT(*) FROM customer_migrated) AS migrated,
+       (SELECT COUNT(*) FROM legacy_customer l
+        WHERE NOT EXISTS (SELECT 1 FROM customer_migrated m WHERE m.legacy_id = l.id)) AS missing
+UNION ALL
+SELECT 'open_orders',
+       (SELECT COUNT(*) FROM legacy_order WHERE status NOT IN ('complete', 'cancelled')),
+       (SELECT COUNT(*) FROM customer_order WHERE status NOT IN ('complete', 'cancelled')),
+       (SELECT COUNT(*) FROM legacy_order o
+        WHERE o.status NOT IN ('complete', 'cancelled')
+          AND NOT EXISTS (SELECT 1 FROM customer_order n WHERE n.legacy_id = o.id))
+UNION ALL
+SELECT 'recurring_charges',
+       (SELECT COUNT(*) FROM legacy_charge WHERE charge_type = 'recurring'),
+       (SELECT COUNT(*) FROM invoice_line WHERE charge_type = 'recurring'),
+       (SELECT COUNT(*) FROM legacy_charge l
+        WHERE l.charge_type = 'recurring'
+          AND NOT EXISTS (SELECT 1 FROM invoice_line n WHERE n.legacy_id = l.id));""",
+})
+
+C.append({
+ "name": "Regulatory compliance",
+ "lang": "text",
+ "body": "A telecom is a regulated business, and the systems have to produce evidence on demand, which makes compliance a data requirement rather than a policy document. The obligations cluster into a few shapes. Identity: know your customer means the identity verification, the documents and the retention period, with an auditable trail of what was checked and when. Data protection: the lawful basis for processing, the retention schedule per data category, the ability to delete or export a customer's data, and the record of who accessed it. Lawful interception: the capability to provide call records and, in many jurisdictions, content, to an authorised body, under a warrant, with an audit trail that proves it was lawful and who used it. Billing and tax: the invoice format the regulator requires, the tax treatment per jurisdiction, and the retention of the records for the statutory period. Number portability and emergency services: the obligation to route correctly and to keep the number data current. The engineering consequence is that retention is per data category and enforced by the system rather than by a backup expiring, and that every access to sensitive data is logged with a reason. The mistake people make is treating retention as a backup policy, so the data that should have been deleted at eighteen months is still in an archive that nobody can query but that is still a liability.",
+ "code": """# the obligations, and the system artefact that proves each one
+# KYC             identity verified, documents, method, timestamp, auditor
+# data protection lawful basis per purpose, retention per category, export and erasure
+# lawful intercept warrant reference, scope, who executed it, audit trail
+# billing / tax   invoice format, tax per jurisdiction, retention period
+# portability     number data current, routing correct, emergency services
+
+-- retention per category, enforced by the system rather than by a backup expiring
+CREATE TABLE retention_policy (
+  data_category  VARCHAR(32) PRIMARY KEY,
+  retain_months  INT NOT NULL,
+  legal_basis    VARCHAR(64) NOT NULL,
+  delete_method  VARCHAR(32) NOT NULL       -- hard_delete | anonymise
+);
+
+-- every access to sensitive data carries a reason and an actor
+CREATE TABLE access_audit (
+  accessed_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  actor_id      VARCHAR(64) NOT NULL,
+  actor_role    VARCHAR(32) NOT NULL,
+  subject_id    VARCHAR(64) NOT NULL,
+  data_category VARCHAR(32) NOT NULL,
+  reason_code   VARCHAR(32) NOT NULL,
+  record_count  INT NOT NULL
+);
+
+-- the erasure request, which has to reach every store rather than the primary table
+SELECT 'billing'   AS store, COUNT(*) FROM invoice_line  WHERE customer_id = :customer
+UNION ALL SELECT 'usage',      COUNT(*) FROM usage_raw     WHERE service_id IN (SELECT service_id FROM service WHERE customer_id = :customer)
+UNION ALL SELECT 'cdr',        COUNT(*) FROM interconnect_cdr WHERE a_number = :msisdn OR b_number = :msisdn
+UNION ALL SELECT 'audit',      COUNT(*) FROM access_audit  WHERE subject_id = :customer;
+
+-- and the lawful intercept record, which is the one an auditor asks for first
+SELECT warrant_reference, scope, executed_by, executed_at, records_provided
+FROM lawful_intercept_log
+WHERE executed_at >= :period_start AND executed_at < :period_end;""",
+})
+
+C.append({
+ "name": "Churn and analytics",
+ "lang": "sql",
+ "body": "Telecom analytics is mostly about churn, and churn is a data problem before it is a model: the label is a customer who left, the features are the behaviour before they left, and the trap is that most of the data is only available for customers who stayed. Start from the definition, because churn means different things to different teams: a voluntary cancellation, a port out to another operator, a non payment that becomes a disconnect, a downgrade that halves revenue. Pick one, define the observation window and the outcome window, and keep them fixed so a model in March is comparable to one in June. Then the features that actually predict: a drop in usage, a support ticket spike, a failed payment, a contract end date approaching, a competitor offer in the area, and the tenure. The output has to be actionable, so a churn score becomes a segment with an offer rather than a number in a dashboard, and the offer's success is measured against a control group, because the customers most likely to churn are also the ones most likely to accept a discount they did not need. Then the reporting the business runs on: revenue by segment, ARPU, net adds, and the reconciliation of all of it to the billing system, since an analytics number that disagrees with finance is a number nobody uses. The mistake people make is training on customers who are still active and calling that a churn model, which learns what a retained customer looks like rather than what a leaving one does.",
+ "code": """-- the label, the window, and the features, defined once and reused
+CREATE TABLE churn_label (
+  customer_id   VARCHAR(32) NOT NULL,
+  observation_start DATE NOT NULL,
+  observation_end   DATE NOT NULL,
+  churned       BOOLEAN NOT NULL,          -- voluntary cancel, port out or disconnect
+  churn_type    VARCHAR(24) NOT NULL,
+  PRIMARY KEY (customer_id, observation_start)
+);
+
+-- features as of the observation window, not as of today
+SELECT c.customer_id,
+       c.tenure_months,
+       c.contract_end_date,
+       u.usage_gb_30d,
+       u.usage_gb_90d,
+       COALESCE(u.usage_gb_30d / NULLIF(u.usage_gb_90d / 3.0, 0), 1) AS usage_trend,
+       COALESCE(t.tickets_30d, 0) AS tickets_30d,
+       COALESCE(p.failed_payments_90d, 0) AS failed_payments_90d,
+       CASE WHEN c.contract_end_date BETWEEN :observation_end AND :observation_end + INTERVAL 60 DAY
+            THEN 1 ELSE 0 END AS contract_ending_soon,
+       l.churned
+FROM customer_snapshot c
+LEFT JOIN usage_rollup u ON u.customer_id = c.customer_id AND u.as_of = :observation_end
+LEFT JOIN ticket_rollup t ON t.customer_id = c.customer_id AND t.as_of = :observation_end
+LEFT JOIN payment_rollup p ON p.customer_id = c.customer_id AND p.as_of = :observation_end
+LEFT JOIN churn_label l
+  ON l.customer_id = c.customer_id AND l.observation_start = :observation_start;
+
+-- the campaign result that needs a control group to mean anything
+SELECT arm,
+       COUNT(*) AS customers,
+       SUM(churned) AS churned,
+       ROUND(100.0 * SUM(churned) / COUNT(*), 2) AS churn_pct
+FROM retention_campaign
+WHERE started_at >= :period_start
+GROUP BY arm;                                  -- treated | control
+
+-- and the number finance will check against the billing system
+SELECT DATE_FORMAT(period_start, '%Y-%m') AS month,
+       SUM(amount_cents) / 100.0 AS revenue,
+       COUNT(DISTINCT service_id) AS services
+FROM invoice_line
+WHERE period_start >= :year_start
+GROUP BY month ORDER BY month;""",
+})
+
+PAGE["concepts"] = C
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Billing a service that was never provisioned",
+  "wrong": "The commercial order completes and billing starts on the activation date in the order, while the provisioning failed silently, so the customer is charged for a service that does not work.",
+  "right": "Billing starts on an activation event from the OSS, with a reconciliation that compares provisioned services against billed services every period.",
+  "why": "The order system knows intent and the network knows reality. Without an event that proves activation, the gap between them is a customer complaint and a refund.",
+ },
+ {
+  "title": "Rating usage at ingestion time",
+  "wrong": "Each usage record is priced the moment it arrives, so a tariff change mid period is applied to the whole period and the bill does not match the published price list.",
+  "right": "Rate against the tariff in force at the usage timestamp, in a batch, with the tariff version recorded on every rated record.",
+  "why": "The price that applies is the one in force when the usage happened. Rating at ingestion makes the answer depend on processing order rather than on the effective date.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What is the difference between OSS and BSS, and where do they meet?",
+  "a": "BSS covers the customer and the money: catalogue, order, billing, care. OSS covers the network and the service: inventory, provisioning, assurance. They meet at the service order, where a commercial product becomes a set of technical actions, and the identifier both sides agree on is the service id rather than the product id."},
+ {"q": "Why is the product versus service distinction so important in telecom?",
+  "a": "Because a product is what the customer buys and is priced, and a service is what delivers it and is assured. Collapsing them merges the catalogue with the inventory, so a pricing change becomes a network change and an outage has no commercial owner. SID draws the line and the Open APIs follow it."},
+ {"q": "How do you reconcile a telecom billing system?",
+  "a": "With independent reconciliations that each compare two sources that should agree: provisioned against billed services, rated against mediated usage, invoice totals against lines, payments against settlement, ledger against billing. Each has a tolerance, an owner and a value at risk, because a count of breaks hides the one that matters."},
+ {"q": "What makes a usage based bill wrong even when the rating logic is correct?",
+  "a": "The timestamp, the duplicate and the late record. Rating must use the tariff in force at the usage time, duplicates from provider retries must be deduplicated on the provider record id, and a record arriving after the period closes needs a defined treatment rather than being dropped. Rounding is the fourth, because a fraction of a unit across millions of records is a reconciliation break."},
+ {"q": "What would you migrate first in a legacy BSS modernisation, and why?",
+  "a": "The catalogue, because it is read heavy, changes often and the business wants to change it without a release. Then order orchestration, where the integration complexity is. Billing last, because it holds the audit trail and needs a parallel run with a line by line comparison before it can be trusted."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "fundamentals", "practical", "practical", "system design"])
