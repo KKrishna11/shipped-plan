@@ -16,151 +16,412 @@ PAGE = {
   'concepts': [
     {
       'name': 'Products, variants, and the catalog model',
-      'body': r"""A Shopify product describes a good or service and can include a title, description, media, options, and other merchandising data. A variant represents one purchasable combination of options such as size or color. Storefronts render variants, not only a generic product. Inventory and a SKU are associated with the sellable variant and its inventory item, so one product can have several separately tracked choices. Collections organize products for navigation and discovery. Model product options deliberately: a product with dozens of near-duplicate records is harder to update than one product with the intended variants. The GraphQL Admin API exposes product data behind granted access scopes, and a public storefront should not receive a merchant Admin token.
+      'body': r"""A product is the container a merchant edits: a title, description, media, options, and merchandising data. A variant is the thing a buyer can actually purchase, one combination of the options, and it owns the price, the SKU, the barcode, the weight and the inventory item. Everything that matters downstream hangs off the variant id, not the product id: a cart line, an inventory level, an order line item. Collections organise products for navigation, and metafields hold the extra data a theme or an app needs without inventing a second database. Model options deliberately rather than duplicating products: five near-identical products for five colours is a catalogue nobody can update, while one product with a colour option is five variants and one edit. The failure to watch for is a page that renders correctly and submits the wrong id: an option selector that displays the chosen size but posts the product id, or the first variant id, gives a cart line with the wrong price or the wrong stock, and the page looks perfect while it happens. Trace the selected variant id from the control to the cart line before trusting any product page.""",
+      'code': r"""# Admin API: a product with its variants, the shape everything else references
+query Product($handle: String!) {
+  productByHandle(handle: $handle) {
+    id                          # gid://shopify/Product/9001
+    title
+    options { name values }     # Size, Colour
+    variants(first: 50) {
+      nodes {
+        id                      # gid://shopify/ProductVariant/41001
+        title                   # "Small / Blue"
+        price
+        sku
+        inventoryItem { id }
+        selectedOptions { name value }
+      }
+    }
+  }
+}
 
-Failure mode and diagnosis: the page shows a product but the selected option has the wrong price or stock. Trace the selected variant ID from the option control to the Storefront API response and inventory state. Check that the theme does not submit a product ID where the cart expects merchandise for a specific variant. Use test fixtures for every option combination and compare SKU, price, availability, and media. If a product edit changes options, verify existing variant references and integrations before updating code. A product title can look correct while the selected variant is wrong. Keep internal merchandising fields separate from buyer-facing copy and request only the fields the storefront needs.
+# Storefront API: the buyer picks options, you resolve them to one variant id
+query VariantByOptions($handle: String!) {
+  product(handle: $handle) {
+    variants(first: 50) {
+      nodes { id title availableForSale price { amount currencyCode } }
+    }
+  }
+}
 
-When a catalog has multiple choices, test the customer path as a sequence: product, selected options, variant, cart line, and checkout. A selector can display the right text but submit the wrong ID, so inspect the cart result rather than judging by the page. Keep product copy, internal SKU, barcode, variant ID, and inventory item distinct. If the merchant edits options, rebuild the fixtures and verify any integration that matches on a handle or SKU. Use structured identifiers for synchronization, and keep the storefront display separate from the source-of-truth record.
-""",
-      'code': r"""Product: Trail Shell
-Options: Size, Color
-Variant A: Small / Blue, SKU TS-S-BLUE
-Variant B: Medium / Blue, SKU TS-M-BLUE
-Test each variant ID, price, selected option, and availability before release.
-""",
-      'lang': 'text',
+# the check that catches the wrong-id bug: the cart line must carry the variant
+# gid://shopify/ProductVariant/41001, never gid://shopify/Product/9001""",
+      'lang': 'graphql',
     },
     {
       'name': 'Themes, Liquid, sections, and templates',
-      'body': r"""A Shopify theme controls storefront layout and presentation. Its files are organized into layouts, templates, sections, snippets, assets, and configuration. Liquid renders theme data into markup. JSON templates and section groups let merchants assemble page layouts through the theme editor, while section schemas and blocks describe configurable content. A section can be reused across a product or collection page, and an app block can expose app content in a supported section without asking a merchant to edit theme code. Theme files should keep business data in Shopify and presentation logic in the theme. Use the Shopify CLI and a development theme to preview a change before publishing it.
+      'body': r"""A theme is a directory of layouts, templates, sections, snippets, assets and configuration. Liquid renders data into markup, and it is deliberately limited: it reads what the platform gives it, it does not run arbitrary code, and it cannot validate a business rule. Sections are the unit merchants edit, and a section carries a schema that describes its settings and blocks, so the theme editor can render a form for it without a developer. JSON templates and section groups let a merchant arrange sections per page type, which is why replacing a template file in a live theme can silently drop a merchant's arrangement. The boundary worth holding is that business data stays in Shopify and presentation stays in the theme: a theme that keeps its own price table or stock counter is a second source of truth that drifts. Work in a development theme, test the empty states (no image, no variants, sold out, a very long title), and publish only after the saved JSON template still renders.""",
+      'code': r"""{% comment %} sections/promo-band.liquid {% endcomment %}
+<div class="promo-band" style="--band-bg: {{ section.settings.background }}">
+  {% for block in section.blocks %}
+    <div class="promo-band__item" {{ block.shopify_attributes }}>
+      <h2>{{ block.settings.heading | escape }}</h2>
+      <p>{{ block.settings.copy }}</p>
+      {% if block.settings.link != blank %}
+        <a href="{{ block.settings.link }}">{{ block.settings.label }}</a>
+      {% endif %}
+    </div>
+  {% endfor %}
+</div>
 
-Failure mode and diagnosis: an edit appears on one product page but breaks another template or removes a merchant's section configuration. Identify whether the affected file is a layout, JSON template, section, snippet, asset, or config. Reproduce the issue on a development theme with representative products and empty or unusual data. Check Liquid conditions and schema defaults, then compare the rendered page at desktop and mobile widths. Before replacing a live theme file, preserve the previous version and test the merchant's saved JSON template. A theme is part of a merchant's operating surface, so do not treat a visual change as harmless until navigation, accessibility, and purchase paths still work.
+{% schema %}
+{
+  "name": "Promo band",
+  "settings": [
+    { "id": "background", "type": "color", "label": "Background", "default": "#f5f1e8" }
+  ],
+  "blocks": [
+    {
+      "type": "promo",
+      "name": "Promo",
+      "settings": [
+        { "id": "heading", "type": "text", "label": "Heading" },
+        { "id": "copy", "type": "richtext", "label": "Copy" },
+        { "id": "link", "type": "url", "label": "Link" },
+        { "id": "label", "type": "text", "label": "Link label" }
+      ]
+    }
+  ],
+  "presets": [{ "name": "Promo band", "blocks": [{ "type": "promo" }] }]
+}
+{% endschema %}
 
-A theme section should make configuration choices explicit and avoid assuming every product has every field. Liquid templates render data but do not validate an operational promise. Check the empty image, long title, unavailable variant, translated label, and mobile layout. Keep interactive controls keyboard accessible and expose the selected option to assistive technology. Preview changes in a development theme, compare the saved JSON template, and publish only after a representative set of templates works. If an app block is unavailable, confirm the section supports app blocks instead of duplicating the app's content directly in the theme.
-""",
-      'code': r"""Theme outline:
-layout/theme.liquid
-templates/product.json
-sections/main-product.liquid
-sections/featured-collection.liquid
-snippets/price.liquid
-assets/product.js
-config/settings_schema.json
-Keep merchant-configurable choices in section schema and test the rendered template with real-shaped sample data.
-""",
-      'lang': 'text',
+{% comment %} templates/index.json - the merchant's arrangement, do not clobber it {% endcomment %}
+{
+  "sections": {
+    "hero": { "type": "promo-band", "settings": { "background": "#0f172a" } },
+    "main": { "type": "main-collection", "settings": {} }
+  },
+  "order": ["hero", "main"]
+}""",
+      'lang': 'liquid',
+    },
+    {
+      'name': 'Performance and theme speed',
+      'body': r"""Theme performance is decided by four things, in this order: the largest image on the page, the scripts that block rendering, the number of apps that inject scripts, and how much Liquid work a page does per request. The hero image is usually the largest contentful paint, so it is sized for the display width rather than the camera width, served in a modern format, and preloaded when it is the first thing on screen. Scripts belong at the end of the body or with defer, and every app that adds a script to content_for_header is a request you did not write and cannot easily remove. Liquid loops matter when a collection section renders two hundred products with two hundred images: paginate, and let the CDN do the resizing with the image_url filter at the widths you actually use. Measure with field data rather than a laptop: the theme inspector and the browser's performance panel on a throttled phone, before and after each change, because a change that feels faster is not a measurement.""",
+      'code': r"""{% comment %} one image, sized per breakpoint, lazy except the hero {% endcomment %}
+{{ product.featured_image
+   | image_url: width: 1200
+   | image_tag:
+       loading: 'eager',
+       fetchpriority: 'high',
+       widths: '400,600,900,1200',
+       sizes: '(min-width: 900px) 50vw, 100vw',
+       alt: product.featured_image.alt | default: product.title }}
+
+{% comment %} everything below the fold loads late {% endcomment %}
+{{ block.settings.image | image_url: width: 600 | image_tag: loading: 'lazy' }}
+
+{% comment %} a collection grid: bound the loop, do not render the whole catalogue {% endcomment %}
+{% paginate collection.products by 24 %}
+  {% for product in collection.products %}
+    {% render 'product-card', product: product %}
+  {% endfor %}
+  {{ paginate | default_pagination }}
+{% endpaginate %}
+
+{% comment %} scripts: deferred, and only the ones this template needs {% endcomment %}
+<script src="{{ 'product.js' | asset_url }}" defer></script>""",
+      'lang': 'liquid',
     },
     {
       'name': 'Storefront API and headless commerce',
-      'body': r"""A headless storefront uses a custom web or mobile front end with Shopify commerce services behind it. The Storefront API supports buyer-facing catalog and cart operations. Customer Account API handles logged-in buyer data with its own authentication model. The Admin API is for merchant-authorized app operations and should stay on a trusted server. A headless architecture gives more control over the presentation layer but also makes the team responsible for routing, caching, localization, accessibility, SEO, cart persistence, and safe checkout handoff. Use the API designed for the caller. A public Storefront token can be used in supported public-client flows; a private token belongs on a server and must not be shipped in browser code.
+      'body': r"""The Storefront API is the buyer-facing GraphQL API, authenticated with a public storefront access token that is safe to ship to a browser because it can only read published products and manage carts. It is the whole surface of a headless storefront: products and collections, search, the cart, customer accounts where enabled, and localisation. The cart is the important part, because the API does not let you take payment: cartCreate and cartLinesAdd return a cart id and a checkoutUrl, and handing the buyer to that URL is how the purchase happens, with Shopify rechecking price, stock and discounts at that moment. Two boundaries keep a headless build safe. The Admin token never appears in a browser, because it can read every order and customer in the store. And a price read from the Storefront API is a display value, not a commitment, so a total you compute yourself is a total that can disagree with the checkout.""",
+      'code': r"""// the public token: published products and carts only, safe in the browser
+const STORE = 'https://your-store.myshopify.com/api/2025-07/graphql.json';
+const TOKEN = process.env.NEXT_PUBLIC_STOREFRONT_TOKEN;
 
-Failure mode and diagnosis: a headless page works for the developer but leaks a private token or shows stale catalog data. Inspect the network panel and built JavaScript for Admin credentials, test with a public client, and compare cached product data with the current storefront response. Keep buyer identity and customer account operations on their documented path. Clear or revalidate cache after a product or availability change where freshness matters. A headless front end does not own checkout pricing, payment, or inventory reservation just because it displays a cart. Trace the final checkout URL and explain which system owns the final amount and order.
-
-Choose the API by caller and trust boundary. The Storefront API serves buyer-facing data; the Customer Account API serves logged-in buyer operations; the Admin API belongs to an installed app with merchant-granted scopes. Keep private tokens on a server and public tokens in the client only where the API documents that use. Test caching against product and market changes, and avoid returning customer data to public pages. For a headless site, the team also owns routing, canonical URLs, search discoverability, accessible forms, cart persistence, and failure states that a standard theme may already provide.
-""",
-      'code': r"""# Query a buyer-facing cart through the Storefront API
-# Keep a private storefront token on a server, never in browser assets.
-POST /api/{version}/graphql.json
-{
-  "query": "mutation CreateCart($input: CartInput) { cartCreate(input: $input) { cart { id checkoutUrl } userErrors { field message } } }",
-  "variables": { "input": { "lines": [{ "merchandiseId": "gid://shopify/ProductVariant/123", "quantity": 1 }] } }
+async function storefront(query, variables) {
+  const res = await fetch(STORE, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Shopify-Storefront-Access-Token': TOKEN },
+    body: JSON.stringify({ query, variables }),
+  });
+  const json = await res.json();
+  if (json.errors) throw new Error(json.errors.map((e) => e.message).join('; '));
+  return json.data;
 }
-""",
-      'lang': 'json',
+
+// add a variant to a cart, and get the URL that completes the purchase
+const data = await storefront(`
+  mutation AddLine($cartId: ID!, $variantId: ID!, $qty: Int!) {
+    cartLinesAdd(cartId: $cartId, lines: [{ merchandiseId: $variantId, quantity: $qty }]) {
+      cart { id totalQuantity cost { totalAmount { amount currencyCode } } }
+      userErrors { field message }
+    }
+  }`, { cartId, variantId: 'gid://shopify/ProductVariant/41001', qty: 1 });
+
+const cart = data.cartLinesAdd.cart;
+// window.location = cart.checkoutUrl  -- Shopify rechecks price and stock here""",
+      'lang': 'javascript',
+    },
+    {
+      'name': 'Hydrogen: a headless storefront on Shopify stack',
+      'body': r"""Hydrogen is Shopify's React framework for headless storefronts, built on Remix and deployed to Oxygen, Shopify's hosting for it. It exists because a headless commerce build otherwise re-solves the same four problems badly: routing and server rendering, a Storefront API client with the right token and cache behaviour, a cart that survives a page load, and a deploy target. Hydrogen ships those as conventions, so a route is a loader that fetches and a component that renders, and the cart is a session you read on the server rather than a cookie you parse by hand. The trade is the same as any headless build and worth stating plainly to a merchant: the theme editor is gone, so every content change is a deploy or a CMS, and the merchant's ability to rearrange a page becomes a feature request. Choose it when the storefront is an application, and stay on a theme when the storefront is a catalogue.""",
+      'code': r"""// app/routes/products.$handle.jsx - a Hydrogen route: loader fetches, component renders
+import { useLoaderData } from '@remix-run/react';
+import { json } from '@shopify/remix-oxygen';
+
+const PRODUCT_QUERY = `#graphql
+  query Product($handle: String!) {
+    product(handle: $handle) {
+      title
+      description
+      variants(first: 20) {
+        nodes { id title availableForSale price { amount currencyCode } }
+      }
+    }
+  }`;
+
+export async function loader({ params, context }) {
+  const { product } = await context.storefront.query(PRODUCT_QUERY, {
+    variables: { handle: params.handle },
+    cache: context.storefront.CacheLong(),   // a product page can be cached
+  });
+  if (!product) throw new Response('Not found', { status: 404 });
+  return json({ product });
+}
+
+export default function Product() {
+  const { product } = useLoaderData();
+  return (
+    <main>
+      <h1>{product.title}</h1>
+      <ul>
+        {product.variants.nodes.map((v) => (
+          <li key={v.id}>
+            {v.title} - {v.price.amount} {v.price.currencyCode}
+            {v.availableForSale ? '' : ' (sold out)'}
+          </li>
+        ))}
+      </ul>
+    </main>
+  );
+}""",
+      'lang': 'js',
     },
     {
       'name': 'Carts, checkout, and purchase boundaries',
-      'body': r"""A cart represents merchandise a buyer intends to purchase and an estimated cost during a session. It can include lines, buyer identity, delivery choices, attributes, and a checkout URL. The total can change before checkout as shipping, discounts, taxes, address, and availability are considered. Use Shopify Checkout to complete the supported purchase flow, and use the URL returned by the cart when the buyer is ready. Do not represent an estimated cart as a paid order or a confirmed inventory hold. Shopify Help describes inventory checks during checkout and says stock is held only when the customer submits payment information; a failed payment releases the hold.
+      'body': r"""A cart is a record of intent, not a reservation and not an order. The cart id lives in a cookie, the lines reference variant ids, and the total on the cart is a display value that Shopify recalculates when the buyer reaches checkout. That single fact explains most cart bugs: a discount applied in the theme, a price cached in local storage, a stock check done once when the line was added, and a total computed by the storefront that disagrees with what the buyer is charged. The boundary to design around is the handoff: cartCreate or cartLinesAdd returns a checkoutUrl, and the buyer leaves your storefront at that URL. On a theme, the platform renders that flow and your job is the cart drawer. On a headless build, your job is everything up to the handoff. Checkout itself is editable only through Checkout UI extensions, which need a Plus plan, so a request to add a step or change the markup on a standard plan is a request the platform will not meet.""",
+      'code': r"""// create a cart, then keep its id: it is the only handle the buyer has
+const created = await storefront(`
+  mutation CartCreate($lines: [CartLineInput!]) {
+    cartCreate(input: { lines: $lines }) {
+      cart { id checkoutUrl totalQuantity }
+      userErrors { field message }
+    }
+  }`, { lines: [{ merchandiseId: variantId, quantity: 1 }] });
 
-Failure mode and diagnosis: a custom cart says an item is available but checkout rejects it or shows a different total. The stock or delivery context changed, or the cart estimate was treated as final. Reconcile the cart lines and buyer identity, send the shopper to checkout, and present errors from the authoritative response. Avoid promising a reserve time unless a separate supported contract confirms it. Test payment failure, out-of-stock variants, changed shipping details, and invalid discount codes. Keep card entry and payment processing inside supported checkout surfaces. A front-end calculation is not proof of the amount Shopify will charge.
+const cartId = created.cartCreate.cart.id;
+// httpOnly cookie, same site lax: the cart id is not a credential, but it is the cart
+// Set-Cookie: cart=<id>; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=1209600
 
-Checkout customizations have their own extension and plan constraints. A Checkout UI extension can add supported UI at documented targets; Shopify Functions add server-side logic at supported decision points. Some checkout targets are limited by plan, and the available targets change over time. Check current documentation for the merchant's plan and target before designing a feature around it.
+// read the cart back on every page load, so a stale total is impossible
+const current = await storefront(`
+  query Cart($id: ID!) {
+    cart(id: $id) {
+      totalQuantity
+      cost { subtotalAmount { amount } totalAmount { amount } }
+      lines(first: 50) {
+        nodes { quantity merchandise { ... on ProductVariant { id title price { amount } } } }
+      }
+    }
+  }`, { id: cartId });
 
-A cart can estimate cost and carry buyer context, but final checkout may recompute availability and amount. Show a useful message when the cart changes, when shipping cannot be calculated, or when a variant becomes unavailable. The platform-hosted checkout is the boundary for sensitive payment entry unless a supported payment integration explicitly applies. Do not create a fake order from a cart response. Wait for the authoritative order result or event, and make customer-facing confirmation depend on that result. Test retry and refresh behavior so a double click does not create duplicate lines or a misleading success state.
-""",
-      'code': r"""Checkout handoff:
-1. Add the selected variant ID to the cart.
-2. Read back cart lines and estimated cost.
-3. Show that the total is an estimate until checkout.
-4. Direct the buyer to checkout URL from the cart.
-5. Let Shopify Checkout validate availability and payment.
-6. Handle an order event only after verifying the resulting event.
-""",
-      'lang': 'text',
+// the only honest handoff: let Shopify price it and take the payment
+// res.redirect(303, current.cart.checkoutUrl)""",
+      'lang': 'javascript',
     },
     {
       'name': 'GraphQL Admin API and access scopes',
-      'body': r"""The GraphQL Admin API is the primary API for most new Shopify apps that read or change merchant data such as products, orders, customers, inventory, and metafields. A request is authenticated as an app with an access token and scopes granted by a merchant. Use the smallest set of scopes required by shipped features. Query only needed fields, paginate connections, and inspect GraphQL errors and user errors separately from HTTP status. The REST Admin API is marked legacy in current Shopify developer docs. Storefront and Customer Account APIs serve different buyer-facing use cases and do not replace Admin permissions.
+      'body': r"""The Admin API is for merchant data: products, orders, customers, inventory, fulfilments, metafields. It is GraphQL, it is versioned quarterly, and every call is authorised by the scopes the app was granted at install, so a query for orders fails with an access error rather than returning nothing when the scope is missing. Two habits make it usable at scale. Paginate with cursors, because page numbers do not exist and a first: 250 without a following request silently truncates. And watch the cost: the response carries a calculated cost and a throttle status, so a loop that ignores it will be throttled rather than stopped, and the fix is to read the throttle status and wait rather than to retry blindly. For a large export, do not paginate at all: start a bulk operation, let Shopify write a JSONL file, and download it when the webhook says it is ready.""",
+      'code': r"""# Admin API: a versioned endpoint, authorised by the app's granted scopes
+# POST https://your-store.myshopify.com/admin/api/2025-07/graphql.json
+# X-Shopify-Access-Token: shpat_4f9c2a7e1b8d            <- server side only, never in a browser
 
-Failure mode and diagnosis: a GraphQL request returns HTTP 200 but the intended mutation did not happen. Inspect the `errors` and mutation `userErrors`, check the input IDs and scope, and read the object back before advancing an integration checkpoint. A field can be unavailable for the selected API version, a permission can be missing, or the merchant can have changed the app's scopes. Keep the API version pinned in app configuration, review Shopify's current version schedule, and test migrations in a development store. Do not use an Admin token in theme JavaScript. Redact tokens and protected customer data from logs. For every write, define whether it can be retried safely and whether the mutation is idempotent.
-
-Use GraphQL Admin API queries and mutations that are scoped to the feature, request only needed fields, and paginate large connections. A response may contain top-level GraphQL errors or mutation user errors even when the HTTP request succeeded. Check both before changing a sync checkpoint. Pin the API version in app configuration, read current changelog notes before upgrading, and keep a test store for version migration. Use stable Shopify IDs instead of matching only on a product title. If a write can be retried, understand whether it is idempotent or store a request key and verify the resulting object before replaying it.
-""",
-      'code': r"""# Server-side GraphQL Admin API request sketch
-POST $SHOPIFY_ADMIN_GRAPHQL_ENDPOINT
-Authorization: Bearer $SHOPIFY_ADMIN_ACCESS_TOKEN
-
-query ProductsForSync($first: Int!, $after: String) {
-  products(first: $first, after: $after) {
-    nodes { id title handle }
+query Products($cursor: String) {
+  products(first: 100, after: $cursor) {
     pageInfo { hasNextPage endCursor }
+    nodes { id title updatedAt variants(first: 5) { nodes { id sku } } }
   }
+  shop { name }
 }
-# Keep token values in a secret store and request only required scopes.
-""",
-      'lang': 'text',
+
+# every response reports what the query cost and how much budget is left
+# "extensions": { "cost": { "requestedQueryCost": 42,
+#   "throttleStatus": { "maximumAvailable": 1000, "currentlyAvailable": 812 } } }
+
+# a large export: do not paginate, run a bulk operation
+# POST /admin/api/2025-07/graphql.json
+{
+  "query": "mutation { bulkOperationRunQuery(query: \"{ products { edges { node { id title updatedAt } } } }\") { bulkOperation { id status } userErrors { field message } } }"
+}
+# then poll the operation, or wait for the bulk_operations/finish webhook,
+# and download the JSONL url it returns""",
+      'lang': 'graphql',
+    },
+    {
+      'name': 'App authentication and OAuth',
+      'body': r"""An app has two ways in and they are easy to mix up. A public app installed by many merchants uses OAuth: you redirect the merchant to the authorize URL with your client id, the scopes you need, a redirect uri and a state value, the merchant approves, and Shopify sends them back to your callback with a code and an hmac. You verify the hmac against your app secret, check the state you issued, and exchange the code for an access token for that shop. Store the token per shop, because it is the only thing that authorises your calls, and treat the shop parameter as untrusted input. An embedded app, one that runs inside the Shopify admin, uses a session token from App Bridge instead: the token is a short-lived JWT signed by Shopify, and it replaces cookies, which browsers block inside an iframe. In both cases, scopes are granted rather than assumed, so read the granted scopes after install and handle the merchant who uninstalls, which invalidates the token.""",
+      'code': r"""import crypto from 'node:crypto';
+import express from 'express';
+
+const app = express();
+const APP_URL = 'https://app.example.com';
+
+// the hmac on the callback query: sorted params, no hmac, hex digest
+function validHmac(query, secret) {
+  const { hmac, signature, ...rest } = query;
+  const message = Object.keys(rest).sort()
+    .map((k) => `${k}=${Array.isArray(rest[k]) ? rest[k].join(',') : rest[k]}`).join('&');
+  const digest = crypto.createHmac('sha256', secret).update(message).digest('hex');
+  return hmac?.length === digest.length &&
+    crypto.timingSafeEqual(Buffer.from(digest), Buffer.from(String(hmac)));
+}
+
+// 1. the install: send the merchant to the authorize URL
+app.get('/auth', (req, res) => {
+  const shop = String(req.query.shop);          // untrusted until the callback proves it
+  const state = crypto.randomBytes(16).toString('hex');   // store against the session
+  const authorize = `https://${shop}/admin/oauth/authorize?` + new URLSearchParams({
+    client_id: process.env.SHOPIFY_API_KEY,
+    scope: 'read_products,write_orders',
+    redirect_uri: `${APP_URL}/auth/callback`,
+    state,
+  });
+  res.redirect(authorize);
+});
+
+// 2. the callback: verify the hmac and the state before trusting anything
+// 3. exchange the code for a token that belongs to this shop
+app.get('/auth/callback', async (req, res) => {
+  if (!validHmac(req.query, process.env.SHOPIFY_API_SECRET)) {
+    return res.status(401).send('bad hmac');
+  }
+  if (req.query.state !== req.session?.oauthState) {
+    return res.status(401).send('bad state');
+  }
+
+  const shop = String(req.query.shop);
+  const tokenRes = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_id: process.env.SHOPIFY_API_KEY,
+      client_secret: process.env.SHOPIFY_API_SECRET,
+      code: req.query.code,
+    }),
+  });
+  const { access_token, scope } = await tokenRes.json();
+  await saveInstall({ shop, accessToken: access_token, scopes: scope.split(',') });
+  res.redirect(`https://${shop}/admin/apps/${process.env.SHOPIFY_API_KEY}`);
+});""",
+      'lang': 'javascript',
     },
     {
       'name': 'Webhooks, HMAC verification, and duplicate delivery',
-      'body': r"""Shopify webhooks notify an app about events such as orders or inventory changes, which can be more efficient than repeatedly polling an API. Subscriptions can be declared in the app configuration or through the Admin API. A delivery includes headers and a payload. Verify the webhook HMAC against the raw request body before trusting its contents, and use the webhook ID to detect duplicate deliveries. Store only the fields needed for the downstream task. Persist an event or queue it quickly, then process it with an idempotent worker. A webhook is a signal to read or update state, not automatically a complete event-sourced history of every business fact.
+      'body': r"""A webhook is how Shopify tells you something changed, and it is delivered at least once rather than exactly once: the same order can arrive twice, out of order, and again after a retry. Three rules follow. Verify the HMAC over the raw request body before parsing anything, because the body you validate has to be the body you act on, and a JSON re-serialisation changes the bytes. Deduplicate on the X-Shopify-Webhook-Id header, which is stable across retries of the same event, and store the id before doing the work so a crash does not lose the guard. Respond quickly and do the work after, because a slow handler gets retried and the retries multiply the load that made it slow. The other habit that prevents most webhook bugs is to treat the payload as a notification rather than as data: fetch the resource by id when you process it, so a later update that arrived first does not leave you with a stale row.""",
+      'code': r"""import crypto from 'node:crypto';
+import express from 'express';
 
-Failure mode and diagnosis: a downstream order is processed twice or the webhook endpoint accepts unverified data. Confirm signature validation uses the exact raw body and the app's secret, record the event ID, and make duplicate handling explicit. Compare the delivery with an Admin API read when the payload lacks a field the business action needs. Track retry or failed-delivery logs in the app, alert on a growing backlog, and provide a replay path that does not double-ship or double-credit. Never rely on IP allowlists or a plausible shop domain as a substitute for HMAC verification. Avoid long-running work in the request handler; acknowledge only after durable acceptance according to the endpoint's contract.
+const app = express();
 
-Webhook handlers should be fast and durable. Verify the signature on raw bytes before parsing; reject invalid signatures without returning details that help an attacker. Use the webhook ID to prevent duplicate work, and make downstream actions safe to retry. Queue an event before acknowledging it according to the documented contract. Store a minimal event record and avoid full customer payloads in application logs. Monitor queue age and repeated processing failures, and provide an operator path to replay or dead-letter a stuck event. A webhook topic is a trigger to reconcile state, not an exactly-once database transaction.
-""",
-      'code': r"""Webhook handler outline:
-1. Read raw request bytes.
-2. Verify X-Shopify-Hmac-Sha256 using the app secret.
-3. Reject invalid signatures.
-4. Check X-Shopify-Webhook-Id against the idempotency store.
-5. Persist accepted event metadata and enqueue work.
-6. Return the documented acknowledgment; process safely in a worker.
-""",
-      'lang': 'text',
+// raw body: the HMAC is over the exact bytes Shopify sent
+app.post('/webhooks/orders', express.raw({ type: 'application/json' }), async (req, res) => {
+  const hmac = req.get('X-Shopify-Hmac-Sha256') ?? '';
+  const digest = crypto.createHmac('sha256', process.env.SHOPIFY_API_SECRET)
+    .update(req.body)                       // a Buffer, not a parsed object
+    .digest('base64');
+
+  const ok = hmac.length === digest.length &&
+    crypto.timingSafeEqual(Buffer.from(hmac), Buffer.from(digest));
+  if (!ok) return res.status(401).send('bad hmac');
+
+  const id = req.get('X-Shopify-Webhook-Id');
+  if (await seen(id)) return res.status(200).send('duplicate');   // retry of the same event
+  await remember(id);
+
+  res.status(200).send('ok');               // answer before doing the work
+  const { id: orderId } = JSON.parse(req.body.toString('utf8'));
+  await queue.add('order-sync', { orderId });   // fetch the order yourself when it runs
+});
+
+// the retry that proves the rule: the same order twice, one row in your system
+// X-Shopify-Webhook-Id: 8f2c1a9b-4e5d-4c3b-9a80-1d2e3f4a5b6c (same id on both attempts)""",
+      'lang': 'javascript',
     },
     {
       'name': 'Inventory, locations, and stock states',
-      'body': r"""Shopify inventory is associated with inventory items and locations, not only a product title. A location represents where stock can be stored or fulfilled. Inventory APIs expose states such as available and incoming, with other states used for stock already committed, damaged, or otherwise unavailable. The exact quantities, scopes, and mutations depend on the current API version and inventory model. A merchant can adjust a count, move stock, or manage several locations. A customer-facing storefront needs a clear availability rule, while an operations app needs to preserve location and state information. Do not sum every number that appears in an inventory response and call it available to sell.
+      'body': r"""Inventory is not a number on a variant. Each variant has an inventory item, and that item has a level at each location, so a store with three warehouses has three levels and one aggregate. The states that matter are available, which is what a buyer can add, on hand, which is what is physically there, committed, which is in an unfulfilled order, and incoming, which is on a purchase order. The distinction that causes overselling is between a cart and a commitment: a cart does not reserve stock, so two buyers can add the last unit and only one checkout succeeds, which is the correct behaviour and surprises everyone who expected the cart to hold it. Adjust levels with a reason code so the audit trail says why, and never write a level from a spreadsheet without reading the current one first, because a blind write overwrites a sale that happened while the file was open.""",
+      'code': r"""# the levels for one variant, per location, before you change anything
+query Levels($id: ID!) {
+  inventoryItem(id: $id) {
+    id
+    tracked
+    inventoryLevels(first: 10) {
+      nodes {
+        id
+        location { id name }
+        quantities(names: ["available", "on_hand", "committed", "incoming"]) { name quantity }
+      }
+    }
+  }
+}
 
-Failure mode and diagnosis: a storefront says stock is available at the wrong location or an app's total differs from the merchant's count. Trace the variant to its inventory item, inspect the location assignment and quantity state, then compare the action with the merchant's fulfillment settings. Keep the reason, source, and location with adjustments. Test transfers and reservations with a small fixture before writing inventory across multiple locations. When the API version changes, review any new or deprecated inventory representation rather than copying old REST examples. A stock count is an operational reconciliation, not a purchase order. Expose freshness so users can distinguish a recent count from a delayed sync.
+# adjust by delta with a reason, so the history explains itself
+mutation Adjust($input: InventoryAdjustQuantitiesInput!) {
+  inventoryAdjustQuantities(input: $input) {
+    inventoryAdjustmentGroup { reason changes { name delta } }
+    userErrors { field message }
+  }
+}
+# variables:
+# { "input": { "name": "available", "reason": "correction",
+#     "changes": [{ "delta": -2, "inventoryItemId": "gid://shopify/InventoryItem/77001",
+#                   "locationId": "gid://shopify/Location/55001" }] } }
 
-Inventory availability depends on the location, the variant, the quantity state, and the checkout moment. Distinguish incoming from available stock and include the timestamp of a sync when an external warehouse is involved. A product page may need a conservative availability message if the latest inventory event is delayed. Before an adjustment, preserve the reason, location, and source event. Test two locations, a transfer in progress, and an order that consumes a quantity. A single summed number can conceal a local stockout or an item that is already committed elsewhere.
-""",
-      'code': r"""Inventory review questions:
-- Which variant and inventory item does this line reference?
-- Which locations can fulfill it?
-- Which quantity state represents sellable stock here?
-- Is the value stale or reserved by an active checkout?
-- What action changes the count, and how is it audited?
-""",
-      'lang': 'text',
+# what the storefront should ask: can this variant be bought right now
+query Buyable($id: ID!) {
+  productVariant(id: $id) { availableForSale quantityAvailable }
+}""",
+      'lang': 'graphql',
     },
     {
       'name': 'Orders, fulfillment, and app extensions',
-      'body': r"""An order records a purchase, while fulfillment orders represent work expected to be fulfilled from a location or service. One order can have more than one fulfillment order, delivery method, or location. Shopify creates fulfillment orders as part of order processing; apps should use the supported actions and access scopes rather than manually inventing a fulfillment state. Order management apps may need protected customer data approval. Checkout UI extensions and Shopify Functions add behavior at supported points, but their availability depends on extension target, feature status, and merchant plan. Theme app blocks add content in theme sections without requiring a merchant to edit theme files.
+      'body': r"""An order is not a single shippable thing. When it is created, Shopify splits it into fulfillment orders, one per location that has something to send, and each one is fulfilled, partially fulfilled, put on hold, or cancelled on its own. That is why a fulfilment integration that assumes one tracking number per order breaks on the first multi-location order, and why the correct question is which fulfillment order is open. Refunds, returns and exchanges hang off the order too, and an app that writes its own order status alongside Shopify's creates the classic drift where the storefront says delivered and the admin says unfulfilled. The extension points are worth knowing because they decide what an app can build: admin action and admin block extensions put UI inside the admin, checkout UI extensions change the checkout on Plus, and theme app extensions add blocks a merchant can place in the theme editor without editing Liquid.""",
+      'code': r"""# the order, and the units of work inside it
+query Order($id: ID!) {
+  order(id: $id) {
+    name
+    displayFulfillmentStatus          # UNFULFILLED, PARTIALLY_FULFILLED, FULFILLED
+    fulfillmentOrders(first: 10) {
+      nodes {
+        id
+        status                        # OPEN, IN_PROGRESS, CLOSED, CANCELLED
+        assignedLocation { name }
+        lineItems(first: 50) {
+          nodes { remainingQuantity lineItem { id name sku } }
+        }
+      }
+    }
+  }
+}
 
-Failure mode and diagnosis: a fulfillment app assumes one order equals one package and marks every line shipped after receiving one carrier update. Inspect all fulfillment orders, line items, assigned locations, and supported actions. Match an event to the correct fulfillment order and make partial fulfillment explicit. If an extension is missing from a merchant's checkout editor, confirm the extension target, app installation, current plan, API version, and current platform support before rewriting the feature. Keep app configuration and scopes in source control, but never commit secrets. Test a multi-location order and a partial shipment in a development store. Let the platform's order state remain authoritative and reconcile external carrier status as a separate signal.
-
-Order management has multiple state machines: order payment and fulfillment work are related but not identical. A fulfillment order represents work for a location or service and an order can have more than one. Inspect supported actions and line quantities before marking anything fulfilled. When checkout extensions or Shopify Functions are used, confirm target availability, merchant plan, access scopes, and feature state from current docs. Keep extension logic small and test what the buyer sees on the relevant checkout step. Do not assume a tutorial from a previous API version still works unchanged.
-""",
-      'code': r"""Order handling sketch:
-Order -> fulfillment orders by assigned location -> fulfillment line items -> carrier update
-For each fulfillment order, inspect supported actions and remaining quantities.
-Do not mark unrelated locations or unshipped lines complete.
-""",
-      'lang': 'text',
+# fulfil one fulfillment order, with tracking, and only the units it owns
+mutation Fulfil($fulfillment: FulfillmentInput!) {
+  fulfillmentCreateV2(fulfillment: $fulfillment) {
+    fulfillment { id status trackingInfo { number url } }
+    userErrors { field message }
+  }
+}
+# variables: { "fulfillment": {
+#   "lineItemsByFulfillmentOrder": [{ "fulfillmentOrderId": "gid://shopify/FulfillmentOrder/1" }],
+#   "trackingInfo": { "number": "1Z999", "url": "https://carrier.example/1Z999" },
+#   "notifyCustomer": true } }""",
+      'lang': 'graphql',
     },
-  ],
+ ],
   'worked': [
     {
       'title': 'A product page shows the wrong variant after selection',
