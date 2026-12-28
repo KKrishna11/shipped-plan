@@ -32,3 +32,6 @@ KINDS["model-selection-and-inference-optimization"] = ["system design", "system 
 
 KINDS["supervised-and-unsupervised-learning"] = ["fundamentals", "fundamentals", "debugging", "fundamentals", "system design",
                                                      "debugging", "fundamentals", "fundamentals", "debugging", "system design"]
+
+KINDS["regression-classification-and-clustering"] = ["fundamentals", "fundamentals", "fundamentals", "debugging", "fundamentals",
+                                                        "system design", "debugging", "debugging", "system design", "debugging"]
