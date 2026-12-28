@@ -669,46 +669,21 @@ INTERVIEW_KINDS = [
  "system design", "debugging", "practical", "practical", "system design",
 ]
 
-DIAGRAMS = {"concept": {
- "A script that runs on Google's servers, not yours": {
-  "svg": chain([
-   {"t": "Editor or trigger", "s": "you press Run, or Google fires a trigger", "f": "fails here: a simple trigger runs as the editor, who has no scopes for the call you added"},
-   {"t": "Authorisation check", "s": "the scopes in the manifest are compared with the grants", "f": "fails here: Authorization is required, and only for the accounts that never granted it"},
-   {"t": "Sandbox start", "s": "a fresh execution with no memory of the last one", "f": "fails here: code that assumed a cached global re-fetches everything on every run"},
-   {"t": "Your function", "s": "reads Sheets, calls services, writes results", "f": "fails here: per cell calls turn a 4 second job into a 15 minute one"},
-   {"t": "Quota accounting", "s": "runtime, UrlFetch calls and emails are charged as they happen", "f": "fails here: the daily UrlFetch allowance runs out mid morning and every call fails"},
-   {"t": "Six minute kill", "s": "the runtime stops the execution and nothing after that line runs", "f": "fails here: the write never happens, and the old values stay in the sheet looking correct"},
-  ]),
-  "caption": "One execution from Run to kill, and the failure each stage produces.",
-  "steps": steps(
-   ("Editor or trigger", "starts an execution, either by hand or from a schedule, edit or form submit", "a function name and an event object", "a simple trigger runs as the person who edited, so any service call it makes fails for everyone but the author"),
-   ("Authorisation check", "compares the scopes the code needs with the grants the account has given", "an authorised execution, or a consent prompt", "the message says Authorization is required and names nothing useful: check Session.getActiveUser against getEffectiveUser"),
-   ("Sandbox start", "creates a fresh global scope with no state from previous runs", "an empty runtime holding only your code", "anything cached in a global variable is gone, so a script that fetched once per session refetches on every trigger fire"),
-   ("Your function", "does the work against Sheets, Gmail, Drive or an external API", "return values and writes", "a getRange inside a loop is one network round trip per row, which is how a correct script exceeds the time limit on real data"),
-   ("Quota accounting", "charges runtime, UrlFetch calls, emails and trigger minutes against the account's daily allowance", "a count that resets at midnight Pacific", "the failure is a quota exception with no warning: budget the calls per run and log the count before it runs out"),
-   ("Six minute kill", "terminates the execution wherever it is", "nothing: the run is over", "a job that writes only at the end leaves the sheet with yesterday's numbers, which read as correct until someone checks"),
-  ),
+DIAGRAMS = {
+ "concept": {
+  "A script that runs on Google's servers, not yours": {
+   "svg": chain([{'t': 'Editor or trigger', 's': 'you press Run, or Google fires a trigger', 'f': 'fails here: a simple trigger runs as the editor, who has no scopes for the call you added'}, {'t': 'Authorisation check', 's': 'the scopes in the manifest are compared with the grants', 'f': 'fails here: Authorization is required, and only for the accounts that never granted it'}, {'t': 'Sandbox start', 's': 'a fresh execution with no memory of the last one', 'f': 'fails here: code that assumed a cached global re-fetches everything on every run'}, {'t': 'Your function', 's': 'reads Sheets, calls services, writes results', 'f': 'fails here: per cell calls turn a 4 second job into a 15 minute one'}, {'t': 'Quota accounting', 's': 'runtime, UrlFetch calls and emails are charged as they happen', 'f': 'fails here: the daily UrlFetch allowance runs out mid morning and every call fails'}, {'t': 'Six minute kill', 's': 'the runtime stops the execution and nothing after that line runs', 'f': 'fails here: the write never happens, and the old values stay in the sheet looking correct'}]),
+   "caption": 'One execution from Run to kill, and the failure each stage produces.',
+   "steps": steps(('Editor or trigger', 'starts an execution, either by hand or from a schedule, edit or form submit', 'a function name and an event object', 'a simple trigger runs as the person who edited, so any service call it makes fails for everyone but the author'), ('Authorisation check', 'compares the scopes the code needs with the grants the account has given', 'an authorised execution, or a consent prompt', 'the message says Authorization is required and names nothing useful: check Session.getActiveUser against getEffectiveUser'), ('Sandbox start', 'creates a fresh global scope with no state from previous runs', 'an empty runtime holding only your code', 'anything cached in a global variable is gone, so a script that fetched once per session refetches on every trigger fire'), ('Your function', 'does the work against Sheets, Gmail, Drive or an external API', 'return values and writes', 'a getRange inside a loop is one network round trip per row, which is how a correct script exceeds the time limit on real data'), ('Quota accounting', "charges runtime, UrlFetch calls, emails and trigger minutes against the account's daily allowance", 'a count that resets at midnight Pacific', 'the failure is a quota exception with no warning: budget the calls per run and log the count before it runs out'), ('Six minute kill', 'terminates the execution wherever it is', 'nothing: the run is over', "a job that writes only at the end leaves the sheet with yesterday's numbers, which read as correct until someone checks")),
+  },
+  'Time limits, quotas, and finishing the work in chunks': {
+   "svg": chain([{'t': 'Work list', 's': 'the rows, files or clients that still need processing', 'f': 'fails here: the list is rebuilt from a filter each run, so processed rows come back'}, {'t': 'Cursor in properties', 's': 'the last position, written before the next chunk starts', 'f': 'fails here: the cursor is written after the work, so a kill repeats a chunk'}, {'t': 'Chunk of work', 's': 'as much as fits in a four to five minute budget', 'f': 'fails here: a chunk sized by row count instead of by time overruns on slow days'}, {'t': 'Time check', 's': 'stop at the budget, not at the six minute wall', 'f': 'fails here: no check means the kill lands mid write'}, {'t': 'Trigger continues', 's': 'a time-driven trigger starts the next chunk', 'f': 'fails here: the trigger fires every minute and overlaps the previous run'}, {'t': 'Done and reset', 's': 'the cursor clears and a completion time is recorded', 'f': 'fails here: nothing records completion, so a finished job looks identical to a stalled one'}]),
+   "caption": 'How a job bigger than six minutes gets finished, and where each step leaks work.',
+   "steps": steps(('Work list', 'defines exactly what remains, in a stable order', 'an ordered set of items the cursor indexes into', 'a list rebuilt by filtering a status column re-includes rows that were half processed, so the same row is worked twice'), ('Cursor', 'records the position so the next run starts where this one stopped', 'a property value read at the start of the next execution', 'writing the cursor after the work means a kill loses the whole chunk and the next run redoes it'), ('Chunk', 'processes a slice small enough to finish inside the budget', 'writes, and an updated in memory position', 'a fixed row count that takes 20 seconds on Monday and 7 minutes on the first of the month is how the budget gets missed'), ('Time check', 'compares elapsed time against a budget below the hard limit', 'a decision to stop cleanly', 'without it the kill arrives mid write and leaves a partially applied chunk with no record of where it stopped'), ('Trigger', 'restarts the work on a schedule until the cursor completes', 'a new execution with the stored cursor', 'a five minute trigger with a five minute chunk overlaps itself: use a lock, or a longer interval than the worst case chunk'), ('Done', 'clears the cursor and records a completion timestamp', 'a value a human or an alert can read', 'no completion record means a stalled job and a finished job look the same in the sheet, which is how a week passes unnoticed')),
+  },
  },
- "Time limits, quotas, and finishing the work in chunks": {
-  "svg": chain([
-   {"t": "Work list", "s": "the rows, files or clients that still need processing", "f": "fails here: the list is rebuilt from a filter each run, so processed rows come back"},
-   {"t": "Cursor in properties", "s": "the last position, written before the next chunk starts", "f": "fails here: the cursor is written after the work, so a kill repeats a chunk"},
-   {"t": "Chunk of work", "s": "as much as fits in a four to five minute budget", "f": "fails here: a chunk sized by row count instead of by time overruns on slow days"},
-   {"t": "Time check", "s": "stop at the budget, not at the six minute wall", "f": "fails here: no check means the kill lands mid write"},
-   {"t": "Trigger continues", "s": "a time-driven trigger starts the next chunk", "f": "fails here: the trigger fires every minute and overlaps the previous run"},
-   {"t": "Done and reset", "s": "the cursor clears and a completion time is recorded", "f": "fails here: nothing records completion, so a finished job looks identical to a stalled one"},
-  ]),
-  "caption": "How a job bigger than six minutes gets finished, and where each step leaks work.",
-  "steps": steps(
-   ("Work list", "defines exactly what remains, in a stable order", "an ordered set of items the cursor indexes into", "a list rebuilt by filtering a status column re-includes rows that were half processed, so the same row is worked twice"),
-   ("Cursor", "records the position so the next run starts where this one stopped", "a property value read at the start of the next execution", "writing the cursor after the work means a kill loses the whole chunk and the next run redoes it"),
-   ("Chunk", "processes a slice small enough to finish inside the budget", "writes, and an updated in memory position", "a fixed row count that takes 20 seconds on Monday and 7 minutes on the first of the month is how the budget gets missed"),
-   ("Time check", "compares elapsed time against a budget below the hard limit", "a decision to stop cleanly", "without it the kill arrives mid write and leaves a partially applied chunk with no record of where it stopped"),
-   ("Trigger", "restarts the work on a schedule until the cursor completes", "a new execution with the stored cursor", "a five minute trigger with a five minute chunk overlaps itself: use a lock, or a longer interval than the worst case chunk"),
-   ("Done", "clears the cursor and records a completion timestamp", "a value a human or an alert can read", "no completion record means a stalled job and a finished job look the same in the sheet, which is how a week passes unnoticed"),
-  ),
- },
-}}
+ "company": {},
+}
 
 VIDEOS = {
  "A script that runs on Google's servers, not yours": {
