@@ -87,3 +87,12 @@ s("regression-classification-and-clustering",
   "Choose the metric from the cost of errors, calibrate before you threshold, and encode categoricals inside the fold. AUC does not notice a wrong probability.",
   "A churn probability calibrated so a 0.31 threshold means a 31 percent chance, with the threshold chosen from campaign capacity.",
   "The failures are reading coefficients as causes, target encoding before the split, optimising RMSE when the business needs MAE, and reporting AUC when the decision needs a probability.")
+
+s("neural-networks-and-backpropagation",
+  "A layer as matrix multiplication, activations and why non-linearity matters, loss functions, the backward pass and the chain rule, optimisers and learning rate, initialisation, vanishing gradients, batch size, and diagnosing a network that will not train.",
+  "Backprop is the chain rule applied backwards, and every framework is a wrapper around it. Learn it once and the debugging becomes systematic.",
+  [("PyTorch autograd", "https://pytorch.org/docs/stable/notes/autograd.html"),
+   ("CS231n backprop notes", "https://cs231n.github.io/optimization-2/")],
+  "Gradients accumulate, softmax belongs inside the loss, and a network that cannot overfit ten examples has a pipeline bug rather than an architecture problem.",
+  "A two-layer network written in numpy with a hand-derived backward pass, gradient-checked against autograd.",
+  "The failures are forgetting zero_grad, softmax before cross-entropy, judging by training loss, and tuning architecture before checking the data pipeline.")
