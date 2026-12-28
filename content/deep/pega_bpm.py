@@ -1,0 +1,784 @@
+from diagrams import chain, steps
+
+PAGE = {
+  'title': 'Pega BPM',
+  'standfirst': 'Pega Platform is a low-code application platform built on case management and rules. Learn how cases move, how rules resolve, how data pages feed a screen, and what actually breaks in a large Pega estate.',
+  'what': {
+    'plain': 'Pega Platform is an enterprise application platform where you build by composing rules rather than by writing files. A case type describes a piece of work: a claim, a dispute, a loan application. Stages and steps describe how that work moves, with processes and assignments behind each step. Everything else is a rule: a data page that loads customer details, a decision table that chooses a routing queue, a section or a view that renders the screen, an access role that decides who may approve. Rules live in rulesets, rulesets belong to applications, and an application version decides which rules a user actually sees at run time.',
+    'picture': 'A customer disputes a card charge. The case enters the Dispute case type at the Intake stage. An assignment asks an agent to confirm the merchant details; a data page fetches the transaction from the card processor. A decision table picks the queue by amount and reason. An SLA gives the agent two days. When the agent submits, the case moves to Investigation, a different work queue, and a different access role becomes relevant. Every one of those pieces is a separate rule, and the case is the only place they are visible together.',
+    'aside': 'Pega is unusual among low-code platforms in that the rules are inspectable and inheritable. That is its strength on a large programme and its main source of confusion: a rule you are reading may not be the rule that runs.',
+  },
+  'why': {
+    'problem': 'Large organisations have processes that change monthly, are audited, and involve five departments with different permissions. Writing that as custom code works until the second change, after which every alteration needs a developer, a release and a regression cycle. A platform where a business analyst can change a decision table, where a case history is auditable by default, and where the same engine handles work queues and service levels, is worth a lot in that environment. That is the case for Pega, and it is a real one in banking, insurance, telecom and government.',
+    'before': 'Pega started in 1983 as a rules engine and grew into a business process management suite, then into a case management platform, and now into what the vendor calls an AI-powered decisioning and workflow platform. The concepts have been stable for two decades: classes, rules, rulesets, case types, flows. What changed recently is the user interface layer, where the Constellation architecture moved case screens from hand-built sections and harnesses to a model-driven, API-backed front end. That change is the single biggest source of confusion for people learning the platform from older material.',
+    'aside': 'The platform rewards a specific skill: knowing where a piece of behaviour lives. Most production incidents in a Pega estate are not logic errors; they are a rule that was expected to apply and did not, because rule resolution chose a different one.',
+  },
+  'concepts': [
+    {
+      'name': 'The Pega application stack: rules, classes, and operators',
+      'body': 'A rule is identified by its purpose, its applies-to class and its name, for example a decision table named RouteByAmount that applies to the Dispute case class. Rules sit in rulesets, a ruleset has versions, and an application rule assembles an ordered stack of rulesets plus a built-on application it inherits from. A user is represented by an operator record, which belongs to an access group; the access group names the application, the portal and the access roles. That chain decides what a person sees and what they may do. When someone says "the system does not let me approve", the answer is almost always in the access group, not in the flow.',
+      'code': r"""Application:  DisputeApp  (built on: PegaRULES, PegaCase)
+Rulesets:     DisputeApp:01-02-03   (application rules)
+              DisputeInt:01-01      (integration rules)
+Access group: DisputeAgents
+              Application: DisputeApp
+              Portal: DisputePortal
+              Roles: DisputeAgent (ARO on Dispute-Work), DisputeViewer
+Operator:     A.Kulkarni -> Access group DisputeAgents""",
+      'lang': 'text',
+    },
+    {
+      'name': 'Case types, stages, steps, and the case lifecycle',
+      'body': 'A case type is a class derived from Work- and a set of stages. Each stage holds processes, each process holds steps, and a step is usually an assignment that appears in someone’s worklist. Stages can be primary, alternate or optional, which is how a case can loop back for more information without restarting. A service level attached to a stage or a step gives it a goal and a deadline, and the platform raises the urgency and can run an escalation flow when the deadline passes. Case history records every transition, which is why the platform fits audited processes: the audit trail is a by-product of the model.',
+      'code': r"""Case type: Dispute-Work-CardDispute
+Stages:    Intake (primary) -> Investigation (primary) -> Resolution (primary)
+           -> MoreInfo (alternate, returns to Investigation)
+
+Intake
+  Step: Confirm transaction      (assignment, agent worklist, SLA goal 4h, deadline 2d)
+  Step: Attach evidence          (assignment, optional)
+  Step: Route by amount          (decision table -> queue)
+
+Investigation
+  Step: Assess merchant response (assignment, investigator role)
+  Step: Approve or decline       (assignment, privilege DisputeApprove)""",
+      'lang': 'text',
+    },
+    {
+      'name': 'Data modelling: properties, data pages, and integrations',
+      'body': 'Properties live on classes: .Amount on the case, .CustomerName on a data class. Data pages are named starting with D_ and are the platform’s caching layer for anything that comes from elsewhere. A data page has a scope (thread, requestor, node or application), a structure (page, page list, list), a load type (lookup by key, report definition, or a savable page backed by a data transform), and a data source, which is usually a connector to a REST service or a database. Get the scope wrong and you cache a customer’s balance for every user on the node. Get the refresh strategy wrong and an agent works on stale data for an hour.',
+      'code': r"""Data page: D_Customer
+  Structure: page        Scope: thread       (never application for personal data)
+  Load type: savable     Source: data transform LoadCustomer (calls REST)
+  Refresh:  on demand, with a 15 minute staleness check
+
+Data page: D_TransactionsByCard
+  Structure: page list   Scope: request
+  Load type: report definition on PCORP-Work-Transaction
+  Parameters: CardNumber
+
+// reading it from a data transform
+.CustomerName = D_Customer.pyLabel""",
+      'lang': 'text',
+    },
+    {
+      'name': 'Flows, flow actions, and assignments',
+      'body': 'A flow is a diagram of shapes and connectors: assignment, decision, utility, subprocess, and end. A flow action is the rule that pairs a flow with a screen and a set of allowed actions (submit, approve, reject). The assignment shape creates a work item in someone’s worklist; the flow action decides what that person can do with it. Keep flows for orchestration and put decisions in decision rules, because a decision buried in a flow connector is invisible to the business and hard to test. In Constellation applications the same flow rules run, but the UI is generated from views rather than built by hand.',
+      'code': r"""Flow: ProcessDispute (on Dispute-Work-CardDispute)
+  Start -> [assignment: Confirm transaction]
+        -> [decision: Amount > 5000?]
+             yes -> [subprocess: SeniorReview]
+             no  -> [assignment: Assess merchant response]
+        -> [utility: SetStatusResolved]
+        -> End
+
+Flow action: ConfirmTransaction
+  Flow: ProcessDispute   Assignment: Confirm transaction
+  Actions: Submit, SaveForLater
+  View: ConfirmTransactionView""",
+      'lang': 'text',
+    },
+    {
+      'name': 'Decisioning: when rules, decision tables, and strategies',
+      'body': 'Three rule types cover most business logic. A when rule is a boolean expression used in flows, validations and visibility. A decision table maps a set of conditions to a result row and is the most readable form for routing, pricing and eligibility. A decision tree is better when the conditions are hierarchical and you want the logic visible as branches. Decision data rules hold the values the business changes without a release. Above these sits the decisioning engine, with strategies, proposition filters and predictive models, which is a different scale of tool for next-best-action and personalised offers. Do not reach for decisioning when a decision table answers the question.',
+      'code': r"""Decision table: RouteByAmount (on Dispute-Work-CardDispute)
+  Conditions:  .Amount          .ReasonCode
+  Rows:
+    1  <= 5000      any              -> Queue: Standard,  SLA 2d
+    2  > 5000       any              -> Queue: Senior,    SLA 4h
+    3  any          FRAUD            -> Queue: FraudTeam, SLA 1h
+  Otherwise: -> Queue: ManualTriage
+
+When rule: IsHighValue
+  .Amount > 5000 && .Currency == "INR\"""",
+      'lang': 'text',
+    },
+    {
+      'name': 'UI: sections, harnesses, and Constellation',
+      'body': 'Older Pega applications build screens from sections (reusable blocks of fields and layout) inside harnesses (the frame around a case, with header, tabs and action area). The Constellation architecture replaces that with model-driven views: a case type has views defined in App Studio, the browser renders them from the platform’s design system, and the front end talks to the case through the DX API. In Constellation you do not edit HTML; you shape data views, fields, forms and landing pages, and you extend the front end with the Constellation SDK when you need a custom experience. Most organisations run a mix during migration, which is why knowing both is still useful.',
+      'code': r"""// Constellation: the browser talks to the case through the DX API
+GET /prweb/api/application/v2/cases/DIS-1042
+{
+  "data": { "caseInfo": { "ID": "DIS-1042", "status": "Open-Investigation" },
+            "content": { "Amount": 8400, "ReasonCode": "FRAUD" } },
+  "uiResources": { "resources": { "views": [ ... ] } }
+}
+
+// classic: a section referenced by a harness
+pyDefault = "ConfirmTransaction"
+Section: ConfirmTransactionSection (on Dispute-Work-CardDispute)
+  Layout: dynamic   Fields: .Amount, .MerchantName, .TransactionDate""",
+      'lang': 'text',
+    },
+    {
+      'name': 'Security: access groups, roles, and privileges',
+      'body': 'Security is layered and each layer answers a different question. The access group says which application and portal an operator gets. Access roles attached to the group grant access to classes through Access of Role to Object rules, which set permissions such as read, write, delete and, crucially, which privileges the role holds. Privileges are named capabilities, checked in flows, buttons and activities, and they are how you make "only a senior investigator can approve over 5,000" enforceable rather than cosmetic. Attribute-based access control adds conditions on property values. Hiding a button is not security; the privilege check on the assignment and on the service is.',
+      'code': r"""Access group: DisputeAgents
+  Application: DisputeApp     Portal: DisputePortal
+  Roles: DisputeAgent (ARO: Dispute-Work read/write, privilege DisputeSubmit)
+         DisputeSenior (ARO: Dispute-Work read/write, privileges DisputeSubmit, DisputeApprove)
+         DisputeViewer (ARO: Dispute-Work read only)
+
+// in the flow, on the approve assignment
+  Privilege: DisputeApprove  (checked server side, not by hiding the button)""",
+      'lang': 'text',
+    },
+    {
+      'name': 'Deployment: rule resolution and application versions',
+      'body': 'Rule resolution is the algorithm that picks which rule runs: it walks the class hierarchy from the most specific class to the base, then the application’s ruleset stack in order, applying circumstances (property, date, template) and availability, and taking the highest rule version among the candidates. That is powerful and it is why "the rule is there but the system is not using it" is the most common Pega debugging conversation. Deployment packages rules into a product file or a branch, promotes through environments with a pipeline, and each environment may hold different rule versions. Always test rule resolution, not just rule content: a circumstance that fires only for one customer segment is invisible in a demo.',
+      'code': r"""Resolution order for RouteByAmount on a CardDispute case:
+  1. Applies-to: Dispute-Work-CardDispute  (most specific class wins)
+  2. Then Dispute-Work, then Work-, then @baseclass
+  3. Within a class: application ruleset stack order (DisputeApp before PegaCase)
+  4. Circumstance: a property-circumstanced rule beats the base rule for matching cases
+  5. Availability: withdrawn/final rules are skipped or stop the search
+  6. Highest rule version among the survivors""",
+      'lang': 'text',
+    },
+  ],
+  'worked': [
+    {
+      'title': 'A decision table that fires for the wrong cases',
+      'problem': 'A dispute is routed to the Fraud team when the reason code is FRAUD, but every dispute above 5,000 is also going to Fraud. The senior queue is nearly empty and the fraud team is drowning.',
+      'steps': [
+        {
+          'text': 'Read the table the way the engine reads it: first matching row wins, top to bottom, unless the table is configured to evaluate all rows.',
+          'code': r"""1  > 5000    any      -> Senior
+2  any       FRAUD    -> FraudTeam
+// a 8,400 fraud dispute matches row 1 and never reaches row 2""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Reorder so the most specific condition is first, and make the ordering explicit in the table description so the next editor does not undo it.',
+          'code': r"""1  any       FRAUD    -> FraudTeam, SLA 1h
+2  > 5000    any      -> Senior,    SLA 4h
+3  <= 5000   any      -> Standard,  SLA 2d""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Test the table directly rather than through a case. A decision table has its own test harness, and a unit-level test on the table is seconds instead of minutes.',
+          'code': r"""// decision table test cases
+Input .Amount=8400 .ReasonCode=FRAUD  -> expect FraudTeam
+Input .Amount=8400 .ReasonCode=GOODS  -> expect Senior
+Input .Amount=100  .ReasonCode=FRAUD  -> expect FraudTeam""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Move the thresholds into decision data so the business can change them without a rule change, and pin the row order with a comment in the rule description.',
+          'code': r"""Decision data: DisputeThresholds
+  SeniorThreshold = 5000
+  FraudQueue      = FraudTeam
+// table rows reference the data, not literals""",
+          'lang': 'text',
+        },
+      ],
+      'final': 'A table whose order matches its intent, three table-level test cases, and thresholds the business owns.',
+    },
+    {
+      'title': 'A data page that shows one customer another customer’s balance',
+      'problem': 'A contact-centre agent reports seeing a balance that belongs to a different customer. It happens under load, in the afternoon, and never in testing.',
+      'steps': [
+        {
+          'text': 'Check the data page scope first. Application or node scope on personal data means one user’s result is served to everyone on that node.',
+          'code': r"""Data page: D_Customer
+  Scope: node        <-- the bug: cached for every requestor on the node
+  Parameters: CustomerId""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Change the scope to thread and confirm the parameter is part of the page definition, so the cache key includes the customer.',
+          'code': r"""Data page: D_Customer
+  Scope: thread
+  Parameters: CustomerId (required)
+  Load type: savable, refresh if older than 15 minutes""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Find out why it only appeared in the afternoon: the stale cache was only populated once a second requestor hit the same node after a restart. Reproduce it with two sessions, not one.',
+          'code': r"""Session A (agent 1): opens case for customer 8812 -> D_Customer loaded
+Session B (agent 2): opens case for customer 4401 -> served 8812 from node cache""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Add the guard that would have caught it: a test that opens two cases in two sessions and asserts the customer names differ, run on every deployment.',
+          'code': r"""// integration test against a deployed environment
+sessionA.openCase('DIS-1042'); sessionB.openCase('DIS-1043');
+assert sessionA.read('.CustomerName') != sessionB.read('.CustomerName');""",
+          'lang': 'text',
+        },
+      ],
+      'final': 'Thread-scoped personal data, a reproduced failure, and a two-session test that catches the next cache mistake.',
+    },
+    {
+      'title': 'A rule that exists, is correct, and does not run',
+      'problem': 'A new validation rule on the approve step is not firing in UAT, although it works in the development environment. The rule is present, saved and correct.',
+      'steps': [
+        {
+          'text': 'Use the rule resolution trace rather than reading the rule. The trace names the rule that actually ran and the reason the others were skipped.',
+          'code': r"""Trace: Rule Resolution for ValidateApprovalLimit
+  Candidate Dispute-Work-CardDispute: ValidateApprovalLimit (v01.02.01) -> SELECTED
+  Skipped  Dispute-Work: ValidateApprovalLimit (v01.01.01)  -> class less specific""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Compare the ruleset stacks between environments. A rule saved in a higher version of the application ruleset in dev does not exist in UAT until the product file carries it.',
+          'code': r"""Dev:  DisputeApp:01-02-03 contains the rule
+UAT:  DisputeApp:01-02-01 (the rule was never included in the deployed product)""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Check circumstance and availability before assuming a deployment problem: a date-circumstanced rule applies only inside its date range, and a withdrawn rule is skipped silently.',
+          'code': r"""Circumstance: .Region = "APAC"   -> only applies to APAC cases
+Availability: Withdrawn         -> skipped, no error, no warning""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Make the class of bug visible in the pipeline: a post-deploy check that asserts the expected rule version is present in each environment, run as part of the release.',
+          'code': r"""# release gate
+curl -s "$PEGA/api/v1/rules/ValidateApprovalLimit?class=Dispute-Work-CardDispute" \
+  | jq '.pxRuleVersion'   # fail the deploy if it is not the version you shipped""",
+          'lang': 'bash',
+        },
+      ],
+      'final': 'A trace that names the winning rule, a deployment that carries it, and a release gate that fails when a rule is missing.',
+    },
+    {
+      'title': 'An SLA that escalates to nobody',
+      'problem': 'Disputes past their deadline sit in the queue with no escalation. The SLA is configured with a goal and a deadline, and the passed-deadline action does nothing useful.',
+      'steps': [
+        {
+          'text': 'Check where the SLA is attached. A service level on a step only applies while the case is at that step, so a case that moved on carries no timer.',
+          'code': r"""Step: Confirm transaction
+  Service level: 4h goal / 2d deadline / escalation flow: EscalateDispute""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Decide what the escalation must actually do: reassign to a senior queue, raise urgency, and notify. An escalation that only logs is an escalation nobody sees.',
+          'code': r"""EscalateDispute (flow)
+  1. Set .pyUrgency = max(.pyUrgency, 60)
+  2. Route to Queue: Senior, with the original owner recorded in .EscalatedFrom
+  3. Send correspondence: EscalationNotice to the queue supervisor""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Attach the service level to the stage as well if the promise is about the whole stage, and confirm the case does not reset the timer when it re-enters from an alternate stage.',
+          'code': r"""Stage: Investigation
+  Service level: 2d goal / 5d deadline  (stage-level, survives step changes)
+  Alternate stage: MoreInfo -> returns to Investigation WITHOUT resetting the timer""",
+          'lang': 'text',
+        },
+        {
+          'text': 'Test it with a shifted clock in a test environment rather than waiting two days: move the case’s deadline into the past and let the agent run.',
+          'code': r"""// in a test environment only
+.Deadline = @addDays(CurrentDateTime(), -1)
+// then run the SLA agent and assert the queue changed""",
+          'lang': 'text',
+        },
+      ],
+      'final': 'An escalation that moves the case, a stage-level promise that survives loops, and a test that proves it in seconds.',
+    },
+  ],
+  'mistakes': [
+    {
+      'title': 'Personal data on an application-scoped data page',
+      'wrong': r"""Data page: D_Customer
+  Scope: application
+  Parameters: (none)     // first customer loaded wins, for everyone""",
+      'right': r"""Data page: D_Customer
+  Scope: thread
+  Parameters: CustomerId""",
+      'why': 'Application and node scope cache one copy for many users. For reference data that is efficient; for customer data it is a data protection incident waiting for a busy afternoon. Scope is a security decision, not a performance tweak.',
+    },
+    {
+      'title': 'Business logic hidden in a flow connector',
+      'wrong': r"""Flow connector condition:
+  .Amount > 5000 && .ReasonCode != "FRAUD" && .Region == "APAC\"""",
+      'right': r"""Decision table: RouteByAmount
+  rows with named conditions, tested directly, described in business words""",
+      'why': 'A condition on a connector is invisible in the case documentation, cannot be unit tested, and grows into a compound expression nobody can explain. Decision rules are inspectable, testable and changeable by the business.',
+    },
+    {
+      'title': 'Checking a privilege by hiding a button',
+      'wrong': r"""// the Approve button is hidden with a visibility condition
+Visible when: .pyAccessRole == "DisputeSenior\"""",
+      'right': r"""// visibility for usability, privilege for enforcement
+Approve assignment: Privilege DisputeApprove
+Service that approves: privilege checked server side""",
+      'why': 'Anyone can call the service or submit the flow action directly. Visibility is a courtesy; the privilege check is the control. Auditors ask for the latter, and so should you.',
+    },
+    {
+      'title': 'Editing a rule in production without a packaged deployment',
+      'wrong': r"""Dev Studio -> open rule -> save in production ruleset""",
+      'right': r"""branch -> product file -> pipeline -> environment check -> rule version confirmed""",
+      'why': 'A rule edited in production exists in one environment only, is not in source control, and disappears at the next deployment from the pipeline. The next person to debug it will not find it anywhere.',
+    },
+    {
+      'title': 'Assuming the rule you opened is the rule that runs',
+      'wrong': r"""// reading Dispute-Work: RouteByAmount and concluding the logic is wrong""",
+      'right': r"""// trace rule resolution for this case, then read the rule the trace names""",
+      'why': 'Rule resolution picks by class, ruleset stack, circumstance, availability and version. In a mature application the visible rule is often a base rule that a circumstanced or more specific rule overrides for the case in front of you.',
+    },
+  ],
+  'interview': [
+    {
+      'q': 'Explain how Pega decides which rule to execute.',
+      'a': 'It walks the class hierarchy from the most specific applies-to class upward, then follows the application’s ruleset stack order, filters by availability, applies circumstances so a property- or date-circumstanced rule beats the base rule, and finally takes the highest rule version among the candidates. The rule resolution trace shows the winner and why the others were skipped, which is the first thing to open when behaviour does not match the rule you are reading.',
+    },
+    {
+      'q': 'What is the difference between a flow and a case type?',
+      'a': 'A case type is the model of the work: its stages, the processes inside them, the data it carries and the service levels that apply. A flow is a specific piece of orchestration with shapes and connectors, usually attached to a process in a stage. A case type can call several flows over its life, and one flow can be reused by more than one case type.',
+    },
+    {
+      'q': 'How do you decide the scope of a data page?',
+      'a': 'By who may share the value. Reference data that is the same for everyone can be application or node scope. Anything that depends on the user or the case must be thread or request scope. Then consider refresh: how stale can it be, and what invalidates it. Getting scope wrong is a correctness and privacy bug, so I treat it as a design decision to be recorded, not a default.',
+    },
+    {
+      'q': 'A user cannot see a button in their portal. Walk me through the diagnosis.',
+      'a': 'First the access group: which application, portal and roles. Then the Access of Role to Object for the class, to see whether the role has the privilege the button requires. Then the visibility condition on the control or the view. Then whether the case is in a stage where that action is allowed. If it works for one user and not another, compare their access groups before touching any rule.',
+    },
+    {
+      'q': 'What changes when an application moves to Constellation?',
+      'a': 'The UI layer changes from hand-built sections and harnesses to model-driven views rendered by the Constellation design system, with the browser talking to the case through the DX API. You shape views, fields and forms in App Studio rather than laying out sections, and custom front ends use the Constellation SDK. Case types, flows, decision rules and data pages keep working, which is why a migration is mostly about the UI layer and the guardrails around it.',
+    },
+    {
+      'q': 'How do you promote changes between environments safely?',
+      'a': 'Rules are packaged: a branch merged into the application, or a product file built from a ruleset version, promoted through dev, test, UAT and production by a pipeline. Each environment carries its own rule versions and data, so the deployment must be verified, not assumed: a post-deploy check that the expected rule versions exist, plus the test cases for the decision rules that changed.',
+    },
+    {
+      'q': 'Where would you put a routing rule that the business changes monthly?',
+      'a': 'A decision table over decision data, so the logic is visible and the thresholds are data. The table is versioned with the application, the values live in a decision data rule the business can maintain, and the table has its own test cases so a change can be proven without running a case.',
+    },
+    {
+      'q': 'How do you test a Pega application at more than one level?',
+      'a': 'Rule level first: decision tables, when rules and data transforms have their own test cases, and those run in seconds. Then case level: run a case through a stage and assert the resulting status, assignments and correspondence. Then integration level against a stubbed or sandboxed service. Then a small number of end-to-end portal tests. The expensive layer is the portal, so it carries the fewest scenarios.',
+    },
+    {
+      'q': 'What is a guardrail warning and how do you handle it?',
+      'a': 'Guardrails flag rule configurations that the platform considers risky for upgrades or performance, with a severity and a compliance score. I read the warning as a design question rather than an error: sometimes the pattern is deliberate and gets documented, sometimes it is a shortcut that will cost an upgrade. The score is a useful trend line across a release, not a target to game.',
+    },
+    {
+      'q': 'How would you split a large Pega application so that teams can work in parallel?',
+      'a': 'By case type and by ruleset: each team owns a case type or a component application with its own rulesets, built on a shared application that holds the common data model, access roles and integration layers. Branches keep in-flight work separate, and the shared layer changes rarely and under review, so teams merge into their own application without colliding.',
+    },
+  ],
+  'practice': [
+    {
+      'task': 'Model a leave-request case in App Studio: three stages, one alternate stage for missing information, a two-step approval with a privilege for the approver, and a service level that escalates after two days.',
+      'good': 'The case runs end to end in a test environment, the alternate stage returns to the right place without resetting the timer, and the approver privilege is enforced rather than hidden.',
+    },
+    {
+      'task': 'Build a data page that loads a customer from a REST service, choose its scope and refresh, then prove with two sessions that two customers never see each other’s data.',
+      'good': 'The scope is justified in writing, the page has a staleness rule, and the two-session test is part of the deployment check rather than a manual step.',
+    },
+    {
+      'task': 'Take a decision that currently lives in a flow connector and move it into a decision table with decision data and three test cases.',
+      'good': 'The table reads in business language, the thresholds are data, the connector now has one condition, and the three test cases cover the boundary values.',
+    },
+  ],
+  'next': [
+    ['Pega Documentation: case management', 'https://docs.pega.com/bundle/platform/page/platform/case-management/case-management-overview.html'],
+    ['Pega Documentation: rule resolution', 'https://docs.pega.com/bundle/platform/page/platform/rule-resolution/rule-resolution-overview.html'],
+    ['Pega Community', 'https://community.pega.com/'],
+    ['Pega Academy: System Architect', 'https://academy.pega.com/'],
+  ],
+}
+
+COMPANY = [
+  {
+    'title': 'A bank dispute application on Pega, run by three teams',
+    'context': 'A retail bank runs card disputes on Pega Platform: roughly 40,000 cases a month across three contact-centre sites. One team owns the case type, one owns integrations to the card processor and the general ledger, one owns the reporting and correspondence. Access groups separate agents, senior investigators and fraud analysts. Regulatory reporting requires a complete case history for seven years, which is one reason the platform was chosen.',
+    'flow': [
+      {
+        'step': 'A dispute arrives from the mobile app or from a call. The service that creates the case validates the transaction reference against the processor before the case exists, so no case is opened for a transaction that cannot be found.',
+        'code': r"""POST /prweb/api/application/v2/cases
+{ "caseTypeID": "Dispute-Work-CardDispute",
+  "content": { "TransactionRef": "TXN-88123", "Amount": 8400, "ReasonCode": "FRAUD" },
+  "processID": "pyStartCase" }""",
+        'lang': 'json',
+      },
+      {
+        'step': 'The Intake stage asks an agent to confirm merchant details. The view is a Constellation form over a data page that loads the merchant from a reference service, thread-scoped so nothing is shared between cases.',
+        'code': r"""Data page: D_Merchant  scope thread  parameters MerchantId
+  source: REST connector GetMerchant, 15 minute staleness""",
+        'lang': 'text',
+      },
+      {
+        'step': 'Routing is a decision table over amount and reason code, with thresholds held in decision data so risk can move them without a deployment.',
+        'code': r"""1  any      FRAUD  -> FraudTeam     SLA 1h
+2  > 5000   any    -> SeniorQueue    SLA 4h
+3  <= 5000  any    -> StandardQueue  SLA 2d""",
+        'lang': 'text',
+      },
+      {
+        'step': 'Investigation raises a request to the processor through an integration that is idempotent by transaction reference, because a retry after a timeout must not open a second chargeback.',
+        'code': r"""POST /chargebacks  { "transactionRef": "TXN-88123", "reason": "FRAUD" }
+// header: Idempotency-Key = TransactionRef
+// on timeout: retry with the same key, never a new one""",
+        'lang': 'text',
+      },
+      {
+        'step': 'Every transition writes case history, and a nightly export sends the closed cases to the regulatory archive. A missing history entry is a reportable incident, so the export asserts completeness before it acknowledges.',
+        'code': r"""History: Create -> Intake.Confirm -> Route -> Investigate -> Resolve
+Export: cases closed yesterday, with full history, checksum per case
+Assert: exported count == closed count, else the job fails loudly""",
+        'lang': 'text',
+      },
+    ],
+    'failures': [
+      {
+        'what': 'An agent saw a merchant address that belonged to another case',
+        'why': 'The merchant data page was application-scoped with the merchant id as a parameter, so the first load served every case on the node.',
+        'fix': 'Thread scope, a required parameter, and a two-session test in the deployment check.',
+      },
+      {
+        'what': 'A duplicate chargeback was raised for one transaction',
+        'why': 'The processor timed out, the integration retried, and the retry created a new request instead of reusing the original idempotency key.',
+        'fix': 'Key the request on the transaction reference and make the integration reject a second submission for the same reference.',
+      },
+      {
+        'what': 'Fraud queue breached its one-hour promise for a week',
+        'why': 'The decision table rows were reordered during a change to add a new reason code, and the high-value row moved above the fraud row.',
+        'fix': 'Table-level test cases for each queue, run on every deployment, plus the row order written into the rule description.',
+      },
+    ],
+    'question': 'When risk wants a threshold lowered immediately and the release train runs weekly, who owns the decision data and how is the change audited?',
+  },
+  {
+    'title': 'An insurer rebuilding claims intake on Constellation',
+    'context': 'A general insurer moves claims intake from a twenty-year-old classic Pega application to Constellation. Claims arrive from a broker portal, a mobile app and a call centre. The old application has 900 sections, 40 harnesses and a queue of upgrade work nobody wants to fund. The rebuild keeps the case types and decision rules and replaces the UI layer.',
+    'flow': [
+      {
+        'step': 'Inventory before rebuilding. Every section and harness is mapped to a view, a landing page, or nothing, because about a third of the classic UI exists for a process the business stopped running years ago.',
+        'code': r"""900 sections -> 210 kept as views
+  40 harnesses -> 12 landing pages + 6 case views
+  ~300 sections -> dead, no cases in 18 months""",
+        'lang': 'text',
+      },
+      {
+        'step': 'Case types are re-shaped in App Studio with explicit stages, and the approval step gets a privilege check rather than a hidden button, because the audit finding on the old system was exactly that.',
+        'code': r"""Stage: Assessment
+  Step: Assess damage        (assignment, role Assessor)
+  Step: Approve settlement   (assignment, privilege ClaimApprove, limit from decision data)""",
+        'lang': 'text',
+      },
+      {
+        'step': 'Decision rules move across unchanged where possible, with the test cases imported from the old suite so the new application proves the same behaviour on day one.',
+        'code': r"""Decision table: RouteClaim  (same rows, same thresholds)
+Test cases: 42 imported, 3 deliberately changed (documented)""",
+        'lang': 'text',
+      },
+      {
+        'step': 'The custom front end for brokers keeps its own screen and calls the DX API for case data, so the broker experience does not have to look like the agent experience.',
+        'code': r"""GET /prweb/api/application/v2/cases/CLM-2231
+// broker front end renders its own layout from the response content""",
+        'lang': 'text',
+      },
+      {
+        'step': 'A guardrail score is tracked per sprint and a warning budget is agreed with the platform team, so the rebuild does not recreate the technical debt it was meant to remove.',
+        'code': r"""Sprint 4: score 78, 12 warnings (all deliberate, documented)
+Gate: no new warning above severity 2 without a written reason""",
+        'lang': 'text',
+      },
+    ],
+    'failures': [
+      {
+        'what': 'The new intake screen was slower than the old one',
+        'why': 'Each view field triggered its own data page refresh, so a form with fourteen fields made fourteen service calls.',
+        'fix': 'Load one page per view, refresh on the page not the field, and measure the number of service calls per screen as a test.',
+      },
+      {
+        'what': 'A settlement above the assessor’s limit was approved',
+        'why': 'The limit was enforced by hiding the approve button for junior assessors, and the broker front end called the service directly.',
+        'fix': 'Privilege plus a server-side limit check in the flow, with the limit read from decision data.',
+      },
+      {
+        'what': 'Two sprints lost to a ruleset version mismatch',
+        'why': 'The broker front end was pointed at an environment whose application version did not include the new case type, so every call returned a not-found error that looked like a network problem.',
+        'fix': 'A deployment check that asserts the application version and case type exist, called before the front end is switched over.',
+      },
+    ],
+    'question': 'Who signs off that a rebuilt screen is equivalent to the old one: the business owner of the process, or the platform team that can see the guardrails?',
+  },
+]
+
+PROJECTS = [
+  {
+    'title': 'A leave-request application in App Studio',
+    'brief': 'Build a case type for leave requests with an approval step, a policy-driven limit, a service level and an alternate stage for missing information. Prove each rule with the platform’s own test features.',
+    'time': 'One weekend',
+    'stack': 'Pega Platform trial instance, App Studio, decision table, data page',
+    'steps': [
+      {
+        'text': 'Create the case type with three primary stages and one alternate stage, and give the approval step a privilege so only approvers can submit it.',
+        'code': r"""Case: Leave-Work-Request
+  Stages: Request -> Approval -> Completed
+  Alternate: MoreInfo -> returns to Approval
+  Approval step: privilege LeaveApprove""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Put the policy in a decision table over decision data: days allowed by leave type and grade, so HR can change the numbers without a rule change.',
+        'code': r"""1  Annual   <= 20  any     -> AutoApprove
+2  Annual   > 20   any     -> ManagerApprove
+3  Sick     any    any     -> AutoApprove
+Otherwise                 -> ManagerApprove""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Add a service level to the Approval stage with a two-day goal, and an escalation that reassigns to the manager’s manager rather than just logging.',
+        'code': r"""SLA on stage Approval: goal 2d, deadline 3d
+Escalation flow: reassign to .Manager.Manager, urgency 60, notify""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Test the table at rule level and the case at case level, then prove the escalation by moving the deadline into the past in a test environment.',
+        'code': r"""Table cases: 3 (auto, manager, sick)
+Case test: submit -> approve -> completed, with history asserted
+Escalation test: .Deadline = @addDays(CurrentDateTime(), -1)""",
+        'lang': 'text',
+      },
+    ],
+    'done': [
+      'The case runs end to end with the approval privilege enforced server side',
+      'Policy values live in decision data, not in the table',
+      'The escalation reassigns the case and is proven by a test with a shifted deadline',
+      'The alternate stage returns without resetting the stage timer',
+    ],
+    'learn': 'Case modelling, decision tables over data, privileges as enforcement, and testing at rule level instead of only through a case.',
+  },
+  {
+    'title': 'A customer-onboarding case with one REST integration',
+    'brief': 'Integrate a case with a REST service through a data page and a connector, choose scope and refresh deliberately, and prove isolation between two sessions.',
+    'time': 'A weekend',
+    'stack': 'Pega Platform, a mock REST service, two browser sessions',
+    'steps': [
+      {
+        'text': 'Define the data page with the parameters first, and write down the scope decision and its reason in the rule description.',
+        'code': r"""D_CustomerProfile  structure page  scope thread  parameters CustomerId
+  reason: personal data, never shared between cases""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Build the connector with a simulation so the case can be developed without the service, then switch the simulation off in the test environment only.',
+        'code': r"""Connector: GetCustomerProfile  GET /customers/{CustomerId}
+  simulation: 200 with fixture 8812
+  timeout: 5s, retries: 1, idempotent GET""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Map the response through a data transform, and validate the required fields so a missing name fails at the boundary rather than three screens later.',
+        'code': r"""Data transform: MapCustomerProfile
+  .Name    = pxResponse.name
+  .Segment = pxResponse.segment
+  assert .Name != ""  // else raise a validation error on the data page""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Prove isolation and staleness: two sessions must see two customers, and a page older than the refresh window must reload.',
+        'code': r"""session A: case 8812 -> "Asha R"
+session B: case 4401 -> "Vikram S"      (not Asha)
+after 16 minutes: reload, new value observed""",
+        'lang': 'text',
+      },
+    ],
+    'done': [
+      'The connector has a simulation for development and a real endpoint for test',
+      'The data page is thread-scoped with a required parameter and a refresh rule',
+      'A missing field fails at the boundary with a clear error',
+      'Two sessions prove no data leaks, and staleness is demonstrated',
+    ],
+    'learn': 'Data page design, connectors and simulation, data transforms as a mapping boundary, and the two-session test every Pega team should have.',
+  },
+  {
+    'title': 'A rule-resolution lab',
+    'brief': 'Build a tiny application with the same rule name at three class levels, a circumstanced version and two rule versions, then predict and trace which one runs for each case.',
+    'time': 'A few hours',
+    'stack': 'Pega Platform, rule resolution trace, three test cases',
+    'steps': [
+      {
+        'text': 'Create one decision table at Work-, one at the case class, and one circumstanced on a property, with visibly different results so the winner is obvious.',
+        'code': r"""Work-:                 Route -> "base"
+Dispute-Work-CardDispute: Route -> "case-class"
+Circumstanced (.Region=APAC): Route -> "apac\"""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Write the prediction before running: for a non-APAC card dispute, the case-class rule wins because class specificity comes before circumstance for a non-matching case.',
+        'code': r"""prediction: case-class
+then run with .Region = "APAC": prediction changes to apac""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Run each case with the trace on, and record which candidate was selected and why the others were skipped. This is the habit that prevents most Pega debugging time.',
+        'code': r"""Trace output:
+  CardDispute: Route (v01.02.01) SELECTED
+  Work-: Route (v01.01.01) skipped: class less specific
+  APAC circumstance: not applicable for .Region=EMEA""",
+        'lang': 'text',
+      },
+      {
+        'text': 'Add a second version of the case-class rule, withdraw the old one, and observe what changes: the highest version wins, and a withdrawn rule is skipped without an error.',
+        'code': r"""v01.02.01 available  -> selected
+v01.01.01 withdrawn  -> skipped silently""",
+        'lang': 'text',
+      },
+    ],
+    'done': [
+      'Predictions were written down before each run and checked against the trace',
+      'The lab shows class specificity, circumstance, version and availability in one place',
+      'A withdrawn rule is proven to fail silently rather than loudly',
+      'The candidate can explain the resolution order without notes',
+    ],
+    'learn': 'Rule resolution as a mechanism rather than folklore, and the trace as the first tool to reach for.',
+  },
+]
+
+INTERVIEW_KINDS = [
+  'fundamentals', 'fundamentals', 'practical', 'debugging', 'system design',
+  'system design', 'practical', 'practical', 'debugging', 'system design',
+]
+
+DIAGRAMS = {
+  'concept': {
+    'The Pega application stack: rules, classes, and operators': {
+      'svg': chain([
+        {'t': 'Operator', 's': 'the person signing in', 'f': 'no access group means no application at all'},
+        {'t': 'Access group', 's': 'application, portal, roles', 'f': 'the right role on the wrong portal looks like a permissions bug'},
+        {'t': 'Application', 's': 'ordered ruleset stack + built-on', 'f': 'a ruleset missing from the stack hides whole features'},
+        {'t': 'Ruleset version', 's': 'holds the rules at a version', 'f': 'the rule you edited lives in a version nobody deployed'},
+        {'t': 'Rule', 's': 'purpose + applies-to class + name', 'f': 'two rules with the same name on different classes'},
+        {'t': 'Case at run time', 's': 'the only place the stack is visible together', 'f': 'behaviour that no single rule explains'},
+      ]),
+      'caption': 'How a person becomes a running case, and where each link in the chain can hide the truth.',
+      'steps': steps(
+        ('Operator', 'Identifies the person and their access group.',
+         'A session bound to one application and portal.',
+         'An operator with no access group cannot start the application, and the error reads like an outage.'),
+        ('Access group', 'Binds the application, the portal and the roles.',
+         'The application a session runs and the roles that apply.',
+         'A correct role on a portal that does not expose the case type produces a permissions complaint that is really a portal choice.'),
+        ('Application', 'Assembles the rulesets in the order rules resolve.',
+         'An ordered stack with a built-on application underneath.',
+         'A ruleset missing from the stack makes an entire feature invisible while its rules still exist in the system.'),
+        ('Ruleset version', 'Holds rules at a specific version per environment.',
+         'The exact set of rule versions available at run time.',
+         'A rule saved into a new version that was never deployed exists in one environment only, which is the classic UAT surprise.'),
+        ('Rule', 'Defines one piece of behaviour for one class.',
+         'A resolved rule chosen for this case and this context.',
+         'Two rules with the same name on different classes look identical in a search result and behave differently.'),
+        ('Case at run time', 'Composes all of it into a visible behaviour.',
+         'Status, assignments, and history for one case.',
+         'When behaviour matches no single rule you can find, it is resolution: circumstance, inheritance or a withdrawn rule.'),
+      ),
+    },
+    'Data modelling: properties, data pages, and integrations': {
+      'svg': chain([
+        {'t': 'Case', 's': 'needs customer and transaction data', 'f': 'a page property copied instead of referenced'},
+        {'t': 'Data page D_', 's': 'named, parameterised, scoped', 'f': 'application scope on personal data'},
+        {'t': 'Load type', 's': 'lookup, report, or savable', 'f': 'a savable page with no refresh rule'},
+        {'t': 'Source', 's': 'REST connector or report definition', 'f': 'no timeout means a hung screen'},
+        {'t': 'Data transform', 's': 'maps the response onto properties', 'f': 'missing fields pass silently as blank'},
+        {'t': 'View', 's': 'renders the mapped properties', 'f': 'one refresh per field floods the service'},
+      ]),
+      'caption': 'The path from a case screen to a service, and the six decisions that make it fast or wrong.',
+      'steps': steps(
+        ('Case', 'Holds the data the work needs.',
+         'Properties the view can read.',
+         'Copying a whole page onto the case instead of referencing it makes every case stale the moment the source changes.'),
+        ('Data page D_', 'Caches and loads data under a name and parameters.',
+         'A page or page list, keyed by its parameters.',
+         'Application scope on customer data serves one person’s record to everyone on the node.'),
+        ('Load type', 'Chooses how the page is produced.',
+         'A lookup by key, a report definition, or a savable page.',
+         'A savable page with no refresh rule returns data from hours ago with no visible sign.'),
+        ('Source', 'Reaches the outside system.',
+         'A response, or a typed error.',
+         'A connector with no timeout turns one slow service into a room full of frozen screens.'),
+        ('Data transform', 'Maps the response to properties and validates.',
+         'Populated properties, or a clear validation error.',
+         'Unmapped required fields render blank, and the failure appears three screens later as a validation problem.'),
+        ('View', 'Shows the data to a person.',
+         'A form with fields bound to properties.',
+         'A refresh bound to each field makes fourteen calls per screen and turns a form into a load test.'),
+      ),
+    },
+    'Deployment: rule resolution and application versions': {
+      'svg': chain([
+        {'t': 'Rule saved', 's': 'in a ruleset version, in one environment', 'f': 'saved into a version not in the stack'},
+        {'t': 'Branch', 's': 'isolates in-flight work', 'f': 'two branches editing the same rule'},
+        {'t': 'Product or merge', 's': 'packages the change', 'f': 'a dependency left out of the package'},
+        {'t': 'Pipeline', 's': 'dev to test to UAT to production', 'f': 'a skipped environment hides a data difference'},
+        {'t': 'Resolution at run time', 's': 'class, stack, circumstance, version', 'f': 'a withdrawn rule skipped silently'},
+        {'t': 'Verification', 's': 'rule versions asserted after deploy', 'f': 'no check means you learn from a user'},
+      ]),
+      'caption': 'A rule’s journey to production, and the point where each step can lose it.',
+      'steps': steps(
+        ('Rule saved', 'Creates a new rule version in a ruleset version.',
+         'A versioned rule available in that environment.',
+         'Saving into a ruleset version the application does not list means the rule exists and never runs.'),
+        ('Branch', 'Keeps in-flight work separate from the deployed application.',
+         'An isolated set of changes ready to merge.',
+         'Two branches editing the same rule produce a merge that keeps one change and silently drops the other.'),
+        ('Product or merge', 'Carries the change and its dependencies.',
+         'A package that can be imported elsewhere.',
+         'A package missing a dependent data transform imports cleanly and fails at run time.'),
+        ('Pipeline', 'Promotes through environments in order.',
+         'The same rules in each environment, with their own data.',
+         'Skipping an environment hides the difference between a rule that works and a rule that works with this data.'),
+        ('Resolution at run time', 'Picks the winning rule for the case.',
+         'One rule, chosen by class, stack, circumstance and version.',
+         'A withdrawn or date-circumstanced rule is skipped without a warning, which looks exactly like a missing rule.'),
+        ('Verification', 'Confirms the expected version is live.',
+         'A deployment that fails when a rule is absent.',
+         'Without this check, the first person to notice is a user in production, and the report is "the button does nothing".'),
+      ),
+    },
+  },
+}
+
+VIDEOS = {
+  'The Pega application stack: rules, classes, and operators': {
+    'id': 'v9zb3pjef0A', 'title': 'What is Pega and its scope?',
+    'channel': 'TechRide with PK', 'length': '10:35', 'views': '110,137',
+    'why': 'The most-watched plain introduction to what the platform is and how rules, classes and applications relate.',
+  },
+  'Case types, stages, steps, and the case lifecycle': {
+    'id': 'nyHCuzClxPs', 'title': 'Pega Case stages, Processes & steps',
+    'channel': 'TechRide with PK', 'length': '17:46', 'views': '16,444',
+    'why': 'Walks the case lifecycle in App Studio with stages, processes and steps, which is the model this page describes.',
+  },
+  'Data modelling: properties, data pages, and integrations': {
+    'id': '-fcglMXejyE', 'title': '7. Data Pages in PEGA - Pega Basics Series',
+    'channel': 'Nikita Kanoria', 'length': '19:52', 'views': '6,974',
+    'why': 'Explains data page scope, load type and source with a worked example, the decisions that cause the worst bugs.',
+  },
+  'Flows, flow actions, and assignments': {
+    'id': 'WefaDqkpoi0', 'title': 'Pega 8.7 Tutorial: Flows & Flow Actions',
+    'channel': 'Danny Learns Pega', 'length': '9:46', 'views': '2,313',
+    'why': 'Shows flow shapes and flow actions inside a real application build, so the vocabulary lands in context.',
+  },
+  'Decisioning: when rules, decision tables, and strategies': {
+    'id': 'KNo1iV7LQdQ', 'title': 'PEGA Decision Rules: Decision Tables vs Decision Trees Explained',
+    'channel': 'Harsha Trainings Pega', 'length': '6:13', 'views': '14,554',
+    'why': 'Draws the line between decision tables and decision trees with interview-level clarity, including when each is wrong.',
+  },
+  'UI: sections, harnesses, and Constellation': {
+    'id': 'nwCLArceqMc', 'title': 'Pega Constellation Architecture | Deep Dive',
+    'channel': 'Harsha Trainings Pega', 'length': '46:22', 'views': '2,263',
+    'why': 'A long but accurate tour of the Constellation architecture, DX API and what changed from sections and harnesses.',
+  },
+  'Security: access groups, roles, and privileges': {
+    'id': '0sCgFcqTjO8', 'title': 'Pega Security - Access Group / Access Role / Access Role to Object / Privilege',
+    'channel': 'Pega Techie Chapters', 'length': '29:36', 'views': '4,700',
+    'why': 'Covers the exact chain this page describes, including ARO and privileges, which is where most permission bugs live.',
+  },
+  'Deployment: rule resolution and application versions': {
+    'id': 'aQfO0z282Q4', 'title': 'Rule Resolution in PEGA',
+    'channel': 'Learn With Krishna', 'length': '17:00', 'views': '3,244',
+    'why': 'Walks the resolution order step by step, the mechanism behind most "the rule is there but it does not run" problems.',
+  },
+}
+
+# keep the when-rule sample readable (the trailing quote must not be escaped)
+for _c in PAGE['concepts']:
+    _c['code'] = _c['code'].replace('"INR\\"', '"INR"')
