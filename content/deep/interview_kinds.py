@@ -48,3 +48,5 @@ KINDS["vertex-ai"] = ["fundamentals", "practical", "fundamentals", "practical", 
 KINDS["cloud-run"] = ["fundamentals", "system design", "practical", "practical", "system design", "fundamentals", "fundamentals", "practical", "debugging", "debugging"]
 
 KINDS["bigquery"] = ["fundamentals", "system design", "practical", "practical", "system design", "fundamentals", "practical", "debugging", "debugging", "practical"]
+
+KINDS["reactjs"] = ["fundamentals", "fundamentals", "debugging", "debugging", "practical", "system design", "debugging", "practical", "system design", "fundamentals"]

@@ -827,3 +827,40 @@ DIAGRAMS["javascript"]["concept"]["Promises and async/await"] = {
       ("Render", "shows what arrived", "rows with placeholders for failures", "without cancellation a slow response can overwrite a newer one: abort the previous request when a new one starts"),
     ),
   }
+
+DIAGRAMS["reactjs"] = {"concept": {
+  "State and re-render: a snapshot, not a variable": {
+    "svg": chain([
+      {"t": "An event fires", "s": "a click, a keystroke, a response", "f": "fails here: the handler does work that belongs in the render, so state and UI drift apart"},
+      {"t": "setState schedules a render", "s": "the value changes for the next render", "f": "fails here: reading the state variable straight after the call, which still holds the old snapshot"},
+      {"t": "Component re-runs", "s": "same function, new state", "f": "fails here: mutating state in place, so the reference is unchanged and React skips the render"},
+      {"t": "React diffs the tree", "s": "only what changed reaches the DOM", "f": "fails here: a new object identity on every render, so every child re-renders for nothing"},
+      {"t": "Effects run after paint", "s": "synchronising with the outside world", "f": "fails here: an effect that sets state on every run, which re-renders forever"},
+    ]),
+    "caption": "One render, and the five places state goes wrong.",
+    "steps": steps(
+      ("An event fires", "starts the update", "a handler with the current values", "work that belongs in render, like deriving totals, put into a handler makes state and UI drift: derive during render"),
+      ("setState schedules a render", "queues a new snapshot", "a pending re-render", "reading the state variable straight after setState gives the old value: use an updater or read it in the next render"),
+      ("Component re-runs", "produces the new tree", "new elements from new state", "mutating an array or object keeps the reference, so React skips the render: replace rather than mutate"),
+      ("React diffs the tree", "updates the minimum DOM", "a patched DOM", "a new object identity each render defeats memo and re-renders children: memoise context values and callbacks"),
+      ("Effects run after paint", "sync with the outside", "subscriptions and requests", "an effect that sets state on every run loops forever: add the dependency that actually changes, or move it to an event"),
+    ),
+  },
+  "Effects: synchronising with the outside world": {
+    "svg": chain([
+      {"t": "Render happens", "s": "the component returns elements", "f": "fails here: fetching during render, so every render starts a request"},
+      {"t": "Effect runs", "s": "after paint, with the render's values", "f": "fails here: a missing dependency, so the effect keeps the first values forever"},
+      {"t": "Cleanup runs", "s": "before the next run and on unmount", "f": "fails here: no cleanup on a subscription or timer, so it survives the component"},
+      {"t": "State updates from the effect", "s": "the result lands in state", "f": "fails here: setting state unconditionally inside the effect, which triggers it again"},
+      {"t": "Re-render or unmount", "s": "the cycle ends", "f": "fails here: an in-flight request not aborted, so a stale response overwrites newer data"},
+    ]),
+    "caption": "An effect's lifecycle, and where it leaks or loops.",
+    "steps": steps(
+      ("Render happens", "describes the UI", "elements for the current state", "a fetch in render runs on every render: data loading belongs in an effect or a data library"),
+      ("Effect runs", "syncs after paint", "a subscription, timer or request", "a missing dependency freezes the effect on its first values: list every value it reads"),
+      ("Cleanup runs", "undoes the previous effect", "a cleared timer, a closed socket", "without cleanup a timer keeps running after unmount: return a function that undoes what the effect did"),
+      ("State updates from the effect", "feeds the result back", "new state for the next render", "unconditional state updates inside an effect loop forever: guard on the value or move the logic to an event"),
+      ("Re-render or unmount", "closes the cycle", "a cancelled request, a clean unmount", "an unaborted request can land after a newer one: abort in cleanup and ignore AbortError"),
+    ),
+  },
+}}
