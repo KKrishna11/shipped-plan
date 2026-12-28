@@ -423,9 +423,9 @@ function hl(code, lang) {
     if (/^["'`]/.test(t)) { out += '<span class="c-str">' + esc(t) + "</span>"; continue; }
     if (/^\d/.test(t)) { out += '<span class="c-num">' + esc(t) + "</span>"; continue; }
     if (kw.length) {
-      out += t.replace(/[A-Za-z_][A-Za-z0-9_]*/g, function (w) {
+      out += esc(t).replace(/[A-Za-z_][A-Za-z0-9_]*/g, function (w) {
         return kw.indexOf(w) > -1 || kw.indexOf(w.toUpperCase()) > -1
-          ? '<span class="c-kw">' + esc(w) + "</span>" : esc(w);
+          ? '<span class="c-kw">' + w + "</span>" : w;
       });
     } else {
       out += esc(t);
@@ -485,6 +485,24 @@ function wordsOf(x) {
 
 function deepOrder() {
   return Object.keys(window.DEEP || {});
+}
+
+var deepReloaded = false;
+function reloadDeep(slug, again) {
+  // a page can arrive before the browser lets go of an older deep.js: fetch it once
+  // more, bypassing every cache, so a shipped page never reads as unshipped
+  if (deepReloaded) return false;
+  deepReloaded = true;
+  var src = "";
+  Array.prototype.forEach.call(document.scripts, function (s) {
+    if (s.src && s.src.indexOf("data/deep.js") > -1) src = s.src.split("?")[0];
+  });
+  if (!src) return false;
+  var el = document.createElement("script");
+  el.src = src + "?fresh=" + Date.now();
+  el.onload = function () { if (window.DEEP && window.DEEP[slug]) again(); };
+  document.head.appendChild(el);
+  return true;
 }
 
 function viewDeep(slug) {
@@ -661,14 +679,17 @@ function route() {
   var seg = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
   function paint(data) {
     if (document.body.dataset.skill) {
-      if (window.DEEP && window.DEEP[document.body.dataset.skill]) return viewDeep(document.body.dataset.skill);
-      return viewSkill(data, document.body.dataset.skill);
+      var ownSlug = document.body.dataset.skill;
+      if (window.DEEP && window.DEEP[ownSlug]) return viewDeep(ownSlug);
+      if (reloadDeep(ownSlug, route)) return viewSkill(data, ownSlug);
+      return viewSkill(data, ownSlug);
     }
     if (!seg.length) return viewHome(data);
     if (seg[0] === "contents") return viewContents(data);
     if (seg[0] === "stage") return viewStage(data, seg[1]);
     if (seg[0] === "skill" && seg[1]) {
       if (window.DEEP && window.DEEP[seg[1]]) return viewDeep(seg[1]);
+      if (reloadDeep(seg[1], route)) return viewSkill(data, seg[1]);
       return viewSkill(data, seg[1]);
     }
     if (seg[0] === "portfolio") return viewPortfolio(data);
