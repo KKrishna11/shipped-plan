@@ -125,3 +125,13 @@ s("agent-frameworks",
   "Most shipped agents are one model, four to eight tools and a state machine. Structure beats prompting once a process has steps that must not be skipped, money that needs a human, or a run that must survive a deploy.",
   "A support agent with four tools, a step budget, an approval gate on the money tool, a trace per run, and a resume after a kill, plus fifty eval cases built from its own failures.",
   "The failures are a loop with no step or cost ceiling, side effects that are not idempotent, tool output treated as instructions, and multi-agent designs where one agent with tools would have been enough.")
+
+s("vertex-ai",
+  "Projects, regions and the four objects, service accounts and IAM, Model Garden and Gemini on Vertex, custom training jobs, endpoints with autoscaling and traffic splits, batch prediction, pipelines with lineage, evaluation gates, monitoring, quotas and cost.",
+  "Vertex AI is Google Cloud's managed layer for the model lifecycle. The platform is four objects and a region; the bill is decided by minimum replicas, batch versus online, and whether anyone set a maximum.",
+  [("Vertex AI documentation", "https://cloud.google.com/vertex-ai/docs"),
+   ("Vertex AI Pipelines", "https://cloud.google.com/vertex-ai/docs/pipelines/introduction"),
+   ("Vertex AI quotas and limits", "https://cloud.google.com/vertex-ai/docs/quotas")],
+  "A managed platform trades a pager for a bill and a set of quotas. Most surprises on it are not the model: they are an endpoint kept warm for batch work, a missing maximum replica count, or a deploy with no evaluation gate.",
+  "A model deployed as a canary with a one-command rollback, a batch scoring job compared against an online loop in wall clock and cost, and a weekly pipeline whose evaluation gate is proven to fail on a worse model.",
+  "The failures are looping over an online endpoint for bulk scoring, hardcoded project and region with a key file in the repo, an endpoint with no minimum or no maximum replicas, and promoting a model because the training job succeeded.")
