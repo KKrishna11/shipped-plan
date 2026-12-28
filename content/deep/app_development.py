@@ -724,3 +724,118 @@ VIDEOS = {
     'why': 'A Flutter distribution walkthrough across stores. Treat store submission mechanics as platform-specific and confirm current signing and review rules.',
   },
 }
+
+# the four standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "Push notifications",
+  "body": "A push notification is a message to a service, not to a device: the app registers a device token with APNs or FCM, your backend stores the token against the user, and the send is a request to the platform that may or may not reach a phone that may or may not show it. Treat delivery as best effort, because that is what it is. Ask for the permission at the moment the user understands what it buys, never on first launch, and offer a way to turn categories off rather than one master switch. The token is not stable: it changes on reinstall, restore and some OS updates, so refresh it on every launch and delete the tokens the platform reports as unregistered. The payload is small and mostly a routing instruction: an id, a type, a deep link, and enough text for the lock screen. Put the sensitive content behind a fetch rather than in the payload, since a notification sits on a lock screen. On Android, route through notification channels so a user can silence one kind of message without silencing all of them.",
+  "code": r'''// client: register, refresh, and send the token to your backend
+import messaging from '@react-native-firebase/messaging';
+
+async function registerForPush(sendTokenToBackend) {
+  const status = await messaging().requestPermission();          // ask when it makes sense
+  if (status !== messaging.AuthorizationStatus.AUTHORIZED) return null;
+
+  const token = await messaging().getToken();
+  await sendTokenToBackend(token);                               // store per device
+
+  messaging().onTokenRefresh((next) => sendTokenToBackend(next)); // tokens rotate
+
+  messaging().onMessage(async (remote) => {
+    // foreground: the OS does not show it, so the app decides
+    showInAppBanner(remote.notification.title, remote.data.deepLink);
+  });
+}
+
+// server: a small payload that routes, and nothing sensitive on a lock screen
+const payload = {
+  token,
+  notification: { title: 'Order shipped', body: 'Arriving Thursday' },
+  data: { type: 'order', id: 'ord_01J8X4', deepLink: 'app://orders/ord_01J8X4' },
+  android: { priority: 'high', notification: { channelId: 'orders' } },
+};''',
+  "lang": "javascript"},
+ {"name": "Deep links",
+  "body": "A deep link is a URL that opens a screen inside the app rather than a page in a browser, and there are three ways to do it. A custom scheme (myapp://orders/42) is the easiest and the least safe, because any app can register the same scheme and receive the link. A verified link, Universal Links on iOS and App Links on Android, uses an https URL that the OS only opens in your app after it has fetched a file from your domain proving ownership, which is the version to ship. Deferred deep links handle the case where the app is not installed: the link goes to the store, the install happens, and the app reads the pending link on first launch, which needs a fingerprinting or attribution service because the OS will not do it for you. In code, the work is a router that maps a URL to a screen with parameters, one place that handles a link whether it arrived cold, warm or from a notification, and a fallback to the web page when the app cannot route it.",
+  "code": r'''// one router for cold start, warm start and notification taps
+import { Linking } from 'react-native';
+
+const ROUTES = [
+  { pattern: /^https:\/\/app\.example\.com\/orders\/([A-Za-z0-9_]+)$/,
+    screen: 'OrderDetail', params: (m) => ({ id: m[1] }) },
+  { pattern: /^https:\/\/app\.example\.com\/c\/([a-z0-9-]+)$/,
+    screen: 'Collection', params: (m) => ({ slug: m[1] }) },
+];
+
+export function route(url, navigate) {
+  const clean = url.split('?')[0];
+  for (const r of ROUTES) {
+    const m = clean.match(r.pattern);
+    if (m) return navigate(r.screen, r.params(m));
+  }
+  return navigate('WebFallback', { url });          // never a dead end
+}
+
+// cold start: the app was launched by the link
+Linking.getInitialURL().then((url) => url && route(url, navigate));
+
+// warm start: the app was already running
+Linking.addEventListener('url', ({ url }) => route(url, navigate));''',
+  "lang": "javascript"},
+ {"name": "Feature flags and remote config",
+  "body": "A feature flag decouples deploy from release, which is the property that makes mobile development bearable: you ship the code on the store schedule and turn it on when it is safe. Four kinds earn their keep. A release flag hides unfinished work behind a default of off. A kill switch turns a misbehaving feature off without a store review. An experiment flag splits traffic by a stable hash of the user id, so a user stays in one arm. A permission flag gates a feature by plan or role. The discipline that keeps this from collapsing is lifecycle: every flag has an owner, a default that is safe when the config service is unreachable, and a removal date, because a codebase with two hundred live flags is a codebase where nobody can tell what is on. Evaluate on the client for UI and on the server for anything that costs money or protects data, since a client flag is a suggestion a modified app can ignore. Cache the config, and always have the offline path defined.",
+  "code": r'''// a flag service with a safe default and a stable per-user bucket
+const DEFAULTS = { new_checkout: false, checkout_v2_pct: 0 };
+
+export async function loadFlags(userId) {
+  try {
+    const res = await fetch(`${CONFIG_URL}/flags?env=${ENV}`, { cache: 'no-store' });
+    return { ...DEFAULTS, ...(await res.json()) };      // defaults win if the service is down
+  } catch {
+    return DEFAULTS;                                    // offline: the shipped behaviour
+  }
+}
+
+export function inRollout(flag, userId, pct) {
+  let h = 0;
+  for (const ch of `${flag}:${userId}`) h = (h * 31 + ch.charCodeAt(0)) % 1000;
+  return h < pct * 10;                                  // same user, same arm, every launch
+}
+
+// usage: the flag decides presentation, the server decides money
+const flags = await loadFlags(user.id);
+if (flags.new_checkout && inRollout('new_checkout', user.id, flags.checkout_v2_pct)) {
+  return <NewCheckout />;
+}
+return <Checkout />;''',
+  "lang": "javascript"},
+ {"name": "Platform guidelines (HIG, Material)",
+  "body": "Every platform has a design language and a set of behaviours users have already learned, and a cross-platform app that ignores both feels foreign on both. The parts that matter most are not visual. Back navigation: Android has a system back gesture and a hardware back button, and an app that intercepts it without a way out traps the user. Permission prompts: iOS requires a purpose string and rejects vague ones at review, and Android wants the request tied to a visible action. Type and spacing scales that respect the system font size setting, because a user who set larger text did it because they need it. Touch targets around 44 points on iOS and 48 dp on Android, which is bigger than most designers draw. Dark mode as a real theme rather than an inverted filter. And the platform's own accessibility APIs, labels, roles and focus order, which are also what the screen reader uses. Sharing the business logic across platforms is right; sharing the navigation chrome is how an app ends up feeling wrong on both.",
+  "code": r'''// platform behaviours behind one interface, so the screens stay shared
+import { Platform, BackHandler, AccessibilityInfo } from 'react-native';
+
+export const chrome = {
+  touchTarget: Platform.select({ ios: 44, android: 48, default: 48 }),
+
+  // Android owns back; iOS expects a visible control and an edge swipe
+  useBackHandler(onBack) {
+    if (Platform.OS !== 'android') return () => {};
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      onBack();
+      return true;                       // handled, so the app does not exit
+    });
+    return () => sub.remove();
+  },
+
+  // respect the system font scale instead of hard-coding a size
+  scaled(base) {
+    const factor = PixelRatio.getFontScale();
+    return Math.min(base * factor, base * 1.6);   // a ceiling, so layouts do not break
+  },
+
+  announce(message) {
+    AccessibilityInfo.announceForAccessibility(message);   // the same path a screen reader uses
+  },
+};''',
+  "lang": "javascript"},
+]
