@@ -60,6 +60,10 @@ ALIAS_OF = {"transformer-architecture": "transformers-and-attention-mechanism"}
 # deep pages the sheet does not list, filed under the column they belong to
 DEEP_ONLY_CATEGORY = {
     "data-structures-and-algorithms": "Programming Languages",
+    "javascript-mechanics": "Programming Languages",
+    "python-mechanics": "Programming Languages",
+    "php-mechanics": "Programming Languages",
+    "java-mechanics": "Programming Languages",
     "laravel": "Backend Frameworks & Runtime",
     "system-design": "System Design",
 }
