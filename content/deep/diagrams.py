@@ -582,3 +582,43 @@ DIAGRAMS["regression-classification-and-clustering"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["neural-networks-and-backpropagation"] = {"concept": {
+    "The backward pass, in one paragraph and four lines": {
+        "svg": chain([
+            {"t": "Input batch", "s": "32 examples, 512 features", "f": "fails here: features not scaled, so the first layer saturates"},
+            {"t": "Forward through layers", "s": "matrix multiply, activation, repeat", "f": "fails here: no activation between layers, so depth collapses to one linear map"},
+            {"t": "Loss", "s": "cross-entropy on raw logits", "f": "fails here: softmax applied before the loss, and it plateaus at 2.3"},
+            {"t": "Backward pass", "s": "chain rule from the loss to every weight", "f": "fails here: gradients accumulate because zero_grad was never called"},
+            {"t": "Optimiser step", "s": "each weight moves against its gradient", "f": "fails here: learning rate too high, and the loss oscillates or diverges"},
+            {"t": "Next batch", "s": "repeat, and watch the loss curve", "f": "fails here: only training loss is watched, so overfitting looks like progress"},
+        ]),
+        "caption": "One training step, and the six places it silently goes wrong.",
+        "steps": steps(
+            ("Input batch", "carries the features for a handful of examples", "a tensor of shape (batch, features)", "features are unscaled, so a column in thousands dominates and the network learns from one feature: standardise before the first layer"),
+            ("Forward through layers", "composes matrix multiplies and activations", "logits, one row per example", "a missing activation between two linear layers makes the whole stack equivalent to one linear map: the network cannot learn interactions, and it looks like a capacity problem"),
+            ("Loss", "compares logits to labels and produces one number", "a scalar plus a gradient seed of 1.0", "softmax applied before CrossEntropyLoss squashes the logits and the loss sits at the value of guessing: pass raw logits"),
+            ("Backward pass", "applies the chain rule backwards, filling .grad on every parameter", "a gradient per weight", "gradients accumulate across steps because zero_grad was skipped, so the effective learning rate grows until the weights explode: zero at the top of every step"),
+            ("Optimiser step", "moves each weight a small step opposite its gradient", "new weights, and a loss that should fall", "the learning rate is too high and the loss oscillates or goes to NaN: sweep four values for a hundred steps and read the curve shape"),
+            ("Next batch", "repeats the loop, and the curve over epochs is the evidence", "training and validation loss, together", "only training loss is plotted, so memorisation looks like success: plot both, and keep the checkpoint with the best validation loss"),
+        ),
+    },
+    "Underfitting, overfitting, or a broken pipeline": {
+        "svg": chain([
+            {"t": "Loss will not fall", "s": "stuck at the value of guessing", "f": "fails here: it is treated as a capacity problem and the architecture is changed for two days"},
+            {"t": "Overfit ten examples", "s": "the smallest possible test of the pipeline", "f": "fails here: skipped, so the bug is never localised"},
+            {"t": "Still stuck", "s": "labels, shapes, loss input, zero_grad", "f": "fails here: a double softmax or misaligned labels sits behind a plausible-looking loss"},
+            {"t": "Now it memorises", "s": "the pipeline works, so the problem is modelling", "f": "fails here: training is stopped before the overfit test completes, so it stays ambiguous"},
+            {"t": "Train and validation gap", "s": "the honest measure of generalisation", "f": "fails here: only one curve is plotted, so the gap is invisible"},
+            {"t": "Regularise or grow", "s": "dropout and weight decay, or more capacity", "f": "fails here: capacity is added when the model was already overfitting"},
+        ]),
+        "caption": "The diagnosis order, and why the ten-example test comes before any architecture change.",
+        "steps": steps(
+            ("Loss will not fall", "is the symptom, and it is almost never the architecture", "a loss curve flat at the guessing value", "the team spends two days on layer counts and attention blocks: stop and run the pipeline checks first, because they take minutes"),
+            ("Overfit ten examples", "proves the model, the loss and the optimiser can learn at all", "a loss that reaches near zero on ten rows", "the test is skipped as 'not realistic', and the real bug stays hidden: ten examples is the fastest way to separate a pipeline bug from a modelling problem"),
+            ("Still stuck", "means the bug is in shapes, labels, the loss input or the gradient step", "a specific cause, found by inspection", "the labels are misaligned with the inputs, or softmax is applied before cross-entropy, and the loss sits at 2.3 for ten classes: check those four things in order"),
+            ("Now it memorises", "confirms the pipeline is sound, so the remaining question is capacity and data", "a working training loop", "training is stopped early because the loss 'looks good enough', leaving it unclear whether the model could learn: let the ten-example test finish"),
+            ("Train and validation gap", "tells you whether to regularise or to grow", "two curves with a measurable distance", "only the training curve is plotted, so the gap is invisible and the model ships overfitted: plot both every epoch"),
+            ("Regularise or grow", "is the last decision, made from the gap", "dropout, weight decay and more data, or more capacity", "capacity is added to a model that was already overfitting, which makes the gap worse: read the gap direction before changing anything"),
+        ),
+    },
+}}

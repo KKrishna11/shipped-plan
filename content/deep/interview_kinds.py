@@ -35,3 +35,6 @@ KINDS["supervised-and-unsupervised-learning"] = ["fundamentals", "fundamentals",
 
 KINDS["regression-classification-and-clustering"] = ["fundamentals", "fundamentals", "fundamentals", "debugging", "fundamentals",
                                                         "system design", "debugging", "debugging", "system design", "debugging"]
+
+KINDS["neural-networks-and-backpropagation"] = ["fundamentals", "fundamentals", "fundamentals", "fundamentals", "debugging",
+                                                 "debugging", "debugging", "system design", "fundamentals", "debugging"]
