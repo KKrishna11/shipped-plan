@@ -375,6 +375,58 @@ COMPANY = [
   ],
   "question": "Which of those three would a written attribute convention have prevented, and which needs a change to how the team reviews incidents?",
  },
+ {"title": "A platform team that runs telemetry for twelve product teams",
+  "context": "Four platform engineers own the collector fleet for a marketplace with twelve product teams, sixty services and three environments. Each team gets its own API key and its own environment so the bill can be split, and every trace passes through Refinery for tail sampling before it leaves the cluster. Their work is mostly the shared contract: what a span carries, what a team is allowed to sample away, and who pays for the volume.",
+  "flow": [
+   {"step": "Refinery in front of every collector, with a sampler chain that keeps the traces worth keeping and samples the rest by trace id.",
+    "code": r"""Sampler: rules_based
+  RulesVersion: 2
+  Rules:
+    - Name: keep_errors
+      SampleRate: 1
+      Conditions: [{Fields: {error: true}}]
+    - Name: keep_slow
+      SampleRate: 1
+      Conditions: [{Fields: {duration_ms: {gt: 2000}}}]
+    - Name: by_trace
+      Sampler: {Type: dynamic, SampleRate: 10, KeyFields: [trace.trace_id]}""",
+    "lang": "yaml"},
+   {"step": "The environment and the team come from the key at the collector, so no application decides which bucket its data lands in.",
+    "code": r"""processors:
+  attributes/team:
+    actions:
+      - {key: deployment.environment, value: "${TEAM_ENV}", action: upsert}
+      - {key: team.name, value: "${TEAM_NAME}", action: upsert}""",
+    "lang": "yaml"},
+   {"step": "A volume budget per team, written in the same file as the attribute convention, reviewed monthly against what was actually sent.",
+    "code": r"""team: checkout
+budget_gb_per_day: 40
+required: [service.name, http.route, team.name, deployment.environment, build.sha]
+forbidden: [request.body, user.email, authorization]""",
+    "lang": "bash"},
+   {"step": "The tail sampling policy is written down as a decision, so a team asking for full fidelity has something to argue with.",
+    "code": r"""kept at full rate: any trace with an error, any trace over 2s, any trace with a sampled-by attribute
+sampled 1 in 10: everything else
+revisit: after each incident, ask whether the sampler would have kept the trace that explained it""",
+    "lang": "bash"},
+   {"step": "A weekly review of the queries that came back empty, since an empty answer is a missing field far more often than a missing event.",
+    "code": r"""# for each empty result: was the field absent, misspelled, or never on that service?
+# the fix is a line in the required list, or a rename with a dual write period""",
+    "lang": "bash"},
+  ],
+  "failures": [
+   {"what": "A one hour error spike left almost no trace of itself in the data",
+    "why": "The application sampled at 1 in 10 before the span ever reached the collector. Errors were dropped at the source, so no sampler downstream could recover them, and the incident review had counts from the error tracker and no traces to read.",
+    "fix": "Application sampling removed for the paths that can fail, with the keep errors decision moved to Refinery where the whole trace is visible. The rule is now that anything a sampler can drop must be decided where the error flag exists."},
+   {"what": "A waterfall for a slow request showed two spans and no obvious gap",
+    "why": "One service had its environment set in code and the rest took it from the collector, so half the spans landed in a different environment. The trace id was the same and the join found only what shared the environment.",
+    "fix": "The environment is set once, in the collector, from the team key, and the application sends no environment header at all. A CI check fails a service that sets the attribute itself."},
+   {"what": "Every saved query for one team returned nothing after a release",
+    "why": "The team renamed customer.id to cust_id in their instrumentation. Queries name fields, so the saved queries returned empty results rather than an error, and the team spent a morning believing the data had stopped arriving.",
+    "fix": "Field names in the required list are versioned, a rename needs a dual write period of one release, and a nightly job runs each team's saved queries and alerts when one returns nothing."},
+  ],
+  "question": "Which of those three would a versioned attribute contract have prevented, and which one needs the sampling decision moved rather than the field fixed?",
+ },
 ]
 
 PROJECTS = [
