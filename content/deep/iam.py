@@ -17,7 +17,7 @@ PAGE = {
  },
  'concepts': [
   {'name': 'Users, groups, roles and the difference that matters',
-   'body': 'A user is a long-lived identity with credentials: a password, or an access key, or both. A group is a bag of users for attaching policies, and it grants nothing by itself. A role is an identity with no credentials of its own: something assumes it and receives temporary credentials, so access expires and is attributable. For anything that runs code, a role is the right answer, and a user with an access key is a liability with a rotation schedule.',
+   'body': 'A user is a long-lived identity with credentials: a password, or an access key, or both. A group is a bag of users for attaching policies, and it grants nothing by itself. A role is an identity with no credentials of its own: something assumes it and receives temporary credentials, so access expires and is attributable. For anything that runs code, a role is the right answer, and a user with an access key is a liability with a rotation schedule. The distinction that catches people out is what a group can do for a role: nothing. Groups only hold users, so a policy attached to a group never reaches a role, and a team that runs entirely on roles gets no benefit from groups at all. The second distinction is attribution: a role session is assumed by a principal you can name in a log, which is why "who did this" has an answer at all.',
    'lang': 'bash',
    'code': """# A role for a service, with a trust policy that says who may assume it
 aws iam create-role --role-name app-s3-read --assume-role-policy-document '{
@@ -28,7 +28,7 @@ aws iam create-role --role-name app-s3-read --assume-role-policy-document '{
 # A user is the thing to avoid for workloads: long-lived credentials by design
 aws iam list-users --query 'Users[].[UserName,CreateDate]' --output table"""},
   {'name': 'Policies: allow, deny and the evaluation logic',
-   'body': 'Every request is evaluated against identity policies, resource policies, permission boundaries, session policies and service control policies. The rules are: an explicit deny anywhere wins, an allow must come from somewhere, and a permission boundary or an SCP can cap what an allow is worth. That is why a policy that looks correct can still fail: the identity allows it and an SCP denies it, or the boundary does not include it. Reading a failure means finding every layer, not just the policy you wrote.',
+   'body': 'Every request is evaluated against identity policies, resource policies, permission boundaries, session policies and service control policies. The rules are: an explicit deny anywhere wins, an allow must come from somewhere, and a permission boundary or an SCP can cap what an allow is worth. That is why a policy that looks correct can still fail: the identity allows it and an SCP denies it, or the boundary does not include it. Reading a failure means finding every layer, not just the policy you wrote. The order is fixed and it is not the order of your document: an explicit deny is evaluated before any allow, and allows are not ranked, so a later statement does not override an earlier one. Two policies that each look permissive can therefore combine into a denial, and the only reliable answer to "why was this denied" is a simulation that names the layer that decided.',
    'lang': 'bash',
    'code': """# Why was this call denied? Simulate it rather than guessing
 aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::123456789012:role/app \\
@@ -38,7 +38,7 @@ aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::123456789012:
 # The answer names the decision and the policy that made it
 # {"EvalDecision": "implicitDeny", "MatchedStatements": []}"""},
   {'name': 'Resource ARNs and least privilege in practice',
-   'body': 'A statement names actions and resources, and the resource is where least privilege actually lives: s3:GetObject on a bucket ARN prefix rather than on all buckets, dynamodb:Query on one table ARN rather than every table. Some actions do not support resource-level permissions, and the policy has to use a wildcard, which is a documented fact rather than laziness. The practical method is to start from the calls the code makes, deny everything else, and widen one action at a time with the denial in the log as the evidence.',
+   'body': 'A statement names actions and resources, and the resource is where least privilege actually lives: s3:GetObject on a bucket ARN prefix rather than on all buckets, dynamodb:Query on one table ARN rather than every table. Some actions do not support resource-level permissions, and the policy has to use a wildcard, which is a documented fact rather than laziness. The practical method is to start from the calls the code makes, deny everything else, and widen one action at a time with the denial in the log as the evidence. An ARN is also where a typo is silent: a policy scoped to arn:aws:s3:::app-data/report/* grants nothing and reads as correct in review. Copy the ARN from the resource rather than from memory, and keep the bucket and the objects in separate statements, because ListBucket applies to the bucket while GetObject applies to the keys inside it.',
    'lang': 'bash',
    'code': """{
   "Version": "2012-10-17",
@@ -52,7 +52,7 @@ aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::123456789012:
   ]
 }"""},
   {'name': 'Roles for services: instance profiles, task roles and OIDC',
-   'body': 'The mechanism differs by compute type and the principle is the same: the platform gives the workload a role and the workload gets temporary credentials. An EC2 instance uses an instance profile, an ECS task uses a task role, a Lambda function uses an execution role, and a Kubernetes pod uses a service account mapped to a role through OIDC. A CI pipeline running outside AWS uses OIDC federation rather than a stored key, which is the single biggest reduction in credential risk most teams can make.',
+   'body': 'The mechanism differs by compute type and the principle is the same: the platform gives the workload a role and the workload gets temporary credentials. An EC2 instance uses an instance profile, an ECS task uses a task role, a Lambda function uses an execution role, and a Kubernetes pod uses a service account mapped to a role through OIDC. A CI pipeline running outside AWS uses OIDC federation rather than a stored key, which is the single biggest reduction in credential risk most teams can make. What to check in each case is the trust policy rather than the permission policy: an instance profile, a task role and a pod identity all fail the same way when the trust relationship names the wrong service principal or the wrong account. Code that works on a laptop and fails in the cluster is usually a trust or an environment question, because the process is asking for credentials and receiving a different identity than the one it had locally.',
    'lang': 'bash',
    'code': """# A GitHub Actions workflow assuming a role with no stored secret
 # (the trust policy allows the repo and branch, not a key)
@@ -64,7 +64,7 @@ aws iam create-role --role-name gh-deploy --assume-role-policy-document '{
     "Condition": {"StringEquals": {"token.actions.githubusercontent.com:aud": "sts.amazonaws.com"},
                   "StringLike": {"token.actions.githubusercontent.com:sub": "repo:org/repo:ref:refs/heads/main"}}}]}'"""},
   {'name': 'Cross-account access and trust policies',
-   'body': 'Cross-account access needs two things: the trusting account role must have a trust policy naming the other account, and the calling identity must be allowed to assume it. That is a common failure: the trust policy is right and the caller lacks sts:AssumeRole, or the other way round. A trust policy is also an authorisation surface, so a wildcard principal in one is an open door; scope it to an account, a role, or a federated subject, and use ExternalId for third parties so a confused-deputy attack is not trivial.',
+   'body': 'Cross-account access needs two things: the trusting account role must have a trust policy naming the other account, and the calling identity must be allowed to assume it. That is a common failure: the trust policy is right and the caller lacks sts:AssumeRole, or the other way round. A trust policy is also an authorisation surface, so a wildcard principal in one is an open door; scope it to an account, a role, or a federated subject, and use ExternalId for third parties so a confused-deputy attack is not trivial. The trace for a failure is short and worth learning: the caller sts:AssumeRole, then the session own call, then the resource policy if there is one. CloudTrail records the assume in the trusting account and the resource call in the resource account, so a failure that appears in neither log never got past the SDK.',
    'lang': 'bash',
    'code': """{
   "Version": "2012-10-17",
@@ -80,7 +80,7 @@ aws iam create-role --role-name gh-deploy --assume-role-policy-document '{
 # "Action": "sts:AssumeRole", "Resource": "arn:aws:iam::111122223333:role/shared-reader"
 """},
   {'name': 'Permission boundaries and service control policies',
-   'body': 'A permission boundary is a managed policy attached to an identity that caps what its identity policies can allow: the effective permission is the intersection. It is how you let a team create roles with boundaries without letting them create an administrator. A service control policy does the same at the organisation level across accounts, and it applies to the root user too. Both are guardrails that do not grant anything, and both surprise people who expect an allow to be an allow.',
+   'body': 'A permission boundary is a managed policy attached to an identity that caps what its identity policies can allow: the effective permission is the intersection. It is how you let a team create roles with boundaries without letting them create an administrator. A service control policy does the same at the organisation level across accounts: it applies to every principal in a member account, including that account root user, and it does not apply to the management account at all. Both are guardrails that do not grant anything, and both surprise people who expect an allow to be an allow.',
    'lang': 'bash',
    'code': """# A boundary that caps a team to the services their service uses
 aws iam create-policy --policy-name team-boundary --policy-document '{
@@ -95,7 +95,7 @@ aws iam create-policy --policy-name team-boundary --policy-document '{
     "Action": ["organizations:LeaveOrganization", "cloudtrail:StopLogging"], "Resource": "*"}]
 }"""},
   {'name': 'Access keys, rotation and the end of long-lived credentials',
-   'body': 'An access key is a permanent credential until it is deleted or rotated, and it works from anywhere on the internet. Most real incidents in AWS start with one: committed to a repository, pasted into a chat, baked into an image, or left in a CI variable. The work is to find them, replace each with a role or federation, and then make creating one hard: an SCP that denies iam:CreateAccessKey for everyone but a break-glass role is a strong, simple control.',
+   'body': 'An access key is a permanent credential until it is deleted or rotated, and it works from anywhere on the internet. Most real incidents in AWS start with one: committed to a repository, pasted into a chat, baked into an image, or left in a CI variable. The work is to find them, replace each with a role or federation, and then make creating one hard: an SCP that denies iam:CreateAccessKey for everyone but a break-glass role is a strong, simple control. The inventory is the first step and the last: keys with their age and last use, sorted by risk, with a written rule for what counts as unused. A key nobody has used in ninety days is a candidate for deactivation, which is reversible, and deletion comes later, once the last use is old enough to be evidence.',
    'lang': 'bash',
    'code': """# Find keys and their age: anything over 90 days is a finding
 aws iam list-users --query 'Users[].UserName' --output text | tr '\\t' '\\n' | while read u; do
@@ -107,10 +107,10 @@ done
 {"Effect": "Deny", "Action": "iam:CreateAccessKey", "Resource": "*",
  "Condition": {"ArnNotEquals": {"aws:PrincipalArn": "arn:aws:iam::123456789012:role/break-glass"}}}"""},
   {'name': 'Auditing: CloudTrail, Access Analyzer and the questions to ask',
-   'body': 'CloudTrail records who called which API, from where, with what result, and it is the only way to answer "who deleted that" or "did this key get used". Access Analyzer finds resources shared outside the account, unused permissions, and policies that grant more than the recorded activity needs. The questions worth asking on a schedule are: which keys were used in the last 90 days, which roles have never been assumed, which buckets are public, and which policies contain a wildcard action on a wildcard resource.',
+   'body': 'CloudTrail records who called which API, from where, with what result, and it is the only way to answer "who deleted that" or "did this key get used". Access Analyzer finds resources shared outside the account, unused permissions, and policies that grant more than the recorded activity needs. The questions worth asking on a schedule are: which keys were used in the last 90 days, which roles have never been assumed, which buckets are public, and which policies contain a wildcard action on a wildcard resource. The audit is only worth running if each finding has an owner and a date attached to it, because a finding nobody owns becomes a dashboard nobody reads, which is worse than no dashboard: it looks like control.',
    'lang': 'bash',
    'code': """# Was this key ever used? An unused key is a liability with no upside.
-aws iam get-access-key-last-used --access-key-id AKIA...
+aws iam get-access-key-last-used --access-key-id AKIAIOSFODNN7EXAMPLE
 
 # Unused permissions, generated from real CloudTrail activity
 aws accessanalyzer start-policy-generation --policy-generation-details '{
@@ -120,6 +120,215 @@ aws accessanalyzer start-policy-generation --policy-generation-details '{
 aws iam list-policies --scope Local --query 'Policies[].Arn' --output text | tr '\\t' '\\n' | while read p; do
   aws iam get-policy-version --policy-arn "$p" --version-id "$(aws iam get-policy --policy-arn "$p" --query 'Policy.DefaultVersionId' --output text)" \\
     --query 'PolicyVersion.Document' --output json | grep -q '"Action": "\\*"' && echo "$p"
+done"""},
+  {'name': 'The policy document: what each field does, and the two that surprise people',
+   'body': 'A policy is a JSON document with a version and a list of statements. Each statement carries an optional Sid for readability, an Effect of Allow or Deny, one or more actions, one or more resources, and an optional condition. An action is service:Operation, and a wildcard inside the name is a real wildcard: s3:Get* matches every read action in S3, which is wider than it reads. The resource is an ARN, and that is where a permission is actually scoped. Two fields surprise people. NotAction and NotResource invert the match, so a statement with NotAction allows everything except the action named, which is almost never how a reviewer reads it. The version string is the policy language version rather than a schema you choose per statement, and 2012-10-17 is the current one. A document that fails to parse is almost always a trailing comma or a missing statement list, and the API rejects the whole document instead of ignoring the bad statement.',
+   'lang': 'json',
+   'code': """{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadReportsOverTls",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::app-data/reports/*",
+      "Condition": {"Bool": {"aws:SecureTransport": "true"}}
+    },
+    {
+      "Sid": "NeverOpenABucketToTheWorld",
+      "Effect": "Deny",
+      "Action": ["s3:PutBucketPolicy", "s3:PutBucketAcl"],
+      "Resource": "*"
+    }
+  ]
+}"""},
+  {'name': 'Condition keys that do the real work',
+   'body': 'Conditions are where a policy stops being a list of nouns and becomes a rule. The keys worth knowing are aws:SecureTransport for TLS, aws:RequestedRegion for where a call lands, aws:PrincipalOrgID for anything that must stay inside the organisation, aws:PrincipalTag and aws:ResourceTag for attribute based access, aws:SourceVpc and aws:SourceVpce for calls that must arrive through a private endpoint, and aws:CalledVia for calls a service makes on your behalf. Operators matter as much as keys: StringEquals, StringLike, ArnLike, Bool, NumericLessThan, DateGreaterThan, Null, and the IfExists variants, which are how a condition also matches a principal where the key is absent. A condition on an allow narrows it; a condition on a deny creates a guardrail that survives the next allow someone adds. Two keys are weaker than they look. aws:SourceIp is not a boundary once traffic arrives through a proxy or a VPC endpoint, and aws:userid is an opaque identifier rather than a name.',
+   'lang': 'json',
+   'code': """{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Sid": "OnlyInsideTheOrganisation", "Effect": "Deny", "Action": "*", "Resource": "*",
+     "Condition": {"StringNotEquals": {"aws:PrincipalOrgID": "o-example123"}}},
+    {"Sid": "OnlyInMumbai", "Effect": "Deny", "Action": "*", "Resource": "*",
+     "Condition": {"StringNotEquals": {"aws:RequestedRegion": "ap-south-1"}}}
+  ]
+}"""},
+  {'name': 'Identity policies and resource policies are two different doors',
+   'body': 'An identity policy is attached to a principal: a user, a role, a group. A resource policy is attached to the resource and names the principals it trusts. In the same account either one can grant access, which is why a bucket policy naming a role works even when the role itself has no S3 permission. Across accounts both sides have to allow: the resource policy names the other account principal, and the caller identity policy allows the action. A resource policy is also the only way to grant anonymous access, because Principal can be a wildcard, and that is exactly how a bucket becomes public. Some services are resource policy first and barely work without one: S3, SQS, SNS, KMS, Lambda permissions and Secrets Manager all have a resource side that decides who may call them, so an identity policy alone is half an answer.',
+   'lang': 'json',
+   'code': """{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AllowTheAnalyticsRoleInAnotherAccount",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::222233334444:role/analytics"},
+      "Action": ["s3:ListBucket"],
+      "Resource": "arn:aws:s3:::app-data"
+    },
+    {
+      "Sid": "AllowTheAnalyticsRoleToReadObjects",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::222233334444:role/analytics"},
+      "Action": ["s3:GetObject"],
+      "Resource": "arn:aws:s3:::app-data/reports/*"
+    }
+  ]
+}"""},
+  {'name': 'KMS key policies: why s3:GetObject is not enough',
+   'body': 'An encrypted object needs two permissions, and the second one is the one that gets forgotten. s3:GetObject lets the caller read the object; kms:Decrypt on the key lets it unwrap the data key that decrypts the bytes. The key policy is the root of trust for a KMS key. The default key policy contains a statement that delegates to IAM policies in the account, and removing that statement is how a key becomes usable only by the principals the key policy names directly. Grants are the other mechanism, and services create them on your behalf. The failure is distinctive once you have seen it: S3 returns AccessDenied with a KMS error code, and CloudTrail shows a Decrypt event that failed. Server side encryption with S3 managed keys never produces this, because the key belongs to the service, which is why a team can go a year without meeting a key policy and then lose an afternoon to one.',
+   'lang': 'json',
+   'code': """{
+  "Sid": "LetTheReportJobUseThisKey",
+  "Effect": "Allow",
+  "Principal": {"AWS": "arn:aws:iam::111122223333:role/report-job"},
+  "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
+  "Resource": "*"
+}"""},
+  {'name': 'Temporary credentials: STS, session duration and chaining',
+   'body': 'AssumeRole returns an access key, a secret key, a session token and an expiry. The token is what makes the credential temporary, and every request signed with it carries the token. The default duration is one hour, capped by the role maximum session duration, which can be raised to twelve hours. Chaining, which means using one role credentials to assume another role, is capped at one hour regardless of the setting. SDKs refresh credentials for you when they come from a provider chain: an instance profile, a task role, a web identity token, an SSO session. Hand rolled refresh is where expiry bugs come from, so let the SDK own it. A session policy can narrow a session below what the role allows, which is how a service hands a job a narrower credential than the role it assumed.',
+   'lang': 'python',
+   'code': """import boto3
+
+ROLE_ARN = "arn:aws:iam::111122223333:role/report-job"
+
+
+def s3_as_role(session_name, seconds=3600):
+    sts = boto3.client("sts")
+    creds = sts.assume_role(
+        RoleArn=ROLE_ARN,
+        RoleSessionName=session_name,
+        DurationSeconds=seconds,
+    )["Credentials"]
+    print("expires at", creds["Expiration"].isoformat())
+    return boto3.client(
+        "s3",
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds["SessionToken"],
+    )
+
+
+if __name__ == "__main__":
+    client = s3_as_role("report-job-local")
+    page = client.list_objects_v2(Bucket="app-data", Prefix="reports/")
+    for obj in page.get("Contents", []):
+        print(obj["Key"], obj["Size"])"""},
+  {'name': 'The root user, and how to make it almost unusable',
+   'body': 'The root user is the account itself, not an administrator inside it. It can do things no other principal can: close the account, change the account name or email, change the support plan, and restore access when an identity policy denies everything. It is not constrained by service control policies, so a guardrail that stops an administrator does not stop root. That combination is why the standard advice is blunt: no access keys on root, MFA on root, the password stored somewhere a human cannot paste it from a chat, and root used only for the handful of tasks that require it. Everything an engineer needs day to day belongs in a role. An access key on the root user is the worst credential in an AWS account, because nobody can scope it down and nobody but root can revoke it.',
+   'lang': 'bash',
+   'code': """# the two numbers that describe how exposed the root user is
+aws iam get-account-summary \\
+  --query 'SummaryMap.{rootKeys:AccountAccessKeysPresent,rootMfa:AccountMFAEnabled}'
+
+# after hardening, the answer is {"rootKeys": 0, "rootMfa": 1}
+# and the password plus the MFA device live somewhere a person cannot paste them from"""},
+  {'name': 'MFA for people, and MFA for specific calls',
+   'body': 'MFA on the console session and MFA on an API call are two different facts. A person who signs in with MFA has a session where aws:MultiFactorAuthPresent is true. A long lived access key, and a role session assumed without MFA, do not carry the key at all. To require MFA for sensitive calls, deny when the key is false using BoolIfExists, because that operator also matches a principal where the key is missing; the plain Bool operator quietly does nothing for a missing key, which is the classic silent failure. A caller that needs to pass such a policy gets an MFA session from GetSessionToken with the device serial number and a code, or assumes a role whose trust policy requires MFA. Both produce temporary credentials with the flag set, and both expire, which is the part that makes the policy worth having.',
+   'lang': 'json',
+   'code': """{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SensitiveActionsNeedMfa",
+      "Effect": "Deny",
+      "Action": ["iam:*", "organizations:*", "s3:DeleteBucket"],
+      "Resource": "*",
+      "Condition": {"BoolIfExists": {"aws:MultiFactorAuthPresent": "false"}}
+    }
+  ]
+}"""},
+  {'name': 'Federation instead of users: SAML, OIDC and Identity Center',
+   'body': 'People should not have IAM users. They should sign in to an identity provider and exchange that sign in for a role session. Three shapes cover almost everything: SAML 2.0 for a corporate provider, OIDC for providers and for workloads such as a CI system, and IAM Identity Center for workforce access across many accounts through permission sets. The trust policy is where the control lives, and the subject condition is the part that matters: a repository and a branch for a pipeline, a group or an audience for a workforce provider. Without a tight subject condition, a token from another project can assume the same role, which turns a federation setup into a wildcard principal with extra steps. The other half is lifecycle: when someone leaves, access ends at the provider, which is a property an IAM user can never give you.',
+   'lang': 'bash',
+   'code': """# a CI job exchanges its OIDC token for a role session; nothing is stored
+export ROLE=arn:aws:iam::111122223333:role/gh-deploy
+export TOKEN_FILE=/tmp/oidc-token.jwt
+
+aws sts assume-role-with-web-identity \\
+  --role-arn "$ROLE" \\
+  --role-session-name "build-${GITHUB_RUN_ID}" \\
+  --web-identity-token "$(cat "$TOKEN_FILE")" \\
+  --query 'Credentials.{key:AccessKeyId,expires:Expiration}' --output json"""},
+  {'name': 'Tags and ABAC: one policy instead of a list of ARNs',
+   'body': 'Attribute based access control replaces a list of resources with a rule about them. Tag the principals with a team, tag the resources with a team, and write one statement that compares the two. The policy then covers every resource the team creates, without an edit per bucket or table. Three things have to be true for it to work. Tag keys are consistent, because a typo in a tag is a silent denial. Tags are set at creation, which is what aws:RequestTag and aws:TagKeys conditions on the create calls enforce. And the tags that drive access are protected, so a team cannot retag a resource into someone else namespace. Session tags from an identity provider arrive as aws:PrincipalTag, which is how the same rule covers federated people. The failure mode is quiet: an untagged resource is denied, which is the correct default and a surprise the first time a new bucket is unreadable.',
+   'lang': 'json',
+   'code': """{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SameTeamOnly",
+      "Effect": "Allow",
+      "Action": ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem"],
+      "Resource": "arn:aws:dynamodb:ap-south-1:111122223333:table/*",
+      "Condition": {
+        "StringEquals": {"aws:ResourceTag/team": "${aws:PrincipalTag/team}"}
+      }
+    }
+  ]
+}"""},
+  {'name': 'The confused deputy, and what ExternalId actually prevents',
+   'body': 'When a vendor assumes a role in your account on your behalf, the role has to know which customer the call is for. Without that, the vendor process can be tricked into using your role for another customer request, which is the confused deputy problem. The identifier is sts:ExternalId, a value the vendor generates per customer that only you and they know. It is not a secret in the cryptographic sense; it is a value a third party who can start the assume call cannot guess. Put it in a condition on the trust policy, scope the principal to the vendor account or to a specific role in it, and give each customer their own role rather than one role with a wildcard principal. Review these by hand, because Access Analyzer flags a wildcard principal but not a trust policy that names the right account and forgets the identifier.',
+   'lang': 'json',
+   'code': """{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:aws:iam::999988887777:role/vendor-agent"},
+      "Action": "sts:AssumeRole",
+      "Condition": {"StringEquals": {"sts:ExternalId": "tenant-42-c1f4e2b8"}}
+    }
+  ]
+}"""},
+  {'name': 'Guardrails: the denies that hold against future allows',
+   'body': 'An allow grants one thing. A deny removes one thing from every allow that will ever exist, which makes it the right shape for a guardrail. Keep the set small and each one named: no leaving the organisation, no disabling of the audit and detection services, no public bucket policies, no unencrypted uploads, no plain HTTP, no new access keys. Put the organisation wide ones in a service control policy and the role specific ones in a permission boundary, so a role created next year inherits the limit without anyone remembering. Every deny needs a test that proves it denies and a test that proves the legitimate path still works, because a deny with a typo in the action name silently does nothing, and a deny with the wrong condition silently blocks a deployment at the worst possible moment. Treat a new deny as a change with a rollback plan, not as a comment inside a policy.',
+   'lang': 'json',
+   'code': """{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "NoUnencryptedUploads",
+      "Effect": "Deny",
+      "Action": "s3:PutObject",
+      "Resource": "arn:aws:s3:::app-data/*",
+      "Condition": {"StringNotEquals": {"s3:x-amz-server-side-encryption": "aws:kms"}}
+    },
+    {
+      "Sid": "NoPlainHttp",
+      "Effect": "Deny",
+      "Action": "*",
+      "Resource": "*",
+      "Condition": {"Bool": {"aws:SecureTransport": "false"}}
+    }
+  ]
+}"""},
+  {'name': 'Policy as code, and testing a policy before it ships',
+   'body': 'A policy written in the console exists in one account and nowhere else, which means it cannot be reviewed, diffed, or rebuilt after a disaster. Write policies in the repository next to the resource they belong to, generate them from the infrastructure tool policy document type where the tool has one, and review a change with someone who understands the workload. Three checks pay for themselves before merge: validate the document for errors, simulate the specific call the service makes and read the decision, and confirm that an action which should stay denied is still denied. Keep the simulation input in the test, because it doubles as documentation of what the service is allowed to do. What you are buying is not tidiness. It is the ability to answer what this role could do last Tuesday, and the ability to rebuild the account from the repository.',
+   'lang': 'bash',
+   'code': """# the policy lives in the repo next to the service that uses it
+aws accessanalyzer validate-policy \\
+  --policy-type IDENTITY_POLICY \\
+  --policy-document file://policy/reports-read.json \\
+  --query 'findings[].[findingType,issueCode,learnMoreLink]' --output table
+
+# the call the service actually makes, and the decision it gets
+aws iam simulate-principal-policy \\
+  --policy-source-arn arn:aws:iam::111122223333:role/report-job \\
+  --action-names s3:GetObject s3:PutObject \\
+  --resource-arns arn:aws:s3:::app-data/reports/2026.csv \\
+  --query 'EvaluationResults[].[EvalActionName,EvalDecision]' --output table"""},
+  {'name': 'Policy size limits, and why the answer is another role',
+   'body': 'Policy documents have documented size limits: a managed policy is capped at 6,144 characters, an identity can carry a limited number of managed policies, and a trust policy has its own smaller cap. When a team approaches the limit the first instinct is to collapse actions into wildcards, which is the exact moment the permission stops being reviewable. The structural answer is usually better: split one large role into roles with one job each, or move a block that several roles share into a managed policy attached to all of them. AWS managed policies are a convenient starting point and a poor contract, because AWS can widen them between your deploys, so copy the statements you need into a policy you own. A policy that has to be three documents long is telling you the workload is doing three jobs.',
+   'lang': 'bash',
+   'code': """# how close is each local policy to the documented size limit
+aws iam list-policies --scope Local --query 'Policies[].[PolicyName,Arn]' --output text |
+while read -r name arn; do
+  version=$(aws iam get-policy --policy-arn "$arn" --query 'Policy.DefaultVersionId' --output text)
+  size=$(aws iam get-policy-version --policy-arn "$arn" --version-id "$version" \\
+    --query 'PolicyVersion.Document' --output json | wc -c)
+  printf '%-40s %6s bytes\n' "$name" "$size"
 done"""},
  ],
  'worked': [
@@ -133,14 +342,14 @@ done"""},
     {'text': 'Deploy it and let the denials show what was missed, instead of pre-widening.',
      'code': """-- AccessDenied in the logs for one action -> add that action only"""},
     {'text': 'Simulate the policy before and after to record what changed.',
-     'code': """aws iam simulate-principal-policy --policy-source-arn arn:...:role/reporting \\
+     'code': """aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::123456789012:role/reporting \\
   --action-names s3:DeleteObject --resource-arns arn:aws:s3:::app-data/reports/x.csv"""}],
    'final': 'A policy built from observed calls, a resource prefix instead of a wildcard, and a recorded simulation. The next audit reads one statement instead of a wildcard.'},
   {'title': 'A denial that made no sense',
    'problem': 'A developer has an identity policy allowing s3:PutObject on a bucket and still gets AccessDenied. The policy is attached, the bucket exists, and nothing in the console explains it.',
    'steps': [
     {'text': 'Simulate the call and read the decision, not the policy.',
-     'code': """aws iam simulate-principal-policy --policy-source-arn arn:...:role/dev \\
+     'code': """aws iam simulate-principal-policy --policy-source-arn arn:aws:iam::123456789012:role/dev \\
   --action-names s3:PutObject --resource-arns arn:aws:s3:::app-data/out/x.json"""},
     {'text': 'Look for a layer above the identity: a boundary, an SCP, or a bucket policy deny.',
      'code': """-- EvalDecision implicitDeny with MatchedStatements: [] -> the allow is capped"""},
@@ -159,7 +368,7 @@ done"""},
     {'text': 'Change the pipeline to assume the role, then delete the stored key.',
      'code': """permissions: id-token: write; aws-actions/configure-aws-credentials@v4 with role-to-assume"""},
     {'text': 'Confirm the old key is gone and unused.',
-     'code': """aws iam get-access-key-last-used --access-key-id AKIA...   -- then delete"""}],
+     'code': """aws iam get-access-key-last-used --access-key-id AKIAIOSFODNN7EXAMPLE   -- then delete"""}],
    'final': 'No stored secret, a credential that expires in an hour, and a trust policy that ties the role to one repo and branch. The biggest single credential risk in most accounts removed in one change.'},
   {'title': 'Finding the keys that should not exist',
    'problem': 'An account has been running for years. Nobody knows how many access keys exist, which are used, or which belong to people who left.',
@@ -169,7 +378,7 @@ done"""},
     {'text': 'Separate the used from the unused: the unused ones are pure liability.',
      'code': """-- last used 200 days ago, or never"""},
     {'text': 'Deactivate rather than delete first, and watch for breakage for a week.',
-     'code': """aws iam update-access-key --access-key-id AKIA... --status Inactive"""},
+     'code': """aws iam update-access-key --access-key-id AKIAIOSFODNN7EXAMPLE --status Inactive"""},
     {'text': 'Delete, and add the SCP that stops new ones being created casually.',
      'code': """Deny iam:CreateAccessKey except for the break-glass role"""}],
    'final': 'A list with ages and last use, keys deactivated before deletion, and a control that stops the problem coming back. The audit answer is now a query, not an investigation.'},
@@ -195,6 +404,58 @@ done"""},
    'wrong': """a team that can create roles with any policy attached""",
    'right': """iam:CreateRole with the permissions-boundary condition, so no role exceeds the boundary""",
    'why': 'Anyone who can create a role and attach a policy can grant themselves administrator, so the boundary is what makes delegated role creation safe. You catch it by attempting it: create a role as a team member and check whether you can attach an admin policy.'},
+  {'title': 'Reading a NotAction statement as a narrow one',
+   'wrong': '{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}  // reads as "this excludes IAM"',
+   'right': """{"Effect": "Allow", "Action": ["s3:GetObject"], "Resource": "arn:aws:s3:::app-data/reports/*"}""",
+   'why': 'NotAction allows everything except the named actions, so that statement grants the whole account minus IAM, which is close to administrator. You catch it by reading the statement as a negation out loud, and by preferring an explicit action list with a deny for the thing you actually want to exclude.'},
+  {'title': 'Using Bool for an MFA condition',
+   'wrong': """"Condition": {"Bool": {"aws:MultiFactorAuthPresent": "false"}}""",
+   'right': """"Condition": {"BoolIfExists": {"aws:MultiFactorAuthPresent": "false"}}""",
+   'why': 'When the key is absent, which is the case for a long lived access key, a Bool condition evaluates to false and the deny never fires, so the guardrail protects exactly the sessions that already had MFA. You catch it by testing the policy with an access key rather than with your own MFA session.'},
+  {'title': 'Expecting an identity policy to open a bucket in another account',
+   'wrong': """add s3:GetObject to the caller role and assume the read will work""",
+   'right': """also add a bucket policy naming arn:aws:iam::222233334444:role/analytics""",
+   'why': 'Across accounts both doors have to open, and the error looks identical to a missing identity permission. You catch it by checking the resource policy first when the caller is in a different account, because that is the half nobody wrote.'},
+  {'title': 'Debugging a KMS denial as an S3 problem',
+   'wrong': """AccessDenied on GetObject -> widen the S3 policy -> still denied""",
+   'right': """grant kms:Decrypt on the key policy or a grant for the same principal""",
+   'why': 'An encrypted object needs the object permission and the key permission, and S3 reports both as an access denial on the object. You catch it by looking for a failed Decrypt event in CloudTrail next to the failed GetObject, which names the service that actually said no.'},
+  {'title': 'Caching assumed credentials until they expire',
+   'wrong': """write the keys to a file at deploy time and read them for the life of the host""",
+   'right': """use the SDK provider chain, or refresh before Expiration""",
+   'why': 'A job that outlives its session fails with ExpiredToken partway through, which reads like a permissions bug and is a clock bug. You catch it by logging the expiry next to the work, and by never storing a session token anywhere that does not refresh it.'},
+  {'title': 'Using the root user for day to day work',
+   'wrong': """an access key on root, in a CI variable, because it always works""",
+   'right': """a role assumed through OIDC, with root kept for the tasks only root can do""",
+   'why': 'Root cannot be scoped down, is not stopped by an SCP, and cannot be revoked by an administrator. You catch it with the account summary check and with an organisation level deny on access keys, so the next one cannot be created.'},
+  {'title': 'Treating console MFA as MFA on the API call',
+   'wrong': """the engineer signs in with MFA, so the CLI must be covered""",
+   'right': """GetSessionToken with a device code, or a role whose trust policy requires MFA""",
+   'why': 'The flag lives on the session, not on the person, so a CLI session from a long lived key has no MFA at all. You catch it by printing the identity with get-caller-identity and simulating the sensitive action with the credentials the person actually uses.'},
+  {'title': 'A loose subject condition in a federation trust policy',
+   'wrong': """"StringLike": {"token.actions.githubusercontent.com:sub": "repo:org/*"}""",
+   'right': """"StringEquals": {"token.actions.githubusercontent.com:sub": "repo:org/repo:ref:refs/heads/main"}""",
+   'why': 'Any repository in the organisation, including one a contractor can push to, can assume the role. You catch it by reading the sub condition as the question "who exactly can get a token for this?" and by listing what matches the pattern.'},
+  {'title': 'Tagging after the fact and expecting ABAC to work',
+   'wrong': """write the tag based policy, then create resources and tag them later""",
+   'right': """enforce tags at creation with aws:RequestTag and aws:TagKeys on the create actions""",
+   'why': 'An untagged resource is denied by design, so the first untagged bucket looks like a broken policy. You catch it by denying the create call without the tag, which fails loudly at the moment the resource is made rather than quietly at the moment it is read.'},
+  {'title': 'Trusting a vendor role without an ExternalId',
+   'wrong': """"Principal": {"AWS": "arn:aws:iam::999988887777:role/vendor-agent"} with no condition""",
+   'right': """the same principal plus "Condition": {"StringEquals": {"sts:ExternalId": "tenant-42-c1f4e2b8"}}""",
+   'why': 'A vendor process that handles many customers can be confused into using your role for someone else request, and the log shows the vendor, not the mistake. You catch it by asking, for every third party trust, which value proves the call was meant for this tenant.'},
+  {'title': 'Shipping a deny without testing the legitimate path',
+   'wrong': """add a deny for the action a report mentioned, push, and find out in production""",
+   'right': """prove it denies the bad call and that the deploy role still passes, before merge""",
+   'why': 'A typo in an action name makes a deny do nothing, and an over-broad condition blocks the very pipeline that ships the fix. You catch it with two simulations in the same test: one call that must be denied, one that must be allowed.'},
+  {'title': 'Calling an AWS managed policy least privilege',
+   'wrong': """attach a broad AWS managed policy because it has the service name in it""",
+   'right': """write the policy from the calls the code makes, and own it""",
+   'why': 'Managed policies are written to cover every customer, they change on the vendor schedule, and a name is not a scope. You catch it by generating a policy from CloudTrail activity and comparing it with what is attached, then replacing rather than adding.'},
+  {'title': 'Fitting a policy to the size limit with wildcards',
+   'wrong': """"Action": "s3:*", "Resource": "*" to make the document fit""",
+   'right': """split the workload into roles, or share one managed policy across them""",
+   'why': 'The limit is a signal that the role is doing too many jobs, and the wildcard deletes the information a reviewer needs. You catch it by checking document size in review and treating a near-limit policy as a design question rather than a formatting problem.'},
  ],
  'interview': [
   {'q': 'What is the difference between a user and a role?',
@@ -217,6 +478,32 @@ done"""},
    'a': 'A separate account in the organisation, joined to the same identity provider so people sign in once, with an SCP that denies the actions nobody should take anywhere: leaving the organisation, disabling CloudTrail, creating access keys. Access to other accounts through cross-account roles rather than shared users. That is the structure that keeps blast radius and billing separable.'},
   {'q': 'What IAM mistakes do you look for in a review?',
    'a': 'Wildcard actions on wildcard resources, wildcard principals in trust policies, access keys on users that are used by services, policies attached directly to users instead of roles, unused roles and keys, and public buckets or shares. Then the control question: is there a boundary or an SCP that would stop the next one, or does the account depend on everyone remembering?'},
+  {'q': 'What does the version field in a policy mean, and what does NotAction do?',
+   'a': 'The version is the policy language version, and 2012-10-17 is the current one; it is not a schema chosen per statement. NotAction inverts the match: the statement applies to every action except the named ones, so it grants almost everything and reads as if it granted almost nothing. That is why a review should read a negative statement out loud before approving it.'},
+  {'q': 'Which condition keys do you reach for first?',
+   'a': 'aws:SecureTransport for TLS, aws:PrincipalOrgID to keep a policy inside the organisation, aws:RequestedRegion for data residency, aws:PrincipalTag and aws:ResourceTag for attribute based rules, and aws:SourceVpce when a call must arrive through a private endpoint. I put them on denies where possible, because a deny holds against the next allow someone adds, and I use the IfExists operators when a key may be missing.'},
+  {'q': 'When do you need a resource policy as well as an identity policy?',
+   'a': 'Across accounts, always: both sides have to allow. For anonymous access, only a resource policy can grant it. For services that are resource policy first, such as S3, SQS, KMS and Secrets Manager, the resource side decides who may call at all. In the same account either one can grant access, which is why a bucket policy that names a role works even when the role has no S3 permission.'},
+  {'q': 'A role has s3:GetObject on the object and still gets AccessDenied. Why?',
+   'a': 'The object is encrypted with a customer managed KMS key and the role lacks kms:Decrypt on that key, so the read fails at the key rather than at the object. I would look for a failed Decrypt event in CloudTrail beside the failed GetObject, then grant the key permission in the key policy or a grant rather than widening S3.'},
+  {'q': 'What does AssumeRole give you, and how long does it last?',
+   'a': 'An access key, a secret key, a session token and an expiry. The default is one hour, capped by the role maximum session duration, which can be raised to twelve hours; a role assumed with another role credentials, which is chaining, is capped at one hour. The SDK provider chain refreshes it, so nothing I write should be storing a session token and hoping.'},
+  {'q': 'What can root do that an administrator cannot?',
+   'a': 'Close the account, change the account name, email or support plan, and restore access when a policy denies everything. Root is also outside service control policies, so an organisation guardrail does not stop it. That is why root has no access keys, has MFA, and is used only for the tasks that require it.'},
+  {'q': 'How do you require MFA for an API call?',
+   'a': 'Deny the sensitive actions when aws:MultiFactorAuthPresent is false, using BoolIfExists so a principal without the key is caught too. The caller then gets an MFA session from GetSessionToken with a device code, or assumes a role whose trust policy requires MFA. A plain Bool operator is the trap: it skips exactly the long lived credentials the guardrail exists for.'},
+  {'q': 'Why federate instead of creating IAM users?',
+   'a': 'Federation removes long lived credentials and puts the lifecycle at the identity provider: when someone loses access there, they lose it everywhere. It also gives one sign-in and an attributable session. The control that matters is the subject condition in the trust policy, because a loose pattern turns federation into a wildcard principal with extra steps.'},
+  {'q': 'How does ABAC scale where a list of resource ARNs does not?',
+   'a': 'One statement compares aws:PrincipalTag with aws:ResourceTag, so a new resource is covered the moment it is tagged and no policy edit is needed. It only works with discipline: consistent tag keys, tags enforced at creation with aws:RequestTag, and protection on the tags that drive access. The failure is quiet, because an untagged resource is simply denied.'},
+  {'q': 'What is the confused deputy problem, and what does ExternalId fix?',
+   'a': 'A third party that acts for many customers can be tricked into using your role for another customer request, because the role itself cannot tell the requests apart. ExternalId is a per-tenant value that only you and the vendor know, checked in a condition on the trust policy, so a request that was not meant for you fails. I would also scope the principal to the vendor role and give each customer their own role.'},
+  {'q': 'Which denies would you put in an SCP on day one?',
+   'a': 'No leaving the organisation, no disabling CloudTrail, GuardDuty or the security services, no public bucket policies or ACLs, no unencrypted uploads, no plain HTTP, and no new access keys outside a break-glass role. Each one gets a test that proves it denies and a test that proves the normal deploy still works, because a guardrail with a typo does nothing at all.'},
+  {'q': 'How do you review a policy change?',
+   'a': 'In the repository, next to the resource, with a diff a person can read. Then validate the document, simulate the calls the service actually makes, and prove that an action which should stay denied is still denied. If the change adds an allow, I want to know which call needed it, because the denial that prompted it is the evidence for the permission.'},
+  {'q': 'What do you do when a policy hits the size limit?',
+   'a': 'Treat it as a design signal. A role that needs three documents is usually a role doing three jobs, so split it, or move the shared block into a managed policy attached to several roles. The one thing I would not do is collapse actions into wildcards to make the document fit, because that removes the information the next reviewer needs.'},
  ],
  'practice': [
   {'task': 'Write the IAM setup for a service that reads one bucket, writes one table and logs to CloudWatch, deployed from GitHub Actions.',
@@ -265,7 +552,7 @@ COMPANY = [
    {'step': 'Deleting the commit did not revoke anything: the key was still active.',
     'code': """aws iam list-access-keys --user-name deploy"""},
    {'step': 'The response was deactivation first, then a CloudTrail review of what it did.',
-    'code': """aws iam update-access-key --access-key-id AKIA... --status Inactive"""},
+    'code': """aws iam update-access-key --access-key-id AKIAIOSFODNN7EXAMPLE --status Inactive"""},
    {'step': 'The structural fix was OIDC in CI and an SCP that stops new keys being created.',
     'code': """Deny iam:CreateAccessKey except for the break-glass role"""}],
   'failures': [
@@ -330,7 +617,10 @@ PROJECTS = [
 ]
 
 INTERVIEW_KINDS = ["fundamentals", "fundamentals", "practical", "system design", "system design",
-                   "practical", "practical", "practical", "practical", "system design"]
+                   "practical", "practical", "practical", "practical", "system design",
+                   "fundamentals", "practical", "practical", "debugging", "fundamentals",
+                   "fundamentals", "practical", "system design", "system design", "system design",
+                   "practical", "practical", "practical"]
 
 DIAGRAMS = {"concept": {
   'Users, groups, roles and the difference that matters': {
