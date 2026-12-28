@@ -33,25 +33,40 @@ async def health():
          'code': '''from fastapi import APIRouter, status
 from pydantic import BaseModel
 
+router = APIRouter(prefix="/orders", tags=["orders"])
+
+class OrderIn(BaseModel):
+    sku: str
+    qty: int
+
 class OrderOut(BaseModel):
     id: int
     total: float
     status: str
 
-router = APIRouter(prefix="/orders", tags=["orders"])
+class Service:
+    async def create(self, body: OrderIn) -> dict:
+        # a dict with a column the contract does not include
+        return {"id": 1, "total": 9.5, "status": "pending", "internal_note": "fraud check"}
+
+service = Service()
 
 @router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
 async def create_order(body: OrderIn) -> OrderOut:
     order = await service.create(body)
-    return order      # filtered to OrderOut: no extra columns reach the client''', 'lang': 'python'},
+    return order      # filtered to OrderOut: internal_note never reaches the client''', 'lang': 'python'},
         {'name': 'Pydantic models: validation and serialisation in one place',
          'body': 'A Pydantic model is a class whose annotations are validated at runtime. Field constraints, nested models, lists, enums and defaults all produce a 422 with a list of errors that names the field and the reason, so the client knows what to fix without reading your code. The same model serialises the response, so what you validate and what you send cannot drift. Two habits: keep separate models for input and output, because they are different contracts, and use `model_config` rather than a custom validator for anything the library already supports.',
          'code': '''from enum import Enum
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 class Status(str, Enum):
     pending = "pending"
     paid = "paid"
+
+class Item(BaseModel):
+    sku: str
+    qty: int = Field(ge=1)
 
 class OrderIn(BaseModel):
     customer_email: EmailStr
@@ -97,7 +112,10 @@ async def me(user: User = Depends(current_user)):
         {'name': 'async def versus def: the blocking trap',
          'body': 'An `async def` endpoint runs on the event loop, so anything inside it that blocks on IO without awaiting stops every other request in that worker: a `requests.get`, a synchronous database driver, `time.sleep`, a large CPU loop, a file read on a slow disk. A plain `def` endpoint is run in a threadpool, which is safe for blocking libraries but limited to a small number of threads. The rule that follows: use `async def` with async libraries, or `def` with blocking ones, and never mix a blocking call into an async endpoint. If you must, wrap it in `run_in_threadpool` and know you are spending a thread.',
          'code': '''import httpx
+from fastapi import APIRouter
 from fastapi.concurrency import run_in_threadpool
+
+router = APIRouter()
 
 @router.get("/slow-but-safe")
 async def slow():
@@ -107,25 +125,48 @@ async def slow():
 
 @router.get("/legacy")
 async def legacy():
-    # a synchronous client inside async code: this blocks the whole worker
+    # a synchronous client inside async code: the threadpool keeps it off the loop
     import requests
     return await run_in_threadpool(requests.get, "https://api.example.com/rates")''', 'lang': 'python'},
         {'name': 'Errors: HTTPException, handlers, and a body clients can read',
          'body': 'Raise `HTTPException` for anything the client caused, with a status code and a detail, and FastAPI turns it into the documented error shape. For anything unexpected, register an exception handler so the response is a stable JSON body with a request id rather than a stack trace. Validation errors are already handled, and their shape is worth knowing because clients branch on it: a list of errors, each with a location path and a message. One rule: do not catch an exception only to re-raise it as a 500 with the message attached, which is how internal details reach the internet.',
-         'code': '''from fastapi import HTTPException, Request
+         'code': '''from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+app = FastAPI()
+router = APIRouter()
+
+class OrderOut(BaseModel):
+    id: int
+
+class Repo:
+    async def by_id(self, db, order_id, user_id):
+        return None                     # not this user's order, or not any order
+
+repo = Repo()
+
+async def get_db():
+    yield {"open": True}
+
+async def current_user():
+    return {"id": 1}
 
 @router.get("/{order_id}", response_model=OrderOut)
 async def get_order(order_id: int, db=Depends(get_db), user=Depends(current_user)):
-    order = await repo.by_id(db, order_id, user.id)
+    order = await repo.by_id(db, order_id, user["id"])
     if not order:
         raise HTTPException(status_code=404, detail="not_found")   # do not confirm it exists
     return order
 
 @app.exception_handler(Exception)
 async def unhandled(request: Request, exc: Exception):
-    log.exception("unhandled", extra={"request_id": request.state.id})
-    return JSONResponse(status_code=500, content={"error": "internal_error", "requestId": request.state.id})''', 'lang': 'python'},
+    request_id = getattr(request.state, "id", "")
+    print("unhandled", request_id, repr(exc))          # in a real app: the logger
+    return JSONResponse(
+        status_code=500,
+        content={"error": "internal_error", "requestId": request_id},
+    )''', 'lang': 'python'},
         {'name': 'Auth: the OAuth2 dependency and what it actually verifies',
          'body': 'FastAPI ships `OAuth2PasswordBearer`, which reads the bearer token and gives you the dependency pattern the docs use, but it verifies nothing by itself: you verify the token in your own dependency. That means checking the signature, the expiry and the audience, then loading the user. Put the authorisation next to the data: query with the user id in the where clause rather than fetching a row and comparing afterwards. Scopes are a list on the token and a `Security` dependency on the route, and they are coarse: a per-object check still belongs in the query.',
          'code': '''from typing import Annotated
@@ -166,27 +207,52 @@ async def create_order(body: OrderIn):
         {'name': 'Lifespan, background work, tests and the production run',
          'body': 'Four things that decide whether the service behaves outside your laptop. `lifespan` loads what must exist once per process, such as a model or a connection pool, and closes it on shutdown. `BackgroundTasks` runs work after the response is sent, which is right for an email and wrong for anything that must not be lost, because it dies with the process. `TestClient` exercises the app without a server, and dependency overrides make a fake database one line. In production, run several uvicorn workers, honour proxy headers, and give the container a shutdown grace period so in-flight requests finish.',
          'code': '''from contextlib import asynccontextmanager
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, Depends, FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+class OrderIn(BaseModel):
+    sku: str
+
+class Pool:
+    async def close(self):
+        return None
+
+def load_model(path):
+    return {"path": path}
+
+async def create_pool(url):
+    return Pool()
+
+async def send_receipt(order_id):
+    print("receipt", order_id)
+
+class FakeSession:
+    async def create(self, body):
+        return {"id": 1, "sku": body.sku}
+
+async def get_db():
+    yield FakeSession()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    app.state.model = load_model("model.onnx")      # once per process
-    app.state.pool = await create_pool(env.DATABASE_URL)
+    app.state.model = load_model("model.onnx")          # once per process
+    app.state.pool = await create_pool("postgresql://app@db/app")
     yield
     await app.state.pool.close()
 
 app = FastAPI(lifespan=lifespan)
 
-@router.post("/orders", status_code=201)
-async def create(body: OrderIn, bg: BackgroundTasks):
-    order = await service.create(body)
-    bg.add_task(send_receipt, order.id)             # after the response
+@app.post("/orders", status_code=201)
+async def create(body: OrderIn, bg: BackgroundTasks, db=Depends(get_db)):
+    order = await db.create(body)
+    bg.add_task(send_receipt, order["id"])              # after the response
     return order
 
-# tests, no server, no real database
-client = TestClient(app)
+# tests: no server, no real database
 app.dependency_overrides[get_db] = lambda: FakeSession()
-assert client.post("/orders", json=bad).status_code == 422''', 'lang': 'python'},
+client = TestClient(app)
+assert client.post("/orders", json={"sku": "A1"}).status_code == 201''', 'lang': 'python'},
         {'name': 'The request lifecycle, and where middleware belongs',
          'body': 'A request goes through the server, then every middleware in the order it was added, then the router, then the dependencies, then validation, then the handler, and the response unwinds back through the same stack. That order decides placement. Middleware sees the raw request: it cannot rely on a parsed body or an authenticated user, but it does cover 404s, validation errors and unhandled exceptions, which never reach a route. A dependency runs inside the route and can. So request ids, timing, CORS, compression and access logs belong in middleware, and auth, database sessions and anything a handler needs belong in dependencies. The mistake is an auth middleware that reads the body, which means consuming the stream and putting it back before the route can parse it.',
          'code': '''import time, uuid
@@ -845,7 +911,18 @@ async def create(body: OrderIn, db: AsyncSession = Depends(get_db)):
         {'title': 'An orders endpoint with one declaration per contract',
          'problem': 'A Flask endpoint validates a JSON body with a dozen ifs, returns a database row with the password hash still in it, and documents itself in a wiki page that is six months old. The mobile client was written against that wiki page.',
          'steps': [
-             {'text': 'Write the input model with the constraints the business rule actually has, and let Pydantic produce the 422.', 'code': '''class OrderIn(BaseModel):
+             {'text': 'Write the input model with the constraints the business rule actually has, and let Pydantic produce the 422.', 'code': '''from enum import Enum
+from pydantic import BaseModel, Field
+
+class Status(str, Enum):
+    pending = "pending"
+    paid = "paid"
+
+class Item(BaseModel):
+    sku: str
+    qty: int = Field(ge=1)
+
+class OrderIn(BaseModel):
     items: list[Item] = Field(min_length=1)
     coupon: str | None = None
 
@@ -853,22 +930,66 @@ class OrderOut(BaseModel):
     id: int
     total: float
     status: Status'''},
-             {'text': 'Declare the response model, so the ORM row is filtered to the contract and the hash cannot leak.', 'code': '''@router.post("", response_model=OrderOut, status_code=201)
+             {'text': 'Declare the response model, so the ORM row is filtered to the contract and the hash cannot leak.', 'code': '''from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class OrderIn(BaseModel):
+    items: list[str]
+
+class OrderOut(BaseModel):
+    id: int
+    total: float
+    status: str
+
+async def current_user():
+    return {"id": 1}
+
+async def get_db():
+    yield {"open": True}
+
+async def create_order_row(db, body, user_id):
+    return {"id": 1, "total": 9.5, "status": "pending"}
+
+@app.post("/orders", response_model=OrderOut, status_code=201)
 async def create(body: OrderIn, user=Depends(current_user), db=Depends(get_db)):
-    return await service.create(db, body, user.id)'''},
-             {'text': 'Map expected business failures to status codes with HTTPException, and leave everything else to the handler.', 'code': '''if not stock.ok:
-    raise HTTPException(status_code=409, detail={"error": "out_of_stock", "skus": stock.missing})
-if coupon_expired:
-    raise HTTPException(status_code=422, detail={"error": "coupon_expired"})'''},
+    return await create_order_row(db, body, user["id"])'''},
+             {'text': 'Map expected business failures to status codes with HTTPException, and leave everything else to the handler.', 'code': '''from fastapi import HTTPException
+from pydantic import BaseModel
+
+class OrderIn(BaseModel):
+    items: list[str]
+    coupon: str | None = None
+
+class Stock:
+    ok = False
+    missing = ["A1"]
+
+stock = Stock()
+COUPON_EXPIRED = True
+
+def place(body: OrderIn):
+    if not stock.ok:
+        raise HTTPException(status_code=409, detail={"error": "out_of_stock", "skus": stock.missing})
+    if body.coupon and COUPON_EXPIRED:
+        raise HTTPException(status_code=422, detail={"error": "coupon_expired"})
+    return {"status": "pending"}'''},
          ],
          'final': 'The endpoint is nine lines, the contract is three declarations, and /docs shows the client exactly what it will get. The hash cannot leak because it is not in the response model, and a bad body returns a 422 that names the field rather than a 500.'},
         {'title': 'A scoring service that loads the model once and never blocks',
          'problem': 'A data team wrapped a scikit model in a Flask endpoint, loading it per request. Latency was 900ms and memory grew until the box restarted nightly. The first FastAPI rewrite made it worse, because the endpoint was async and the scoring call was synchronous.',
          'steps': [
-             {'text': 'Load the model once at startup and keep it on app.state, so it is warm before the first request.', 'code': '''@asynccontextmanager
-async def lifespan(app):
+             {'text': 'Load the model once at startup and keep it on app.state, so it is warm before the first request.', 'code': '''from contextlib import asynccontextmanager
+import joblib
+from fastapi import FastAPI
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     app.state.model = joblib.load("model.joblib")
-    yield'''},
+    yield
+
+app = FastAPI(lifespan=lifespan)'''},
              {'text': 'Expose it through a dependency, so tests can swap it and handlers do not reach for a global.', 'code': '''from fastapi import Depends, FastAPI, Request
 from pydantic import BaseModel
 
@@ -883,31 +1004,75 @@ def get_model(request: Request):
 @app.post("/score")
 async def score(body: ScoreIn, model=Depends(get_model)):
     return {"rows": len(body.transactions), "model": model.name}'''},
-             {'text': 'Run the CPU-bound prediction in the threadpool rather than on the event loop, and cap the work with a semaphore.', 'code': '''scores = await run_in_threadpool(model.predict_proba, X)
-# with a semaphore of 4 so ten concurrent calls queue instead of thrashing''', },
-             {'text': 'Batch the input in the model call, so one request with 200 rows costs one prediction rather than 200.', 'code': '''X = build_matrix(body.transactions)   # (n, f)
-return {"scores": scores[:, 1].tolist()}'''},
+             {'text': 'Run the CPU-bound prediction in the threadpool rather than on the event loop, and cap the work with a semaphore.', 'code': '''import asyncio
+from fastapi.concurrency import run_in_threadpool
+
+sem = asyncio.Semaphore(4)          # ten concurrent calls queue instead of thrashing
+
+async def score_batch(model, X):
+    async with sem:
+        return await run_in_threadpool(model.predict_proba, X)''', },
+             {'text': 'Batch the input in the model call, so one request with 200 rows costs one prediction rather than 200.', 'code': '''def build_matrix(transactions):
+    return [[amount] for amount in transactions]      # (n, 1) feature matrix
+
+def predict(model, transactions):
+    X = build_matrix(transactions)
+    scores = model.predict_proba(X)
+    return {"scores": [row[1] for row in scores]}     # probability of the positive class'''},
          ],
          'final': 'Latency dropped from 900ms to 40ms for a single row and the memory is flat, because the model is loaded once and the CPU work no longer blocks the loop. The semaphore is the part people skip, and it is what stops a burst from turning into a queue that times out.'},
         {'title': 'Auth and ownership that cannot be forgotten',
          'problem': 'Three endpoints, one of which forgot the token check, and all three fetch by id without checking the owner. A reviewer finds that any authenticated user can read any order, and one endpoint has no auth at all.',
          'steps': [
-             {'text': 'Put the token check in a dependency, and mount it on the router so every route below it is protected by construction.', 'code': '''router = APIRouter(prefix="/orders", dependencies=[Depends(current_user)])'''},
-             {'text': 'Where the handler needs the user, depend on it directly rather than reading the header again.', 'code': '''async def get_order(
+             {'text': 'Put the token check in a dependency, and mount it on the router so every route below it is protected by construction.', 'code': '''from fastapi import APIRouter, Depends
+
+async def current_user():
+    return {"id": 1}
+
+router = APIRouter(prefix="/orders", dependencies=[Depends(current_user)])'''},
+             {'text': 'Where the handler needs the user, depend on it directly rather than reading the header again.', 'code': '''from fastapi import Depends
+
+async def current_user():
+    return {"id": 1}
+
+async def get_db():
+    yield {"open": True}
+
+async def by_id(db, order_id, user_id):
+    return {"id": order_id, "user_id": user_id}
+
+async def get_order(
     order_id: int,
     user=Depends(current_user),
     db=Depends(get_db),
 ):
-    return await repo.by_id(db, order_id, user.id)'''},
-             {'text': 'Enforce ownership in the query, and return 404 rather than 403 so the existence of another user order is not confirmed.', 'code': '''row = await db.fetchrow("select * from orders where id=$1 and user_id=$2", order_id, user.id)
-if row is None:
-    raise HTTPException(404, "not_found")'''},
+    return await by_id(db, order_id, user["id"])'''},
+             {'text': 'Enforce ownership in the query, and return 404 rather than 403 so the existence of another user order is not confirmed.', 'code': '''from fastapi import HTTPException
+
+class Db:
+    async def fetchrow(self, sql, *args):
+        return None          # another user's order looks exactly like a missing one
+
+async def load_order(db, order_id, user):
+    row = await db.fetchrow(
+        "select id, user_id from orders where id=$1 and user_id=$2", order_id, user["id"]
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="not_found")
+    return row'''},
          ],
          'final': 'Every route under the router is authenticated, ownership is a where clause, and a missing row and someone else row are indistinguishable from outside. The dependency is also the thing a test overrides, so the auth path has tests without a real token service.'},
         {'title': 'Tests that do not need a database or a server',
          'problem': 'The test suite for the API needs Postgres, a running uvicorn and a seeded fixture, takes four minutes, and fails on a laptop with a different database version. Most of the team stopped running it before pushing.',
          'steps': [
-             {'text': 'Override the database dependency with a fake that implements the three methods the handlers use.', 'code': '''class FakeSession:
+             {'text': 'Override the database dependency with a fake that implements the three methods the handlers use.', 'code': '''from fastapi import FastAPI
+
+app = FastAPI()
+
+async def get_db():
+    yield {"open": True}
+
+class FakeSession:
     def __init__(self, orders):
         self.orders = orders
 
@@ -915,10 +1080,25 @@ if row is None:
         return next((o for o in self.orders if o["id"] == id), None)
 
 app.dependency_overrides[get_db] = lambda: FakeSession(orders=[{"id": 1, "status": "paid"}])'''},
-             {'text': 'Drive the app with TestClient, asserting on status and body rather than on internal calls.', 'code': '''client = TestClient(app)
-r = client.post("/orders", json={"items": [{"sku": "A1", "qty": 1}]}, headers={"Authorization": "Bearer test"})
+             {'text': 'Drive the app with TestClient, asserting on status and body rather than on internal calls.', 'code': '''from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class OrderIn(BaseModel):
+    items: list[dict]
+
+@app.post("/orders", status_code=201)
+async def create(body: OrderIn):
+    return {"id": 1, "status": "pending"}
+
+client = TestClient(app)
+r = client.post("/orders", json={"items": [{"sku": "A1", "qty": 1}]})
 assert r.status_code == 201 and r.json()["status"] == "pending"'''},
-             {'text': 'Keep one integration test against a real database, marked and run in CI only, for the SQL that the fake cannot prove.', 'code': '''@pytest.mark.integration
+             {'text': 'Keep one integration test against a real database, marked and run in CI only, for the SQL that the fake cannot prove.', 'code': '''import pytest
+
+@pytest.mark.integration
 async def test_ownership_sql(pg):
     await pg.execute("insert into orders (id, user_id) values (1, 1)")
     row = await pg.fetchrow("select id from orders where id=$1 and user_id=$2", 1, 2)
@@ -928,51 +1108,151 @@ async def test_ownership_sql(pg):
     ],
     'mistakes': [
         {'title': 'A blocking call inside an async endpoint',
-         'wrong': '''@app.get("/rates")
+         'wrong': '''import requests
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/rates")
 async def rates():
     return requests.get("https://api.example.com/rates").json()''',
-         'right': '''@app.get("/rates")
+         'right': '''import httpx
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/rates")
 async def rates():
     async with httpx.AsyncClient() as c:
         return (await c.get("https://api.example.com/rates", timeout=2)).json()''',
          'why': 'The event loop cannot switch tasks while a synchronous call is running, so one slow upstream call stops every other request in that worker. The endpoint looks fine in a single-request test and falls over under two.'},
         {'title': 'Returning the ORM object with no response model',
-         'wrong': '''@app.get("/users/{id}")
+         'wrong': '''from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class User(BaseModel):
+    id: int
+    email: str
+    password_hash: str
+
+class Db:
+    async def get(self, model, id):
+        return User(id=id, email="a@example.com", password_hash="$2b$12$hashed")
+
+async def get_db():
+    yield Db()
+
+@app.get("/users/{id}")
 async def get(id: int, db=Depends(get_db)):
     return await db.get(User, id)      # password_hash included''',
-         'right': '''@app.get("/users/{id}", response_model=UserOut)
+         'right': '''from fastapi import Depends, FastAPI
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class User(BaseModel):
+    id: int
+    email: str
+    password_hash: str
+
+class UserOut(BaseModel):
+    id: int
+    email: str
+
+class Db:
+    async def get(self, model, id):
+        return User(id=id, email="a@example.com", password_hash="$2b$12$hashed")
+
+async def get_db():
+    yield Db()
+
+@app.get("/users/{id}", response_model=UserOut)
 async def get(id: int, db=Depends(get_db)):
     return await db.get(User, id)''',
          'why': 'Without a response model FastAPI serialises whatever the object exposes, so a column added later is published automatically. The response model is the allowlist, and it is the only thing that keeps a hash or a token out of a response.'},
         {'title': 'Catching everything and returning 500',
-         'wrong': '''try:
-    order = await service.create(body)
-except Exception as e:
-    return JSONResponse(status_code=500, content={"error": str(e)})''',
-         'right': '''order = await service.create(body)   # raise HTTPException for client errors
-# unexpected errors go to the registered handler, which logs and hides the detail''',
+         'wrong': '''from fastapi.responses import JSONResponse
+
+class Service:
+    async def create(self, body):
+        raise ValueError("deadlock detected on table orders")
+
+service = Service()
+
+async def create_order(body):
+    try:
+        order = await service.create(body)
+    except Exception as e:
+        return JSONResponse(status_code=500, content={"error": str(e)})
+    return order''',
+         'right': '''from fastapi import HTTPException
+
+class Service:
+    async def create(self, body):
+        raise ValueError("deadlock detected on table orders")
+
+service = Service()
+
+async def create_order(body):
+    # client errors: a status code and a detail the client can branch on
+    if not body.get("items"):
+        raise HTTPException(status_code=422, detail={"error": "items_required"})
+    # anything unexpected reaches the registered handler, which logs the detail
+    # and returns {"error": "internal_error", "requestId": ...}
+    return await service.create(body)''',
          'why': 'A broad catch turns a validation problem into a 500, so the client retries something that will never work, and str(e) often carries a table name or an internal URL. Raise HTTPException for what the client caused, and let the handler own the rest.'},
         {'title': 'Loading a model or a pool per request',
-         'wrong': '''def get_model():
-    return joblib.load("model.joblib")     # every request''',
-         'right': '''@asynccontextmanager
-async def lifespan(app):
-    app.state.model = joblib.load("model.joblib")
-    yield''',
+         'wrong': '''import joblib
+
+def get_model():
+    return joblib.load("model.joblib")     # every request: 900ms and a new copy each time''',
+         'right': '''import joblib
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.model = joblib.load("model.joblib")     # once per process
+    yield
+
+app = FastAPI(lifespan=lifespan)''',
          'why': 'Per-request loading turns a 40ms prediction into a 900ms one and allocates memory that the garbage collector chases. Anything expensive and stateless belongs in lifespan, exposed through a dependency so tests can still replace it.'},
         {'title': 'Running one worker with reload on in production',
          'wrong': '''uvicorn app.main:app --reload''',
          'right': '''uvicorn app.main:app --host 0.0.0.0 --workers 4 --proxy-headers --timeout-graceful-shutdown 20''',
          'why': '--reload watches files and restarts, which is for development. One worker means one core and one event loop, so a single blocking call takes the whole service down. And without proxy headers, every request logs the load balancer address and rate limits key on it.'},
         {'title': 'An auth middleware that reads the request body',
-         'wrong': '''@app.middleware("http")
+         'wrong': '''import json
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+
+app = FastAPI()
+
+def verify(token):
+    return token == "good"
+
+@app.middleware("http")
 async def auth(request: Request, call_next):
     body = await request.body()            # the stream is now consumed
     if not verify(json.loads(body).get("token")):
         return JSONResponse(status_code=401, content={"error": "unauthorized"})
     return await call_next(request)''',
          'right': '''from typing import Annotated
-from fastapi import Depends, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI()
+
+class OrderIn(BaseModel):
+    sku: str
+
+async def verify_token(token: str):
+    return {"id": 1} if token == "good" else None
+
+async def create_order_row(body: OrderIn, user_id: int):
+    return {"id": 1, "sku": body.sku, "user": user_id}
 
 async def current_user(authorization: Annotated[str, Header()]) -> dict:
     user = await verify_token(authorization)
@@ -985,24 +1265,79 @@ async def create(body: OrderIn, user=Depends(current_user)):
     return await create_order_row(body, user["id"])''',
          'why': 'Reading the body in middleware consumes the stream, so the route either hangs waiting for a body that will never arrive or fails with an empty one. The token is in a header, which middleware can read safely, and the check belongs in a dependency where it can be overridden in a test and where it can use the database session.'},
         {'title': 'Wildcard CORS with credentials',
-         'wrong': '''app.add_middleware(
+         'wrong': '''from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI()
+app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_credentials=True,
 )''',
-         'right': '''app.add_middleware(
+         'right': '''from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+app = FastAPI()
+app.add_middleware(
     CORSMiddleware,
     allow_origins=["https://app.example.com", "http://localhost:5173"],
     allow_credentials=True,
 )''',
          'why': "A browser refuses to send cookies to a wildcard origin, so the response is rejected on the client even though the server sent a header. It also means every site on the internet can call the API from a logged-in user's browser, which is the opposite of what credentials imply. List the origins exactly, scheme and port included."},
         {'title': 'A commit in the middle of the handler',
-         'wrong': '''async def create(body: OrderIn, db=Depends(get_db)):
+         'wrong': '''from fastapi import Depends
+from pydantic import BaseModel
+
+class OrderIn(BaseModel):
+    sku: str
+
+class Db:
+    async def commit(self):
+        return None
+
+async def get_db():
+    yield Db()
+
+async def create_order_row(db, body):
+    return {"id": 1}
+
+async def reserve_stock(db, order_id):
+    raise RuntimeError("warehouse timeout")
+
+async def create(body: OrderIn, db=Depends(get_db)):
     order = await create_order_row(db, body)
     await db.commit()                       # half the work is now permanent
-    await reserve_stock(db, order["id"])    # if this raises, the order stays
+    await reserve_stock(db, order["id"])    # this raises, and the order stays
     return order''',
-         'right': '''async def create(body: OrderIn, db=Depends(get_db)):
+         'right': '''from fastapi import Depends
+from pydantic import BaseModel
+
+class OrderIn(BaseModel):
+    sku: str
+
+class Db:
+    async def commit(self):
+        return None
+
+    async def rollback(self):
+        return None
+
+async def get_db():
+    db = Db()
+    try:
+        yield db
+        await db.commit()                   # once, at the end
+    except Exception:
+        await db.rollback()
+        raise
+
+async def create_order_row(db, body):
+    return {"id": 1}
+
+async def reserve_stock(db, order_id):
+    return None
+
+async def create(body: OrderIn, db=Depends(get_db)):
     order = await create_order_row(db, body)
     await reserve_stock(db, order["id"])
     return order                            # the dependency commits once, at the end''',
