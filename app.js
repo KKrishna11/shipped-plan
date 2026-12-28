@@ -572,10 +572,13 @@ function viewDeep(slug) {
              return '<li class="flow-step"><span class="flow-no">' + (j + 1) + "</span>" +
                '<div><p class="flow-text">' + esc(s.step) + "</p>" + codeBlock(s.code, s.lang || "js") + "</div></li>";
            }).join("");
-           var fails = c.failures.map(function (f) {
+           var fails = (c.failures || []).map(function (f) {
+             if (typeof f === "string") {
+               return '<li class="fail"><p class="fail-what">' + esc(f) + "</p></li>";
+             }
              return '<li class="fail"><p class="fail-what">' + esc(f.what) + "</p>" +
-               '<p class="fail-line"><span class="label">Why it happens</span>' + esc(f.why) + "</p>" +
-               '<p class="fail-line"><span class="label">What fixes it</span>' + esc(f.fix) + "</p></li>";
+               (f.why ? '<p class="fail-line"><span class="label">Why it happens</span>' + esc(f.why) + "</p>" : "") +
+               (f.fix ? '<p class="fail-line"><span class="label">What fixes it</span>' + esc(f.fix) + "</p>" : "") + "</li>";
            }).join("");
            return '<div class="company"><h3><span class="concept-no">' + (i + 1) + "</span>" + esc(c.title) + "</h3>" +
              '<p class="company-context">' + esc(c.context) + "</p>" +
@@ -583,7 +586,7 @@ function viewDeep(slug) {
              figureBlock(p.diagrams && p.diagrams.company && p.diagrams.company[c.title]) +
              '<p class="label-row">What breaks in production</p>' +
              '<ul class="fails-list">' + fails + "</ul>" +
-             '<p class="company-q"><span class="label">The question that follows</span>' + esc(c.question) + "</p></div>";
+             (c.question ? '<p class="company-q"><span class="label">The question that follows</span>' + esc(c.question) + "</p>" : "") + "</div>";
          }).join("") + "</section>";
   }
 
