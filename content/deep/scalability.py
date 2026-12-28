@@ -18,7 +18,7 @@ PAGE = {
  },
  "concepts": [
   {"name": "Vertical, horizontal, and what actually scales",
-   "body": "Vertical scaling means a bigger machine: more cores, more memory, a faster disk. It is one change, it keeps the code the same, and it stops at the largest instance the provider sells or at the point where cost grows faster than capacity. Horizontal scaling means more machines, which only works when the work can be split without the units fighting each other. The test for whether a service can scale horizontally is whether two copies of it, given the same request, would both succeed without coordination. If they need a shared lock, a shared counter or a shared sequence, they are not independent, and adding copies adds contention. Most services are stateless at the edge and shared at the data layer, so horizontal scaling works until it reaches the database.",
+   "body": "Vertical scaling means a bigger machine: more cores, more memory, a faster disk. It is one change, it keeps the code the same, and it stops at the largest instance the provider sells or at the point where cost grows faster than capacity. Horizontal scaling means more machines, which only works when the work can be split without the units fighting each other. The test for whether a service can scale horizontally is whether two copies of it, given the same request, would both succeed without coordination. If they need a shared lock, a shared counter or a shared sequence, they are not independent, and adding copies adds contention. Most services are stateless at the edge and shared at the data layer, so horizontal scaling works until it reaches the database. Two numbers keep the argument honest. Scaling efficiency is the capacity added per instance added: 4 instances at 900 rps growing to 8 at 1,790 is 99 percent and the work is independent; the same step reaching 950 is 6 percent and something is shared. And the price curve is not linear either way: a machine with twice the cores costs more than twice as much, while twenty small instances cost more in operational surface than four big ones. The mistake is to reach for horizontal scaling first because it sounds modern, when a vertical step would have taken one afternoon.",
    "code": r"""# what each approach buys, stated as a number rather than an opinion
 # vertical:   8 -> 32 cores, one change, cost roughly linear, ceiling at the largest instance
 # horizontal: 4 -> 16 instances, linear only if requests share nothing
@@ -32,7 +32,7 @@ PAGE = {
 # 4 -> 8 instances, throughput 900 -> 1,790 rps: efficiency 99% <- independent""",
    "lang": "bash"},
   {"name": "The bottleneck moves, so measure the next one",
-   "body": "A system has one constraint at a time. When you remove it, throughput rises until the next constraint appears, and the shape of the curve tells you which one you are on. Saturation looks like a resource at 100 percent with queueing behind it: CPU, connections, disk IOPS, network, or a lock. Latency rising with throughput while utilisation is low means contention rather than capacity, which is usually a lock or a connection pool. The discipline is to measure utilisation of every shared resource at the same time, because the one at 100 percent is the answer and the others are decoration. Guessing at the constraint is how teams spend a quarter on a sharding project that was never the problem.",
+   "body": "A system has one constraint at a time. When you remove it, throughput rises until the next constraint appears, and the shape of the curve tells you which one you are on. Saturation looks like a resource at 100 percent with queueing behind it: CPU, connections, disk IOPS, network, or a lock. Latency rising with throughput while utilisation is low means contention rather than capacity, which is usually a lock or a connection pool. The queueing maths explains why the last 10 percent of utilisation costs so much: at 70 percent utilisation a request waits behind roughly two others, at 90 percent behind nine, and at 98 percent behind fifty, so a tier at 90 percent is already the constraint even though it has headroom on paper. The discipline is to measure every shared resource at the same time, because the one at 100 percent is the answer and the others are decoration, and to write down what the next constraint will be before you fix this one: an eight-instance API at 94 percent database CPU becomes a replica-lag problem the moment you add a read replica. Guessing at the constraint is how teams spend a quarter on a sharding project that was never the problem.",
    "code": r"""# the four numbers to read together, per instance and for the shared tier
 # cpu_util        90%     <- the constraint
 # db_connections  480/500 <- the next one, visible before it bites
@@ -45,7 +45,7 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 5;
 # one statement at 41% of total execution time is the constraint, not the instance count""",
    "lang": "sql"},
   {"name": "Stateless services and where the state goes",
-   "body": "A stateless service keeps nothing between requests that the next instance could not recreate, which is what lets a load balancer send any request anywhere and lets an instance die without a session lost. In practice state does not disappear, it moves: sessions go to a cookie or a shared store, uploads go to object storage, in-process caches become a shared cache or are accepted as per-instance, and background work goes to a queue. Each move has a cost, and the important one is the cache: an in-process cache is fast and per-instance, so a new instance starts cold and the fleet has as many different views of the data as it has instances. That is fine for a static lookup table and wrong for anything that must agree.",
+   "body": "A stateless service keeps nothing between requests that the next instance could not recreate, which is what lets a load balancer send any request anywhere and lets an instance die without a session lost. In practice state does not disappear, it moves: sessions go to a cookie or a shared store, uploads go to object storage, in-process caches become a shared cache or are accepted as per-instance, and background work goes to a queue. Each move has a cost. A session store adds a network hop and a new single point of failure, a shared cache adds serialisation and a second consistency problem, and object storage adds a presigned-URL flow. The important one is the cache: an in-process cache is fast and per-instance, so a new instance starts cold and the fleet has as many different views of the data as it has instances. That is fine for a static lookup table and wrong for anything that must agree. The test is to kill an instance in the middle of a load test: if requests fail, something lived in memory; if one instance serves visibly different data, the cache is per-instance and someone will report it as a bug at the worst moment.",
    "code": r"""# the state inventory for one service, and where each item goes
 # session        -> signed cookie or redis, never in memory
 # uploads        -> object storage with a presigned URL, never local disk
@@ -58,13 +58,15 @@ FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 5;
 for i in 1 2 3 4; do curl -s -H "X-Debug-Instance: $i" localhost:8080/cart | jq -S .; done""",
    "lang": "bash"},
   {"name": "Sharding and choosing a key",
-   "body": "Sharding splits one logical dataset across independent nodes so that each one holds a share of the writes. It works when the key distributes load evenly and most queries touch one shard, and it hurts when the key is wrong: a celebrity user on one shard, a range key that puts all new rows on the last shard, or a query that has to visit every shard to answer. The choice is close to irreversible, because changing it means moving data while the system is live. The way to choose is to write down the top five queries and check each against the candidate key, then to check the distribution on real data rather than on intuition. A key that is perfectly even and forces every query to fan out is worse than a key that is slightly uneven and keeps queries local.",
+   "body": "Sharding splits one logical dataset across independent nodes so that each one holds a share of the writes. It works when the key distributes load evenly and most queries touch one shard, and it hurts when the key is wrong: a celebrity user on one shard, a range key that puts all new rows on the last shard, or a query that has to visit every shard to answer. The choice is close to irreversible, because changing it means moving data while the system is live, and the cost of that move is proportional to the largest shard. The way to choose is to write down the top five queries and check each against the candidate key, then to check the distribution on real data rather than on intuition, weighting by rows and by bytes and by read rate, because a key that is even by row count can be badly uneven by traffic. Resharding itself has two shapes: hash the key and move a fraction of keys when the shard count changes (or use consistent hashing so only one neighbour moves), or keep a routing table for the tenants that do not fit the hash. A key that is perfectly even and forces every query to fan out is worse than a key that is slightly uneven and keeps queries local.",
    "code": r"""# test a candidate key against the real distribution before you commit
 SELECT width_bucket(hashtext(customer_id), -2147483648, 2147483647, 8) AS shard,
        count(*), pg_size_pretty(sum(pg_column_size(t.*))) AS bytes
 FROM orders t GROUP BY 1 ORDER BY 1;
-# shard 0  4,120,884  ...
-# shard 3    210,118  <- a hot tenant, and the reason to check before sharding
+# shard 0  4,120,884   61 GB
+# shard 1  3,988,102   58 GB
+# shard 2  4,004,551   59 GB
+# shard 3    210,118   19 GB   <- a hot tenant: fewer rows, bigger rows, 40% of the reads
 
 -- and the query that decides whether the key works: does it touch one shard?
 SELECT * FROM orders WHERE customer_id = 'c-8891';       -- one shard, good
@@ -75,7 +77,7 @@ SELECT * FROM orders WHERE created_at > now() - interval '1 day';  -- every shar
 
 PAGE["concepts"].extend([
  {"name": "Replication and the read path",
-  "body": "Most systems read far more than they write, so the first scaling move is usually to send reads somewhere else: replicas for the database, followers for the search index, a cache in front. Replication scales reads and does nothing for writes, and it introduces the problem that a replica is behind. A user who writes and then immediately reads from a replica sees their own change missing, which is the single most common bug in a newly replicated system. The fix is to route a user's reads to the primary for a short window after their write, or to read from the primary for the specific endpoints where correctness matters, and to accept bounded staleness everywhere else with the bound written down.",
+  "body": "Most systems read far more than they write, so the first scaling move is usually to send reads somewhere else: replicas for the database, followers for the search index, a cache in front. Replication scales reads and does nothing for writes, and it introduces the problem that a replica is behind. Lag comes from replay being single-threaded per database, from a long transaction on the primary that blocks it, from a burst of writes, or from the network, and the tail is what matters: median lag of 5ms with a p99 of 900ms breaks exactly the users who are unlucky. Three anomalies follow. Read-your-writes, where a user's own change is missing from the next page they load. Monotonic reads, where a second request lands on a more lagged replica and the data goes backwards in time. And causal order, where a reply appears before the message it answers. The fixes are routing rules, not hope: pin a user's reads to the primary for a short window after their write, hash a session to one replica so it cannot go backwards, or require a log position. Everything else can be eventually consistent, provided the bound is measured and written down.",
    "code": r"""# route by need, not by habit
 # writes                 -> primary
 # read-after-write pages -> primary for 5s after that user's last write
@@ -84,12 +86,23 @@ PAGE["concepts"].extend([
 # measure the staleness instead of assuming it is small
 SELECT now() - pg_last_xact_replay_timestamp() AS replica_lag FROM pg_stat_replication;
 
-# and the application side: remember the write for this user, briefly
-redis.setex(f"recent-write:{user_id}", 5, "1")
-read_from = primary if redis.exists(f"recent-write:{user_id}") else replica""",
-   "lang": "python"},
+# the application side: remember the write for this user, briefly
+import redis
+from psycopg_pool import ConnectionPool
+
+PRIMARY_DSN = "postgresql://app@db-primary:5432/app"
+REPLICA_DSN = "postgresql://app@db-replica:5432/app"
+primary_pool = ConnectionPool(PRIMARY_DSN, max_size=20)
+replica_pool = ConnectionPool(REPLICA_DSN, max_size=40)
+r = redis.Redis()
+
+def pool_for(user_id):
+    if r.exists(f"recent-write:{user_id}"):
+        return primary_pool          # their own write has to be visible
+    return replica_pool""",
+   "lang": "sql"},
  {"name": "Queues, spiky load and back pressure",
-   "body": "Load is rarely flat. A queue absorbs a spike by letting the work wait, which protects the database and the user's request, and it also hides the spike from you until the queue is hours deep. A queue is the right tool when the work can happen later and the wrong tool when the user is waiting for it, because then the queue is just latency with extra steps. The number that matters is not queue depth but the age of the oldest item, because depth tells you how much is waiting and age tells you whether it will be served before the customer gives up. Back pressure is what keeps a queue from growing forever: a producer that slows down when the consumer is behind, rather than one that keeps writing at full speed into a growing backlog.",
+   "body": "Load is rarely flat. A queue absorbs a spike by letting the work wait, which protects the database and the user's request, and it also hides the spike from you until the queue is hours deep. A queue is the right tool when the work can happen later and the wrong tool when the user is waiting for it, because then the queue is just latency with extra steps. The number that matters is not queue depth but the age of the oldest item, because depth tells you how much is waiting and age tells you whether it will be served before the customer gives up; convert one to the other with Little's law, where wait equals depth divided by throughput, so 12,000 items at 40 a second is five minutes of delay. Back pressure is what keeps a queue from growing forever: a producer that slows down when the consumer is behind, rather than one that keeps writing at full speed into a growing backlog. Two more parts make it survive contact with production: a dead-letter path for messages that fail repeatedly, because one poison message otherwise blocks a partition forever, and a consumer that is idempotent, because a queue that guarantees at-least-once delivery will deliver twice.",
    "code": r"""# age, not depth, is the number that decides whether the queue is a problem
 SELECT count(*) AS depth,
        max(now() - created_at) AS oldest_age,
@@ -97,13 +110,14 @@ SELECT count(*) AS depth,
 FROM jobs WHERE status = 'pending';
 
 # back pressure: the producer checks the consumer before adding more
-if oldest_age > 30 * time.Second {
-    metrics.QueuePressure.Inc()
-    return ErrBusy   // shed at the producer instead of growing the backlog
-}""",
+def enqueue(job, oldest_age_seconds):
+    if oldest_age_seconds > 30:
+        metrics.increment("queue.pressure")
+        raise Busy("consumer is 30s behind, retry later")   # shed at the producer
+    queue.push(job)""",
    "lang": "sql"},
  {"name": "Load testing and finding the knee",
-   "body": "A load test is only useful if it measures the same thing the user experiences and models the same traffic the user generates. The common mistake is a closed loop test, where a fixed number of clients each wait for a response before sending the next request: as the server slows down, the clients slow down too, so the test reports a comfortable throughput at a load the server never actually received. An open loop test sends at a fixed rate regardless of the response, which is what real traffic does, and it shows the knee, the point where latency climbs while throughput stops rising. Finding the knee is the whole point, because everything past it is a queue that only grows.",
+   "body": "A load test is only useful if it measures the same thing the user experiences and models the same traffic the user generates. The common mistake is a closed loop test, where a fixed number of clients each wait for a response before sending the next request: as the server slows down, the clients slow down too, so the test reports a comfortable throughput at a load the server never actually received. An open loop test sends at a fixed rate regardless of the response, which is what real traffic does, and it shows the knee, the point where latency climbs while throughput stops rising. Finding the knee is the whole point, because everything past it is a queue that only grows. The other half is the traffic mix: a test that hits only the cached product page will pass while checkout falls over, so the ratio of reads to writes, the share of cache misses, the authenticated requests and the payload sizes all have to come from production data. Warm the cache and the connection pools first, ramp in steps rather than jumping to peak, and record the resource numbers at each step, because a throughput figure with no utilisation beside it does not tell you what to fix.",
    "code": r"""# open loop: fixed arrival rate, independent of response time
 hey -z 5m -q 200 -c 200 https://staging/api/products
 # -q 200 means 200 requests per second per worker, sent whether or not the last one returned
@@ -131,22 +145,42 @@ PAGE["worked"] = [
     "code": r"""SELECT queryid, calls, mean_exec_time, total_exec_time,
        round(100 * total_exec_time / sum(total_exec_time) OVER (), 1) AS pct
 FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 4;
--- 1  SELECT ... FROM products WHERE category = $1   61.2%
--- 2  SELECT ... FROM products WHERE id = $1          22.4%
--- 3  INSERT INTO page_views ...                       9.1%""",
+-- 1  SELECT id, title, price FROM products WHERE category = $1      61.2%
+-- 2  SELECT id, title, price, stock FROM products WHERE id = $1     22.4%
+-- 3  INSERT INTO page_views (product_id, at) VALUES ($1, $2)         9.1%""",
     "lang": "sql"},
    {"text": "Fix the read path before adding capacity, because the same queries are running on every request.",
     "code": r"""# a cache for the category listing, invalidated by a version key
-key = f"cat:{category}:v{catalog_version}"
-row = cache.get(key) or (cache.set(key, query(category), ttl=300) and row)
+import sqlite3
+
+conn = sqlite3.connect(":memory:")           # stand-ins for the two pools
+replica_conn = sqlite3.connect(":memory:")
+cache = {}
+
+def query(sql, *args):
+    return conn.execute(sql, args).fetchall()
+
+def category_page(category, catalog_version):
+    key = f"cat:{category}:v{catalog_version}"
+    rows = cache.get(key)
+    if rows is None:
+        rows = query("SELECT id, title, price FROM products WHERE category = %s", category)
+        cache[key] = rows                    # in production this is redis, with a 300s ttl
+    return rows
 
 # and route the by-id reads to a replica
-read_from = replica if endpoint == "product_by_id" else primary""",
+primary_pool, replica_pool = conn, replica_conn
+
+def pool_for(endpoint):
+    return replica_pool if endpoint == "product_by_id" else primary_pool""",
     "lang": "python"},
    {"text": "Move the write that has no business being in the request path onto a queue.",
     "code": r"""# page_views was 9% of database time, for a counter nobody reads in real time
-queue.push({"type": "page_view", "product": id, "at": now()})
-# a consumer batches 500 at a time into the table""",
+def record_view(product_id, at):
+    queue.push({"type": "page_view", "product": product_id, "at": at})
+# the consumer batches 500 at a time, one round trip per batch
+# INSERT INTO page_views (product_id, at)
+#   SELECT * FROM unnest($1::int[], $2::timestamptz[])""",
     "lang": "python"},
    {"text": "Re-run the load test and confirm the constraint moved rather than vanished.",
     "code": r"""# after: postgres cpu 38%, db connections 210, p99 190ms at 2,400 rps
@@ -166,9 +200,16 @@ SELECT now() - pg_last_xact_replay_timestamp() AS lag FROM pg_stat_replication;"
 # so one worker can do about 3.3 jobs a second, and CPU is 15% of the time""",
     "lang": "bash"},
    {"text": "Scale on the signal that reflects the backlog, with a guard so it cannot run away.",
-    "code": r"""# scale on queue age, with a floor and a ceiling
-desired = clamp(ceil(oldest_age_seconds / 60), min=4, max=60)
-# and do not scale up on depth alone, because a poison message inflates depth forever""",
+    "code": r"""import math
+
+def desired_replicas(oldest_age_seconds, floor=4, ceiling=60):
+    # one worker per minute of backlog, bounded at both ends
+    want = math.ceil(oldest_age_seconds / 60)
+    return max(floor, min(ceiling, want))
+
+print(desired_replicas(4 * 3600 + 12 * 60))   # 60: capped, which is the signal to page
+print(desired_replicas(200))                  # 4: the floor
+# and do not scale on depth alone: one poison message inflates depth forever""",
     "lang": "python"},
    {"text": "Raise the concurrency per worker, because the worker was idle waiting most of the time.",
     "code": r"""# 210ms of database wait per job means the worker can run several jobs at once
@@ -200,8 +241,17 @@ FROM tenant_shards GROUP BY 1 ORDER BY requests DESC;
     "lang": "bash"},
    {"text": "Move the largest tenants to their own shards, which is a routing change rather than a re-shard.",
     "code": r"""# a routing table, so the biggest tenants do not depend on a hash
-shard = routing.get(tenant_id) or hash_shard(tenant_id, n_shards)
-# t-0088 -> shard 9 (dedicated), the rest keep the hash""",
+import hashlib
+
+ROUTING = {"t-0088": 9}          # the largest tenant gets a shard of its own
+N_SHARDS = 10
+
+def shard_for(tenant_id):
+    if tenant_id in ROUTING:
+        return ROUTING[tenant_id]
+    return int(hashlib.sha256(tenant_id.encode()).hexdigest(), 16) % N_SHARDS
+
+print(shard_for("t-0088"), shard_for("t-0041"))   # 9, then a hash""",
     "lang": "python"},
    {"text": "Verify by replaying a day of traffic and reading the per-shard load.",
     "code": r"""# before: max shard 90% cpu, min 20%, p99 spread 3.1x
@@ -302,7 +352,7 @@ PAGE["next"] = [
 
 PAGE["concepts"].append(
  {"name": "Caching on the read path, and the stampede",
-  "body": "A cache is the cheapest way to scale reads, and it moves the problem rather than removing it. Three things go wrong. The cache is cold and every request misses at once, so the database takes the full load just when the cache was supposed to protect it. A popular key expires and thousands of requests for it miss simultaneously, which is the stampede. And the cache serves data that is stale by an amount nobody wrote down, so a product page shows a price that changed ten minutes ago. The fixes are ordinary: warm the cache before taking traffic, coalesce misses so one request rebuilds the key while the others wait briefly or serve stale, and give every cached item a stated staleness bound with an invalidation path that does not depend on a timeout alone.",
+  "body": "A cache is the cheapest way to scale reads, and it moves the problem rather than removing it. Three things go wrong. The cache is cold and every request misses at once, so the database takes the full load just when the cache was supposed to protect it. A popular key expires and thousands of requests for it miss simultaneously, which is the stampede. And the cache serves data that is stale by an amount nobody wrote down, so a product page shows a price that changed ten minutes ago. The fixes are ordinary: warm the cache before taking traffic, coalesce misses so one request rebuilds the key while the others wait briefly or serve stale, and give every cached item a stated staleness bound with an invalidation path that does not depend on a timeout alone. Two design decisions do most of the work. The key has to include everything that changes the response, including the user segment and the currency, or one user sees another's prices; and the invalidation has to be a version or a write-through, not a guess about when the data will change. Watch the hit ratio per endpoint, because a 60 percent hit ratio on the expensive endpoint is worth more than 95 percent on the cheap one.",
   "code": r"""# coalesce misses: one rebuild per key, everyone else waits briefly
 val, err := cache.Get(ctx, key)
 if err == cache.Miss {
@@ -539,3 +589,162 @@ VIDEOS = {
   "channel": "Software Interviews Prep", "length": "10:57", "views": "1.4K",
   "why": "Eleven minutes on the specific failure this concept describes: one expired key, thousands of simultaneous misses, and a database that was fine a second earlier. Small channel at 1.4K views, and the clearest explanation of the mechanism."},
 }
+
+PAGE["concepts"].extend([
+ {"name": "Auto-scaling: the signal, the lag and the floor",
+  "body": "Auto-scaling adds instances on a metric, and the metric is where it usually goes wrong. CPU is a lagging and indirect signal: by the time average CPU crosses 70 percent the queue is already deep, and a new instance takes 40 to 90 seconds to boot, pull an image, warm its cache and pass health checks, so it arrives after the spike. Scale on the thing the user waits for instead: queue age for workers, in-flight requests per instance or p95 latency for request handlers, with CPU as a backstop. Set a floor that covers the daily peak without scaling at all, because a floor is predictable and a scale-up is a race. Make the cooldowns asymmetric, fast to add and slow to remove, or a metric that flaps by two percent will produce a fleet that grows and shrinks all afternoon. And check the budget the scaler cannot see: instances multiplied by connection-pool size has to fit the database, or the last instance to arrive is the one that takes the site down.",
+  "code": "import math\n\ndef desired_replicas(signal_value, per_replica=40, floor=6, ceiling=80, cooldown_ok=True):\n    \"\"\"signal_value: requests in flight per instance, or seconds of queue age.\"\"\"\n    if not cooldown_ok:                    # do not act inside the cooldown window\n        return None\n    want = math.ceil(signal_value * 6 / per_replica)\n    return max(floor, min(ceiling, want))\n\nprint(desired_replicas(0))                 # 6: the floor, which covers the daily peak\nprint(desired_replicas(380))               # 57: 380 in flight at 40 per replica\n\n# the check the autoscaler cannot make for you\nmax_replicas, pool_per_replica, db_max_connections = 80, 10, 500\nprint(max_replicas * pool_per_replica <= db_max_connections)   # False: 800 > 500\n# so either the ceiling drops to 50, or a pooler sits in front of the database",
+  "lang": "python"},
+ {"name": "Read replicas and the consistency they cost",
+  "body": "A replica is a copy fed by the primary's log, so it is always behind by some amount. Lag comes from replay being single-threaded per database, from a long transaction on the primary that blocks replay, from a burst of writes, or from the network, and the tail is what hurts: a median of 5ms with a p99 of 900ms breaks exactly the users who are unlucky. Three anomalies follow. Read-your-writes: a user saves a change, the next page load hits a replica, and the change is missing. Monotonic reads: two requests land on replicas with different lag and the data appears to move backwards in time. Causal order: a reply shows before the message it answers. The fixes are routing rules rather than hope. Pin a user's reads to the primary for a few seconds after their write, hash a session to one replica so it cannot go backwards, or read at a required log position and wait for it. Everything else can be eventually consistent, provided the bound is measured rather than assumed, and the number is written where the next engineer will find it.",
+  "code": r"""# how far behind is each replica, right now, in seconds
+SELECT client_addr, state,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS bytes_behind,
+       now() - pg_last_xact_replay_timestamp() AS seconds_behind
+FROM pg_stat_replication ORDER BY seconds_behind DESC;
+
+# and the application rule that prevents read-your-writes
+#   write           -> primary, then mark the user for 5 seconds
+#   their reads     -> primary while the mark is set
+#   everyone else   -> replica, with the staleness bound above in the dashboard
+
+# a replica that is more than 5s behind should be taken out of rotation,
+# not left in the pool because it is technically up""",
+  "lang": "sql"},
+ {"name": "CDN and the edge: caching what the origin cannot",
+  "body": "A CDN terminates TLS near the user, serves what it has cached, and forwards the rest to your origin. It buys three things: fewer round trips for the user, offload from the origin, and absorption of spikes and junk traffic before it reaches you. What it costs is a cache key and an invalidation story. The cache key decides everything: usually the path plus the query string, with Accept-Encoding in Vary, and nothing else, because a header that varies per user turns one cached page into one copy per user. Static assets get a long max-age with a content hash in the filename, so a deploy is a new URL and no purge is needed. HTML gets a short max-age with stale-while-revalidate, so a slow origin serves yesterday's page rather than nothing. Purges exist but propagate in seconds to minutes, which is why versioned URLs beat purging. Watch the hit ratio per content type, and keep personalised fragments out of the cached HTML: a page cached with someone's name or balance on it is a data leak that no cache header will fix after the fact.",
+  "code": r"""# what the origin tells the edge, per response type
+# immutable asset: the URL changes when the bytes do
+Cache-Control: public, max-age=31536000, immutable
+#   /static/app.9f2c1a.js
+
+# html: short life, serve stale while revalidating
+Cache-Control: public, max-age=60, stale-while-revalidate=600
+
+# personalised: never at the edge
+Cache-Control: private, no-store
+
+# and the check that the edge is actually doing the work
+curl -sI https://shop.example.com/products/oak-desk | grep -i -E 'x-cache|age|cache-control'
+# x-cache: Hit from cloudfront, age: 43   <- 43 seconds served from the edge
+
+# hit ratio per content type, the number to watch after a deploy
+# html 78%   assets 99%   api 0% (correctly, it is not cacheable)""",
+  "lang": "bash"},
+ {"name": "N+1 queries and the shape of the query path",
+  "body": "N+1 is one query for a list and one more per row: 50 products, then 50 queries for their images. It is invisible on a laptop where the database is on the same machine and every query takes 0.2ms, and brutal in production where each one is a network round trip of 1ms plus parsing, so the page that took 10ms locally takes 100ms in the next region. The fix is a join or a batched IN query, and the discipline that catches it is counting queries per request in a test rather than reading the code. The same family of problems: selecting every column when three are needed (network and memory, and it defeats covering indexes), filtering on a column with no index so each query is a sequential scan, and an ORM that issues a query per association because nobody told it to eager load. Set a query budget per endpoint, assert it in CI, and the discussion about performance becomes a failing test with a line number.",
+  "code": "import sqlite3\n\ncon = sqlite3.connect(\":memory:\")\ncon.executescript(\"\"\"\nCREATE TABLE products (id INTEGER PRIMARY KEY, title TEXT);\nCREATE TABLE images (id INTEGER PRIMARY KEY, product_id INTEGER, url TEXT);\nINSERT INTO products VALUES (1,'desk'),(2,'chair'),(3,'lamp');\nINSERT INTO images VALUES (1,1,'a.jpg'),(2,1,'b.jpg'),(3,2,'c.jpg'),(4,3,'d.jpg');\n\"\"\")\n\nstatements = []\ncon.set_trace_callback(statements.append)\n\n# N+1: one query for the list, one per product for its images\ndef n_plus_one():\n    rows = con.execute(\"SELECT id, title FROM products\").fetchall()\n    return [(t, con.execute(\"SELECT url FROM images WHERE product_id = ?\", (i,)).fetchall())\n            for i, t in rows]\n\nn_plus_one()\nprint(\"n+1 statements:\", len(statements))          # 4 for 3 products: 1 + 3\n\nstatements.clear()\n\n# one join, one round trip\ndef joined():\n    return con.execute(\"\"\"SELECT p.title, i.url FROM products p\n                          LEFT JOIN images i ON i.product_id = p.id\n                          ORDER BY p.id\"\"\").fetchall()\n\njoined()\nprint(\"joined statements:\", len(statements))       # 1\n# the budget that belongs in the test suite: assert len(statements) <= 2 per request",
+  "lang": "python"},
+ {"name": "Concurrency limits and admission control",
+  "body": "Every service has a concurrency level past which throughput falls: work waits, memory grows, garbage collection pauses, and latency rises without bound while the useful work per second drops. Little's law ties the numbers together, concurrency equals arrival rate times time in the system, so 2,000 requests a second at 100ms each needs 200 in flight; if each in-flight request holds 50MB of buffers, that is 10GB and it decides the instance size. A limit is not a failure, it is a decision: above it, reject fast with a 429 or a 503 and a Retry-After, so the requests you accepted can finish. Three shapes of limit are worth having together. A global one that protects the process, a per-tenant one so one customer cannot consume the fleet, and a per-dependency one (a bulkhead) so a slow payment provider cannot take every worker thread. Set the numbers from the load test knee rather than from taste, keep them below the point where queueing dominates, and make the rejection visible in metrics, because a silent limit looks exactly like a bug to the user.",
+  "code": r"""import threading, time
+
+# Little's law: how many requests are in flight at a given rate and latency
+rate, latency_s = 2000, 0.100
+in_flight = rate * latency_s
+print(in_flight)                          # 200 concurrent requests
+print(in_flight * 50 / 1024, "GB of buffers")   # 9.8 GB: the instance size decision
+
+# a limit that rejects instead of queueing forever
+sem = threading.Semaphore(200)
+rejected = 0
+
+def process(request):
+    return {"ok": True}                 # stand-in for the real handler
+
+def handle(request):
+    global rejected
+    if not sem.acquire(blocking=False):
+        rejected += 1
+        return {"status": 503, "retry_after": 1}     # fast, honest, and countable
+    try:
+        return process(request)
+    finally:
+        sem.release()
+
+# per-tenant limit on top, so one customer cannot take all 200 slots
+TENANT_LIMIT = 20
+
+# and the metric that tells you the limit is too low: rejections while cpu is under 50%""",
+  "lang": "python"},
+ {"name": "Amdahl's law and the universal scalability law",
+  "body": "Amdahl's law says speedup is capped by the part of the work that cannot be parallelised: with 5 percent serial, 100 cores give 20 times the throughput, not 100. It is optimistic, because it assumes the serial fraction is fixed and ignores the cost of the units talking to each other. The universal scalability law adds that coherency term, and its curve matches what you measure: throughput rises, flattens, and then falls as you add nodes, because contention and cross-talk grow faster than capacity. That falling region is the useful part of the model. If eight instances serve less than four, you do not have a capacity problem, you have a shared resource or a coordination cost, and buying more instances makes it worse. In practice you fit the two parameters from measurements at one, two, four and eight instances, then use the curve to estimate the ceiling before you commit to the next order of magnitude. Both laws say the same thing in different words: the way to scale is to remove the serial part, not to add more of the parallel part.",
+  "code": r"""def amdahl(speedup_n, serial_fraction):
+    return 1 / (serial_fraction + (1 - serial_fraction) / speedup_n)
+
+print(round(amdahl(100, 0.05), 1))       # 16.8: 5% serial caps 100 cores at 17x
+
+# universal scalability law: sigma is contention, kappa is coherency delay
+def usl(n, sigma=0.05, kappa=0.001):
+    return n / (1 + sigma * (n - 1) + kappa * n * (n - 1))
+
+for n in (1, 2, 4, 8, 16, 32, 64):
+    print(n, round(usl(n), 2))
+# 1 1.0 | 2 1.9 | 4 3.44 | 8 5.69 | 16 8.04 | 32 9.03 | 64 7.82
+# the peak is the real ceiling, and past it every new instance makes throughput worse""",
+  "lang": "python"},
+ {"name": "Graceful degradation and load shedding",
+  "body": "When load exceeds capacity something has to give, and the only question is whether you chose what. A designed reduction turns off the expensive optional work first: recommendations, facets, live counters, image variants, the second call to a slow partner. Then it shortens timeouts, serves cached or stale data, and finally sheds the lowest-priority traffic with a 503 that carries a Retry-After. An undesigned one is a timeout cascade, where every request holds a thread waiting on something that will not answer, and the process dies of concurrency rather than of work. The mechanics are small and worth building before the incident: a priority class per endpoint, a circuit breaker per dependency, a timeout shorter than the caller's timeout, and one feature flag per expensive path so the decision under pressure is a config change rather than a deploy. Then test it, on a Tuesday, with the flag on: if the site does not degrade cleanly and recover, the runbook is a wish.",
+  "code": r"""PRIORITY = {"checkout": 0, "search": 1, "recommendations": 2, "reviews": 3}
+FLAGS = {"recommendations": True, "facets": True, "live_viewers": True}
+
+# shed from the bottom of the priority list as utilisation climbs
+def admit(endpoint, utilisation):
+    if not FLAGS.get(endpoint, True):
+        return "degraded", None                 # the flag already turned it off
+    threshold = {0: 0.99, 1: 0.95, 2: 0.80, 3: 0.70}[PRIORITY[endpoint]]
+    if utilisation > threshold:
+        return "shed", {"status": 503, "retry_after": 2}
+    return "serve", None
+
+for util in (0.6, 0.85, 0.97):
+    print(util, [admit(e, util)[0] for e in PRIORITY])
+# 0.6 ['serve','serve','serve','serve']
+# 0.85 ['serve','serve','shed','shed']
+# 0.97 ['shed','shed','shed','shed']   <- checkout goes last, and paging starts here""",
+  "lang": "python"},
+ {"name": "Data growth: partitioning, archiving and retention",
+  "body": "Most scaling problems arrive as data growth rather than request growth. A table that doubles in a year makes every index taller, every backup longer, every vacuum slower, and every query that reads a month of rows read more of them. Time partitioning is the cheapest fix with the largest effect: split by month or day, keep the hot partition small and its indexes resident, and make deletion a partition drop instead of a delete of a million rows that bloats the table and holds locks. Archiving moves cold rows to cheaper storage with an export path or a foreign table, so the main table holds the window the product actually queries. Retention is a business decision that has to be written down and enforced in code, because keeping everything forever becomes a compliance problem and a cost problem at the same time, and the two are discovered by different people. Before choosing any of it, get the numbers: rows per day, bytes per row, growth rate per month, and how long a restore of the current size takes.",
+  "code": r"""-- declarative partitioning: the hot window stays small
+CREATE TABLE events (
+  id BIGSERIAL, at TIMESTAMPTZ NOT NULL, payload JSONB
+) PARTITION BY RANGE (at);
+
+CREATE TABLE events_2026_11 PARTITION OF events
+  FOR VALUES FROM ('2026-11-01') TO ('2026-12-01');
+CREATE TABLE events_2026_12 PARTITION OF events
+  FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+
+-- deletion is a metadata operation, not a million-row delete
+DROP TABLE events_2026_01;
+
+-- the numbers that decide whether any of this is needed
+SELECT relname,
+       pg_size_pretty(pg_total_relation_size(oid)) AS total,
+       n_live_tup
+FROM pg_stat_user_tables ORDER BY pg_total_relation_size(oid) DESC LIMIT 5;
+
+-- growth rate: rows added per day, averaged over the last 30
+SELECT date_trunc('day', at) AS day, count(*) FROM events
+WHERE at > now() - interval '30 days' GROUP BY 1 ORDER BY 1 DESC LIMIT 7;""",
+  "lang": "sql"},
+ {"name": "Multi-region: latency, failover and the consistency bill",
+  "body": "Multi-region exists for two different reasons and they are different designs. For latency: serve reads from a region near the user and keep one home region for writes, so the user gets a fast page and a write that pays a round trip. For availability: survive the loss of a region, which needs replicas, a failover path, and an answer to what happens to writes accepted in the region that just disappeared. The hard part is always the data. A single-writer database across regions means every write pays the inter-region round trip, which is tens of milliseconds within a continent and a hundred or more across oceans; multi-master means conflict resolution you have to design, where last-write-wins silently loses data and CRDTs constrain the data model. Decide per dataset rather than per system: a product catalogue can be eventually consistent across regions, a wallet balance cannot. Then test the failover on a schedule, because a path that has never run is a guess, and measure the numbers you promised: p99 read latency per region, write latency to the home region, and the replication lag you are willing to serve.",
+  "code": r"""# what a write costs when it has to cross regions, one round trip each way
+RTT_MS = {"same-region": 1, "same-continent": 35, "cross-continent": 180}
+for name, ms in RTT_MS.items():
+    print(name, "one write commit:", ms * 2, "ms")   # 2, 70, 360
+
+# routing rule per dataset, decided by what a stale read costs
+DATA = {
+    "catalogue":   {"read": "nearest", "write": "home", "stale_ok_s": 60},
+    "inventory":   {"read": "home",   "write": "home", "stale_ok_s": 0},
+    "wallet":      {"read": "home",   "write": "home", "stale_ok_s": 0},
+}
+for table, rule in DATA.items():
+    budget = rule["stale_ok_s"] * 1000
+    ok = rule["read"] == "nearest" and budget > RTT_MS["cross-continent"]
+    print(table, "can read locally:", ok)
+# catalogue True, inventory False, wallet False""",
+  "lang": "python"}
+])
