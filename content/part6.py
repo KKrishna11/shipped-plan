@@ -78,3 +78,12 @@ s("supervised-and-unsupervised-learning",
   "Split before anything, baseline before the model, errors before the score. A 0.99 model usually means leakage, not skill.",
   "A churn model with a defined label, a time split, a baseline, a threshold chosen from costs, and a reason beside every row.",
   "The failures are accuracy on imbalanced data, leaking the future, treating clusters as findings, and choosing k by inertia.")
+
+s("regression-classification-and-clustering",
+  "Linear and logistic regression with interpretable coefficients, ridge and lasso, gradient boosting on tabular data, categorical encoding without leakage, MAE versus RMSE, probability calibration, and segmenting a real table.",
+  "The hands-on toolkit for tabular data, where the failures are leaks, the wrong metric and uncalibrated probabilities rather than the algorithm.",
+  [("scikit-learn linear models", "https://scikit-learn.org/stable/modules/linear_model.html"),
+   ("scikit-learn calibration", "https://scikit-learn.org/stable/modules/calibration.html")],
+  "Choose the metric from the cost of errors, calibrate before you threshold, and encode categoricals inside the fold. AUC does not notice a wrong probability.",
+  "A churn probability calibrated so a 0.31 threshold means a 31 percent chance, with the threshold chosen from campaign capacity.",
+  "The failures are reading coefficients as causes, target encoding before the split, optimising RMSE when the business needs MAE, and reporting AUC when the decision needs a probability.")
