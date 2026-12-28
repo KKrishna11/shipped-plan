@@ -229,7 +229,7 @@ sencha app build testing           # readable output for debugging
 sencha app watch                   # development server, incremental rebuild
 
 # what the build catches that the dev server hides
-# [ERR] Failed to resolve dependency Ext.grid.feature.Grouping for ...''',
+# [ERR] Failed to resolve dependency Ext.grid.feature.Grouping for class MyApp.view.Orders''',
       'lang': 'bash',
      },
      {
