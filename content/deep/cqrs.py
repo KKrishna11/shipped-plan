@@ -535,3 +535,77 @@ VIDEOS = {
   "why": "A trading system designed with both patterns, which is the case where the audit requirement genuinely justifies event sourcing. Seventeen minutes, and the operational details are what make it useful.",
  },
 }
+
+# the two standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "Sagas and process managers",
+  "body": "A command against one aggregate is a transaction. A business process that spans several aggregates, reserve the stock, charge the card, create the shipment, is not, and a saga is how that gets coordinated without a distributed transaction. Two shapes exist. Choreography has each service react to the previous event and emit its own, which is decoupled and hard to follow once there are six steps. Orchestration has a process manager that knows the sequence, sends the commands, waits for the replies and decides what happens on a failure, which is easier to reason about and becomes a single place where the flow lives. Either way the mechanism is compensation rather than rollback: the card charge is refunded, the stock is released, and each compensating action has to be idempotent because the saga will be retried. The part that decides whether it survives production is state: a process manager persists where each saga is, so a restart resumes rather than loses the middle of a checkout.",
+  "code": r'''# an orchestrated saga: persisted state, explicit steps, compensation on failure
+from dataclasses import dataclass, field
+from enum import Enum
+
+class Step(str, Enum):
+    RESERVE = "reserve_stock"
+    CHARGE = "charge_card"
+    SHIP = "create_shipment"
+    DONE = "done"
+    COMPENSATED = "compensated"
+
+@dataclass
+class CheckoutSaga:
+    order_id: str
+    state: Step = Step.RESERVE
+    done: list[str] = field(default_factory=list)     # what succeeded, so compensation knows
+    attempts: int = 0
+
+    def advance(self, services) -> "CheckoutSaga":
+        try:
+            if self.state is Step.RESERVE:
+                services.stock.reserve(self.order_id); self.done.append("stock"); self.state = Step.CHARGE
+            elif self.state is Step.CHARGE:
+                services.payments.charge(self.order_id); self.done.append("charge"); self.state = Step.SHIP
+            elif self.state is Step.SHIP:
+                services.shipping.create(self.order_id); self.done.append("shipment"); self.state = Step.DONE
+        except Exception:
+            self.attempts += 1
+            if self.attempts >= 3:
+                self.compensate(services)
+        return self
+
+    def compensate(self, services) -> None:
+        for action in reversed(self.done):            # undo in reverse order, idempotently
+            {"charge": services.payments.refund,
+             "stock": services.stock.release,
+             "shipment": services.shipping.cancel}[action](self.order_id)
+        self.state = Step.COMPENSATED''',
+  "lang": "python"},
+ {"name": "Polyglot persistence",
+  "body": "Once the read side is a projection rather than a table next to the write side, the read model can live in whatever store answers the question best, and that is the point of the split: a document store for a product page, a search index for the catalogue, a columnar warehouse for the reporting view, a cache for the hot list. The write side stays in the transactional database that enforces the invariants. Two costs come with it. Every additional store is another thing to operate, back up, secure and monitor, so the number of stores should be justified by a query shape that the primary database genuinely cannot serve, not by preference. And each projection needs its own rebuild path, since a search index with a mapping change is a reindex, not a migration, which means the events have to be replayable or the source has to be re-read. The rule that keeps this from sprawling is one store per query shape with a named owner, and no store that exists because it was interesting.",
+  "code": r'''# one write model, three read models, each in the store that answers its question
+import json
+
+WRITE_DB = "postgres://orders"          # invariants, transactions, the source of truth
+READ_STORES = {
+    "order_summary": "redis",           # one row per order, read on every page
+    "order_search":  "opensearch",      # full text over items, filters, facets
+    "order_analytics": "bigquery",      # aggregates over months
+}
+
+def project(event: dict) -> None:
+    """One event, three projections, each idempotent on the event id."""
+    if event["type"] != "order.updated":
+        return
+    summary = {"id": event["order_id"], "status": event["status"],
+               "total_minor": event["total_minor"]}
+    redis.set(f"order:{event['order_id']}", json.dumps(summary))          # cache
+    opensearch.index(index="orders", id=event["order_id"], body=summary)   # search
+    bigquery.insert_rows_json("acme.analytics.order_events", [event])      # analytics
+
+# and the operational half: each projection can be rebuilt from the log
+def rebuild(store: str, events: list[dict]) -> int:
+    redis.flushdb() if store == "order_summary" else None
+    for e in events:
+        project(e)
+    return len(events)''',
+  "lang": "python"},
+]
