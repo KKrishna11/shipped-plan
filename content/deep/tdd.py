@@ -57,7 +57,9 @@ def total(items):
     {
       'name': 'Test doubles: stubs, mocks, fakes, and spies',
       'body': 'A stub returns a canned answer. A mock is a stub that also asserts how it was called. A fake is a working lightweight implementation, such as an in-memory repository. A spy records calls without replacing behaviour. The names matter less than the rule: double the boundary you do not control, not the object you are testing. If a test doubles the thing under test, it proves nothing. Prefer fakes for anything with behaviour (repositories, queues), stubs for anything that returns data, and mocks only for the interactions that are the requirement, such as "an email is sent once".',
-      'code': r"""# fake: behaves like the real thing, fast
+      'code': r"""from datetime import datetime, timedelta, timezone
+
+# fake: behaves like the real thing, fast
 class MemoryUsers:
     def __init__(self): self.rows = {}
     def save(self, u): self.rows[u.id] = u
@@ -78,7 +80,9 @@ def test_sends_one_welcome_email():
     {
       'name': 'Outside-in TDD and the walking skeleton',
       'body': 'Outside-in starts at the edge the user touches: an acceptance test that fails because the feature does not exist. You then walk inward, writing unit tests for each collaborator as the acceptance test demands it. The walking skeleton is the first version of that path: one thin slice through every layer, deployed, with the real database, the real queue and the real deploy. It is ugly and it proves the plumbing before you invest in behaviour. The benefit is that integration problems, the expensive kind, appear on day one instead of the week before launch.',
-      'code': r"""# acceptance test, written first, failing for the right reason
+      'code': r"""import json
+
+# acceptance test, written first, failing for the right reason
 def test_customer_can_track_an_order(client):
     order_id = client.post("/orders", json={"sku": "TEA-01", "qty": 1}).json()["id"]
     assert client.get(f"/orders/{order_id}").json()["status"] == "placed"
@@ -122,7 +126,10 @@ def late_fee(loan):
     {
       'name': 'Test speed, determinism, and flaky tests',
       'body': 'A flaky test is worse than no test: it teaches the team to ignore red. Flakiness comes from four sources. Time: the test reads the wall clock. Order: the test depends on state left by another. Concurrency: the test races its own async work. Environment: the test needs the network, a timezone, a locale or a port. Each has a mechanical fix: inject the clock, isolate the fixture, await the actual condition, and fake the boundary. Speed is a design constraint too. A suite that runs in seconds gets run between edits; a suite that runs in minutes gets run before pushing, which is much later than the mistake.',
-      'code': r"""# flaky: depends on the wall clock and the machine's timezone
+      'code': r"""import time
+from datetime import datetime, timedelta, timezone
+
+# flaky: depends on the wall clock and the machine's timezone
 assert format_due(datetime.now()) == "due today"
 
 # deterministic: the clock is an input
@@ -139,22 +146,50 @@ wait_until(lambda: queue.size() == 0, timeout=2)""",
     {
       'name': 'TDD in a legacy codebase',
       'body': 'Legacy code is code without tests, and you cannot refactor it safely until you have some. The entry technique is the characterisation test: run the code, observe what it actually does, and write a test that pins that behaviour, bugs included. You are not asserting what it should do; you are drawing a line around what it does. Then break dependencies one seam at a time, using the techniques Michael Feathers catalogued: extract and override, adapt parameter, break out a method, introduce a seam. Only after the area is pinned do you start changing behaviour with the normal loop.',
-      'code': r"""# 1. characterise: pin what it does today, including the bug
-def test_invoice_number_pads_to_seven_digits():
-    # the legacy formatter emits 0000123 for id 123, and clients parse it
-    assert legacy_invoice_no(123) == "0000123"
-
-# 2. seam: pass the dependency in instead of constructing it inside
-def legacy_invoice_no(order_id, repo=None):
-    repo = repo or LegacyRepo()
-    ...
-
-# 3. now the behaviour change is a normal red-green cycle
-def test_invoice_number_starts_at_eight_digits_for_new_series():
-    assert legacy_invoice_no(123, repo=FakeRepo(series="B")).startswith("B")
-""",
+      'code': "# 1. characterise: pin what the code does today, including the bug\ndef legacy_invoice_no(order_id: int) -> str:\n    return str(order_id).zfill(7)\n\n\ndef test_invoice_number_pads_to_seven_digits():\n    assert legacy_invoice_no(123) == \"0000123\"\n\n\n# 2. seam: take the dependency as a parameter instead of building it inside\nclass LegacyRepo:\n    def series_for(self, order_id: int) -> str:\n        return \"A\"\n\n\nclass FakeRepo:\n    def __init__(self, series: str) -> None:\n        self.series = series\n\n    def series_for(self, order_id: int) -> str:\n        return self.series\n\n\ndef invoice_no(order_id: int, repo=None) -> str:\n    repo = repo or LegacyRepo()\n    series = repo.series_for(order_id)\n    return series + str(order_id).zfill(7)\n\n\n# 3. now the behaviour change is a normal red-green cycle\ndef test_new_series_prefixes_the_number():\n    assert invoice_no(123, repo=FakeRepo(series=\"B\")).startswith(\"B\")",
       'lang': 'python',
     },
+  
+  {'name': "A test asserts the promise, not the internals",
+   'body': "The useful line between tests is whether a test would survive a rewrite. A test that asserts an outcome survives any refactor that keeps the outcome, which is the definition of a good test: it fails when the behaviour changes and passes when the code is reorganised. A test that asserts an internal call fails on both, so it costs maintenance every time someone renames a helper and buys nothing when the behaviour breaks, because it was checking the route rather than the destination. That is the whole argument against mock-heavy tests, and it is why the exception is a boundary you do not own: a payment gateway, an email provider, a clock. Assert on what the caller can see, and mock only where calling for real is impossible or dangerous. The mistake: a test that verifies a function was called with specific arguments, which passes while the feature is broken and fails when the implementation is improved.",
+   'code': "from unittest.mock import patch\n\n\nclass Customer:\n    def __init__(self, orders: int) -> None:\n        self.orders = orders\n\n\nDISCOUNT_TABLE = {12: 0.1}\n\n\ndef price_for(customer: Customer, subtotal: int) -> int:\n    rate = DISCOUNT_TABLE.get(customer.orders, 0.0)\n    return int(subtotal * (1 - rate))\n\n\n# the test knows the promise, not the route to it\ndef test_loyalty_customer_gets_ten_percent_off():\n    assert price_for(Customer(orders=12), subtotal=1000) == 900\n\n\n# what not to write: a test that breaks when the implementation changes\ndef test_calls_the_discount_table():\n    with patch.dict(DISCOUNT_TABLE, {12: 0.1}):\n        price_for(Customer(orders=12), subtotal=1000)\n        assert DISCOUNT_TABLE[12] == 0.1\n\n\n# and the version that survives a refactor, because it asserts the outcome\ndef test_a_new_customer_pays_the_full_price():\n    assert price_for(Customer(orders=0), subtotal=1000) == 1000",
+   'lang': "python"},
+  {'name': "Arrange, act, assert, and a name that says what broke",
+   'body': "A test has three parts and one reason to fail. Arrange builds the state, act performs the one thing under test, assert checks the result, and the structure is worth keeping literal with blank lines and comments because a test that arranges and acts in several places is really several tests wearing one name. The name carries the condition and the outcome, so a red build reads as a sentence and the reader knows what broke without opening the file: refund over the paid amount is rejected tells you the rule, the input and the expectation. One assertion of a concept, not one assert call, is the target: three asserts on one result are one check, while a test that checks two unrelated outcomes should be two tests. The mistake: a test named test_refund that checks five behaviours, so the first failure hides the other four and the fix takes three runs to verify.",
+   'code': "class Order:\n    def __init__(self, id: str, total: int, paid: int) -> None:\n        self.id = id\n        self.total = total\n        self.paid = paid\n\n\nclass Result:\n    def __init__(self, kind: str, reason: str = \"\") -> None:\n        self.kind = kind\n        self.reason = reason\n\n\ndef refund(order: Order, amount: int) -> Result:\n    if amount > order.paid:\n        return Result(\"rejected\", \"amount_exceeds_paid\")\n    return Result(\"accepted\")\n\n\n# arrange, act, assert: three blocks, one reason to fail\ndef test_refund_over_the_paid_amount_is_rejected():\n    order = Order(id=\"o1\", total=1000, paid=1000)          # arrange\n    result = refund(order, amount=1500)                    # act\n    assert result.kind == \"rejected\"                       # assert\n    assert result.reason == \"amount_exceeds_paid\"\n\n\n# the name carries the condition and the outcome, so a red build reads as\n# a sentence: test_refund_over_the_paid_amount_is_rejected\ndef test_refund_within_the_paid_amount_is_accepted():\n    assert refund(Order(id=\"o2\", total=1000, paid=1000), 200).kind == \"accepted\"",
+   'lang': "python"},
+  {'name': "Factories and fixtures: test data you can read",
+   'body': "Most of the noise in a test suite is object construction. A factory function with defaults plus keyword overrides removes it: the test names only the field that matters, and every other field is a sane default that changes in one place when the model changes. A fixture is the same idea for something expensive or shared, such as a database connection, an HTTP client or a temporary directory, and it is worth separating from the factory because a fixture has a lifetime and a factory does not. The rules that keep both honest: a fixture cleans up what it created, a factory returns a value rather than mutating a module level object, and neither hides a dependency the test should be making explicit. The mistake: a shared mutable fixture that one test modifies, so the suite passes alone and fails together, and the failure moves to whichever test happens to run next.",
+   'code': "import pytest\n\n\ndef make_order(**overrides):\n    order = {\"id\": \"o1\", \"total\": 1000, \"paid\": 1000, \"status\": \"paid\"}\n    order.update(overrides)\n    return order\n\n\ndef refund(order: dict, amount: int) -> dict:\n    if amount > order[\"paid\"]:\n        raise ValueError(\"amount exceeds paid\")\n    return {**order, \"status\": \"refunded\"}\n\n\n# a test names only the field that matters to it\ndef test_refund_marks_the_order_refunded():\n    assert refund(make_order(), 200)[\"status\"] == \"refunded\"\n\n\ndef test_refund_of_a_partially_paid_order_keeps_the_status():\n    order = make_order(paid=400, status=\"partially_paid\")\n    assert refund(order, 400)[\"status\"] == \"refunded\"\n\n\n# a fixture is for the expensive thing, not for every object\n@pytest.fixture\ndef cart():\n    items = []\n    yield items\n    items.clear()\n\n\ndef test_cart_starts_empty(cart):\n    assert cart == []",
+   'lang': "python"},
+  {'name': "Table-driven tests: one behaviour, many cases",
+   'body': "When the same behaviour has several inputs, a table is shorter and better than several functions: one test body, one row per case, and a failure that names the row. It also makes the missing case obvious, because a table invites you to read the boundaries as a set rather than one at a time. Each row should be a case a reader can understand without decoding, so keep the columns small and name them, and resist the temptation to turn the table into a second implementation of the logic. For a rule with a threshold, the rows that matter are just below it, exactly on it and just above it, plus the empty and the maximum. The mistake: a table of twenty rows copied from the implementation's branches, which tests that the code does what the code does and misses the boundary nobody thought of.",
+   'code': "import pytest\n\n\ndef shipping_fee(weight_kg: float, express: bool) -> int:\n    base = 40 if weight_kg <= 1 else 40 + int((weight_kg - 1) * 20)\n    return base * 2 if express else base\n\n\n@pytest.mark.parametrize(\"weight,express,expected\", [\n    (0.5, False, 40),\n    (1.0, False, 40),\n    (2.0, False, 60),\n    (0.5, True, 80),\n])\ndef test_shipping_fee(weight, express, expected):\n    assert shipping_fee(weight, express) == expected\n\n\n# one function, four cases, and a failure names the row that broke.\n# The alternative is four near-identical test functions that drift apart.",
+   'lang': "python"},
+  {'name': "Coverage, branch coverage and mutation testing",
+   'body': "Line coverage measures which lines ran, which is a measure of the tests, not of the code. A line can run and be asserted on by nothing, so a suite with high line coverage can still be unable to catch a wrong answer. Branch coverage is stricter and more useful, because it reports the paths that were never taken, which is where the untested silver tier hides. Mutation testing is the honest version: it changes the code, one small edit at a time, and reports the mutants that no test killed, so a surviving mutant is a place where a bug would have shipped. The practical use of all three is direction rather than a target: coverage tells you where to look, and a number enforced as a gate teaches people to write tests that execute lines. The mistake: a coverage gate at ninety percent on a codebase whose tests assert nothing, which is more expensive than no coverage at all and gives a false sense of safety.",
+   'code': "def discount(tier: str, subtotal: int) -> int:\n    if tier == \"gold\":\n        return subtotal - 100\n    if tier == \"silver\":\n        return subtotal - 50\n    return subtotal\n\n\n# line coverage: this test runs the first branch and the return\ndef test_gold():\n    assert discount(\"gold\", 1000) == 900\n\n\n# the silver branch is never executed, and no test would fail if the\n# silver discount were deleted: that is what branch coverage shows\nCASES = [(\"gold\", 1000, 900), (\"silver\", 1000, 950), (\"none\", 1000, 1000)]\n\n\ndef test_every_tier():\n    for tier, subtotal, expected in CASES:\n        assert discount(tier, subtotal) == expected\n\n\n# mutation testing goes further: it changes the code and checks that a test\n# fails. A mutant that survives is an assertion that could not catch anything.",
+   'lang': "python"},
+  {'name': "Seams: the design pressure TDD creates",
+   'body': "A seam is a place where a test can change a dependency without editing the code under test, and TDD's real output is more of them. The cheapest seam is a parameter: pass the clock, the client, the repository, and the test supplies a different one with no patching. The next is an interface with two implementations, one real and one for tests, which is what makes a fake possible at all. What you are avoiding is the hidden dependency: a call to datetime.now(), a module level client, a constructor that opens a connection, because each one forces the test to patch something global, and a patch is a statement about an import path that breaks when files move. This is why the design that comes out of TDD looks different from the design that comes out of a whiteboard: the dependencies that were implicit become arguments. The mistake: patching a module level function in twenty tests, which couples every test to the import layout and hides the fact that the function should have been injected.",
+   'code': "from datetime import datetime, timezone\n\n\nclass Clock:\n    def now(self) -> datetime:\n        raise NotImplementedError\n\n\nclass SystemClock(Clock):\n    def now(self) -> datetime:\n        return datetime.now(timezone.utc)\n\n\nclass FixedClock(Clock):\n    def __init__(self, moment: datetime) -> None:\n        self.moment = moment\n\n    def now(self) -> datetime:\n        return self.moment\n\n\n# the seam is a parameter, so the test needs no patching and no monkeypatch\ndef is_expired(token: dict, clock: Clock) -> bool:\n    return token[\"expires_at\"] <= clock.now()\n\n\ndef test_a_token_from_yesterday_has_expired():\n    clock = FixedClock(datetime(2026, 12, 28, tzinfo=timezone.utc))\n    token = {\"expires_at\": datetime(2026, 12, 27, tzinfo=timezone.utc)}\n    assert is_expired(token, clock) is True\n\n\ndef test_a_token_from_today_is_still_valid():\n    clock = FixedClock(datetime(2026, 12, 28, tzinfo=timezone.utc))\n    token = {\"expires_at\": datetime(2026, 12, 29, tzinfo=timezone.utc)}\n    assert is_expired(token, clock) is False",
+   'lang': "python"},
+  {'name': "Test isolation: order, shared state and the database",
+   'body': "A test must pass alone and in any order, and the failures that break this rule are the most expensive to debug because they move. Shared mutable state is the cause almost every time: a module level dict, a class attribute, a singleton client with a cache, a database row another test wrote. The fixes are structural rather than careful: build fresh state inside the test, give a fixture a lifetime that ends with cleanup, and at the database level wrap each test in a transaction that is rolled back, or give each run its own schema or container. Randomised order is the check that proves it, because a suite that only passes in file order is a suite with a dependency nobody documented. The mistake: a fixture that seeds data once per session for speed, so every test after the first sees rows it did not create and one test's delete becomes another test's failure.",
+   'code': "class Store:\n    def __init__(self) -> None:\n        self.orders = {}\n\n\ndef create_order(store: Store, order_id: str, total: int) -> None:\n    store.orders[order_id] = {\"total\": total}\n\n\n# a fresh store per test: the order of the suite cannot change the result\ndef test_create_order():\n    store = Store()\n    create_order(store, \"o1\", 1000)\n    assert \"o1\" in store.orders\n\n\ndef test_a_new_store_is_empty():\n    store = Store()\n    assert store.orders == {}\n\n\n# at the database level the same idea is a transaction rolled back in a\n# fixture, or a schema per test run, or a container per suite",
+   'lang': "python"},
+  {'name': "Contract tests between services",
+   'body': "Unit tests stop at the boundary and end-to-end tests are slow and flaky, so the gap between two services is where a breaking change ships. A contract test closes it: the consumer writes down the request it makes and the response shape it needs, the provider runs that expectation against its own build, and a change that would break a real consumer fails on the provider's pull request rather than in production. It is a test of the interface, not of the logic, so it stays fast and it fails for exactly one reason. The shape can be as simple as a recorded response checked for the fields and types the consumer reads, which is what a hand-rolled version looks like, or a Pact-style broker that stores the contracts and verifies them in the provider's pipeline. The mistake: a contract that asserts the whole response body byte for byte, so every added field breaks every consumer and the team turns the check off.",
+   'code': "# a consumer states what it needs, and the provider checks it can supply it\nCONTRACT = {\n    \"consumer\": \"checkout\",\n    \"provider\": \"orders-api\",\n    \"request\": {\"method\": \"GET\", \"path\": \"/orders/o1\"},\n    \"response\": {\n        \"status\": 200,\n        \"body\": {\"id\": \"string\", \"total\": \"number\", \"currency\": \"string\"},\n    },\n}\n\n\ndef missing_fields(payload: dict, contract: dict) -> list:\n    return [name for name in contract[\"response\"][\"body\"] if name not in payload]\n\n\ndef wrong_types(payload: dict, contract: dict) -> list:\n    kinds = {\"string\": str, \"number\": (int, float)}\n    return [name for name, kind in contract[\"response\"][\"body\"].items()\n            if name in payload and not isinstance(payload[name], kinds[kind])]\n\n\nprint(missing_fields({\"id\": \"o1\", \"total\": 1000, \"currency\": \"INR\"}, CONTRACT))\nprint(missing_fields({\"id\": \"o1\", \"total\": 1000}, CONTRACT))\nprint(wrong_types({\"id\": \"o1\", \"total\": \"1000\", \"currency\": \"INR\"}, CONTRACT))",
+   'lang': "python"},
+  {'name': "Property-based tests for the cases you did not think of",
+   'body': "An example-based test states an input and an output. A property-based test states something that must hold for every input, and lets a generator find the input that breaks it: a round trip that must return the original, a sort whose output must be ordered and a permutation of its input, a parser that must never raise on arbitrary bytes. The value is the shrinking, because a failure arrives as the smallest input that reproduces it rather than as a 400 character random string. The cost is that a property is harder to write than an example, and that a generator can produce inputs your domain does not allow, which is why the properties worth having are the invariants you already believe. Reach for it for encoders, parsers, pricing rules and anything with a round trip. The mistake: a property that restates the implementation, such as asserting that the function returns what the function returns, which passes forever and finds nothing.",
+   'code': "def encode(text: str) -> str:\n    return text.replace(\"%\", \"%25\").replace(\" \", \"%20\")\n\n\ndef decode(text: str) -> str:\n    return text.replace(\"%20\", \" \").replace(\"%25\", \"%\")\n\n\n# a property holds for every input, so the examples are only the start\ndef test_round_trip_holds_for_these_inputs():\n    for text in [\"\", \"a b\", \"100% sure\", \"%20 already encoded\"]:\n        assert decode(encode(text)) == text\n\n\n# the same property, with the inputs generated and a failure shrunk to the\n# smallest case that breaks it:\n#\n# from hypothesis import given, strategies as st\n#\n# @given(st.text())\n# def test_round_trip_property(text):\n#     assert decode(encode(text)) == text",
+   'lang': "python"},
+  {'name': "Don't mock what you do not own",
+   'body': "A mock of a third party library encodes your guess about how it behaves, so when the vendor changes a default or a response field the mock keeps agreeing with you and the bug reaches production. The fix is to wrap the third party in an interface you own, with the two or three operations you actually use, and then fake that interface in tests. Now the boundary is one file, the fake is a real implementation of a contract you control, and the vendor's change breaks the wrapper in one place with a test that fails. This is the same reasoning as a port and an adapter, applied to tests: the test double belongs at your boundary, not inside someone else's API. The mistake: mocking an HTTP call to a payment provider and asserting the exact JSON body, which passes while the real endpoint rejects the request because the field name changed last month.",
+   'code': "class Gateway:\n    def charge(self, amount: int) -> dict:\n        raise NotImplementedError\n\n\nclass FakeGateway(Gateway):\n    def __init__(self, status: str = \"succeeded\") -> None:\n        self.status = status\n        self.calls = []\n\n    def charge(self, amount: int) -> dict:\n        self.calls.append(amount)\n        return {\"id\": \"ch_1\", \"status\": self.status}\n\n\ndef charge(order: dict, gateway: Gateway, amount: int) -> dict:\n    result = gateway.charge(amount)\n    if result[\"status\"] == \"succeeded\":\n        order[\"status\"] = \"paid\"\n    return order\n\n\n# the fake implements the interface you own, so a vendor change does not\n# reach the test, and the assertion is about the order, not about a call\ndef test_a_successful_charge_marks_the_order_paid():\n    order = {\"id\": \"o1\", \"status\": \"pending\"}\n    gateway = FakeGateway()\n    charge(order, gateway, amount=1000)\n    assert order[\"status\"] == \"paid\"\n    assert gateway.calls == [1000]\n\n\ndef test_a_declined_charge_leaves_the_order_pending():\n    order = {\"id\": \"o2\", \"status\": \"pending\"}\n    charge(order, FakeGateway(status=\"declined\"), amount=1000)\n    assert order[\"status\"] == \"pending\"",
+   'lang': "python"}
   ],
   'worked': [
     {
@@ -213,7 +248,9 @@ def test_late_fee(due, returned, expected):
         },
         {
           'text': 'Walk inward: a unit test per variant that states the difference, so the parser design is forced by evidence instead of guessed.',
-          'code': r"""def test_supplierB_uses_semicolons_and_comma_decimals():
+          'code': r"""from decimal import Decimal
+
+def test_supplierB_uses_semicolons_and_comma_decimals():
     row = parse_row("SKU-1;1.234,50;12", dialect="B")
     assert row.price == Decimal("1234.50")""",
           'lang': 'python',
@@ -249,7 +286,9 @@ pytest -m flaky              # nightly, reported, not blocking""",
         },
         {
           'text': 'Fix by category, starting with time. Replace every datetime.now() in the tests and in the code under test with an injected clock.',
-          'code': r"""# before: assert receipt.expires_at > datetime.now()
+          'code': r"""from datetime import datetime, timedelta, timezone
+
+# before: assert receipt.expires_at > datetime.now()
 # after
 clock = FakeClock(datetime(2026, 3, 1, 12, 0))
 receipt = issue_receipt(clock=clock)
@@ -264,7 +303,9 @@ pytest --random-order-seed=1   # reproduce it on demand""",
         },
         {
           'text': 'Then concurrency: replace sleeps with waits on the actual condition, and give every test its own database schema or transaction so parallel runs cannot collide.',
-          'code': r"""# instead of time.sleep(0.5); assert queue.empty()
+          'code': r"""import time
+
+# instead of time.sleep(0.5); assert queue.empty()
 def wait_until(predicate, timeout=2.0, interval=0.02):
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -414,6 +455,17 @@ def test_calculator_branches():
       'q': 'How do unit tests and integration tests divide the work in a service with a database?',
       'a': 'Unit tests own the decisions: pricing rules, state transitions, validation, error mapping, with time and I/O doubled. Integration tests own the things only real infrastructure can prove: the SQL, the transaction boundaries, the unique constraint that fires under concurrency, the serialisation of a response. Acceptance tests own the user journey through the HTTP surface. Each layer should be able to fail for its own reasons, and a bug found by an acceptance test that no unit test could have caught is a signal that a decision is hiding in the wiring.',
     },
+  
+  {'q': "What makes a test a good test?", 'a': "It asserts an outcome the caller can see, so it survives a refactor and fails when the behaviour changes. It has one reason to fail, it names the condition and the expectation, and it runs fast and deterministically. A test that asserts internal calls fails on both kinds of change and catches neither kind of bug."},
+  {'q': "Why does the name of a test matter?", 'a': "Because a red build is read under pressure. A name that carries the condition and the outcome, refund over the paid amount is rejected, tells the reader what rule broke without opening the file, and it forces the author to decide what the single behaviour under test actually is."},
+  {'q': "How do you keep test data readable?", 'a': "A factory function with sane defaults and keyword overrides, so each test names only the field it cares about, plus a fixture only for the expensive or shared resource with a lifetime. Never a shared mutable fixture: that is how a suite becomes order dependent and starts failing only when run together."},
+  {'q': "When is a table-driven test the right shape?", 'a': "When one behaviour has many inputs: the boundaries of a rule, a parser's cases, a pricing table. One body, one row per case, and a failure that names the row. Keep the rows small enough to read, and include the empty case, the threshold and the maximum rather than one row per branch in the implementation."},
+  {'q': "Is high coverage a sign of a good test suite?", 'a': "No. Line coverage says a line ran, not that anything was asserted, so a suite at ninety percent can still be unable to catch a wrong answer. Branch coverage is more useful because it names the untaken paths, and mutation testing is the honest check, because a surviving mutant is a bug no test would catch."},
+  {'q': "What is a seam, and why does TDD produce more of them?", 'a': "A place where a test can replace a dependency without editing the code: a parameter, an interface with two implementations, an injection point. Writing the test first forces the hidden dependencies, a global clock or a module level client, to become arguments, which is why the design after TDD has more explicit boundaries."},
+  {'q': "A test passes alone and fails in the suite. What is the cause?", 'a': "Shared mutable state: a module level object, a class attribute, a cached singleton, or rows another test wrote to the database. Fix it structurally, with fresh state per test, a fixture that cleans up, and a transaction or schema per test. Randomised ordering is how you prove the fix holds."},
+  {'q': "How do you catch a breaking API change between two services?", 'a': "A contract test: the consumer records the request it makes and the response shape it needs, the provider verifies that expectation in its own pipeline, so the change fails on the provider's pull request rather than in production. Assert the fields and types the consumer reads, not the whole body, or every added field breaks every consumer."},
+  {'q': "When would you write a property-based test instead of examples?", 'a': "When the behaviour is an invariant rather than a table: a round trip that must return the original, a sort that must be ordered and a permutation, a parser that must not raise. The generator finds the input you would not have written and shrinks it to the smallest failing case. It is a poor fit for a rule with a handful of known cases."},
+  {'q': "Why is mocking a third party API a bad idea?", 'a': "Because the mock is your guess about their behaviour, and it keeps agreeing with you after they change. Wrap the vendor in an interface you own, fake that in tests, and let the vendor's change break the one wrapper with a test that fails. That keeps the double at your boundary instead of inside someone else's API."}
   ],
   'practice': [
     {
@@ -510,7 +562,9 @@ const pricing = new Pricing({ weather, clock });""",
     'flow': [
       {
         'step': 'Start with characterisation, not redesign. Record real request and response pairs from each hospital and pin the current parser output against them, including the fields it gets wrong.',
-        'code': r"""def test_parses_st_marys_adt_a08_message():
+        'code': r"""from datetime import datetime, timedelta, timezone
+
+def test_parses_st_marys_adt_a08_message():
     msg = Path("fixtures/st_marys/a08.txt").read_text()
     event = parse_adt(msg)
     assert event.patient_id == "MRN-88213"
@@ -529,7 +583,9 @@ const pricing = new Pricing({ weather, clock });""",
       },
       {
         'step': 'Write the missing acceptance tests for the three journeys that matter, against the HTTP surface with a stubbed hospital transport: book, reschedule, cancel.',
-        'code': r"""def test_reschedule_keeps_the_same_appointment_id(client, stub_hospitals):
+        'code': r"""import json
+
+def test_reschedule_keeps_the_same_appointment_id(client, stub_hospitals):
     booked = client.post("/appointments", json={"patient": "MRN-88213", "slot": "2026-04-02T09:30"}).json()
     moved = client.patch(f"/appointments/{booked['id']}", json={"slot": "2026-04-03T11:00"}).json()
     assert moved["id"] == booked["id"]
@@ -538,7 +594,9 @@ const pricing = new Pricing({ weather, clock });""",
       },
       {
         'step': 'Now change behaviour with a normal loop. The UTC bug is a red test first, then a fix, with the characterisation test updated in the same commit and the reason recorded.',
-        'code': r"""def test_appointment_time_is_interpreted_in_the_hospital_timezone():
+        'code': r"""from datetime import datetime, timedelta, timezone
+
+def test_appointment_time_is_interpreted_in_the_hospital_timezone():
     event = parse_adt(Path("fixtures/st_marys/a08.txt").read_text())
     assert event.appointment_at == datetime(2026, 4, 2, 9, 30, tzinfo=ZoneInfo("Asia/Kolkata"))""",
         'lang': 'python',
@@ -598,7 +656,9 @@ def test_transfer_beyond_balance_is_rejected():
       },
       {
         'text': 'Add the daily limit with an injected clock, so the test for "the limit resets at midnight" does not take a day.',
-        'code': r"""clock = FakeClock(datetime(2026, 3, 1, 23, 59))
+        'code': r"""from datetime import datetime, timedelta, timezone
+
+clock = FakeClock(datetime(2026, 3, 1, 23, 59))
 transfer(a, b, 10000, clock=clock)
 with pytest.raises(DailyLimitExceeded):
     transfer(a, b, 1, clock=clock)
@@ -647,7 +707,9 @@ transfer(a, b, 1, clock=clock)      # new day, new allowance""",
       },
       {
         'text': 'Walk inward with a unit test per dialect, and let the tests decide the design: one parser with a dialect table, not three parsers.',
-        'code': r"""DIALECTS = {"A": dict(delim=",", decimal="."), "B": dict(delim=";", decimal=",")}
+        'code': r"""from decimal import Decimal
+
+DIALECTS = {"A": dict(delim=",", decimal="."), "B": dict(delim=";", decimal=",")}
 
 @pytest.mark.parametrize("line,dialect,price", [
     ("A-1,1234.50,2", "A", Decimal("1234.50")),
