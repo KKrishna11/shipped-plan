@@ -20,10 +20,26 @@ PAGE = {
 
 Further design and diagnosis: Choose the boundary by asking which behavior can be named independently and which dependency makes the result unstable or unrelated. If a class is mostly orchestration, a test that exercises several real collaborators may be more informative than a fully mocked test, as long as it remains deterministic. Keep a narrow unit boundary for policy calculations, parsing, and state transitions. Do not shrink the unit so far that each test only proves a private helper returns what its own code already encoded. Use the public interface as the test surface when it expresses the contract.
 """,
-      'code': r"""fee = calculateFee(order)
-assert fee == expectedFee
-// Test the visible contract, not a private helper call
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Test;
+import java.util.List;
+
+class PriceCalculator {
+    long totalMinor(List<Long> prices, int discountPercent) {
+        long subtotal = prices.stream().mapToLong(Long::longValue).sum();
+        return subtotal - (subtotal * discountPercent / 100);
+    }
+}
+
+class UT0 {
+    private final PriceCalculator calculator = new PriceCalculator();
+
+    @Test
+    void appliesPercentageDiscountToTheVisibleTotal() {
+        long total = calculator.totalMinor(List.of(19900L, 49900L), 10);
+        assertEquals(62820L, total, "10% off 698.00 should be 628.20");
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -32,13 +48,38 @@ assert fee == expectedFee
 
 Further design and diagnosis: An arrange section should reveal the important scenario, not bury it under builders. Use a named fixture factory only when its name states a domain idea and its defaults are safe. A test that sets five unrelated fields may actually cover five behaviors at once. Split it or use a parameterized case with clear labels. When a failure occurs, an assertion that reports the scenario input and the expected value is often faster to fix than a screenshot or a large object dump. Keep one reason for failure visible in each test even when a shared setup helper is used.
 """,
-      'code': r"""// arrange
-var cart = Cart.withItems(item);
-// act
-var result = pricing.price(cart);
-// assert
-assertEquals(expected, result.total());
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import org.junit.jupiter.api.Test;
+
+class Cart {
+    long totalMinor(long priceMinor, int quantity) {
+        if (quantity < 1) throw new IllegalArgumentException("quantity must be at least 1");
+        return priceMinor * quantity;
+    }
+}
+
+class UT1 {
+    private final Cart cart = new Cart();
+
+    @Test
+    void multipliesPriceByQuantity() {
+        // arrange
+        long priceMinor = 49900L;
+        int quantity = 3;
+        // act
+        long total = cart.totalMinor(priceMinor, quantity);
+        // assert
+        assertEquals(149700L, total);
+    }
+
+    @Test
+    void rejectsZeroQuantityWithAUsefulMessage() {
+        IllegalArgumentException error =
+                assertThrows(IllegalArgumentException.class, () -> cart.totalMinor(49900L, 0));
+        assertEquals("quantity must be at least 1", error.getMessage());
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -47,10 +88,45 @@ assertEquals(expected, result.total());
 
 Further design and diagnosis: A test double should stand at a boundary the test does not need to validate. If a fake implements a data store, ensure it obeys the same relevant contract as the production adapter; otherwise the unit test may encode a convenient but false behavior. A mock verification should correspond to an externally meaningful effect, such as one notification for a completed action, not every internal method call. If a test must specify many sequential calls to pass, consider that the production object may expose a better boundary or that a higher-level behavior test is more appropriate.
 """,
-      'code': r"""interface Clock { Instant now(); }
-final class FixedClock implements Clock { ... }
-// Control time without sleeping
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Test;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+
+interface ClockSource { Instant now(); }
+
+class SessionExpiry {
+    private final ClockSource clock;
+    SessionExpiry(ClockSource clock) { this.clock = clock; }
+
+    boolean isExpired(Instant issuedAt, long ttlSeconds) {
+        return clock.now().isAfter(issuedAt.plusSeconds(ttlSeconds));
+    }
+}
+
+class UT2 {
+    // a fake, not a mock: a real implementation with a controlled value
+    private static ClockSource fixedClock(String instant) {
+        return () -> Instant.parse(instant);
+    }
+
+    @Test
+    void expiresAfterTheTtlWithoutSleeping() {
+        Instant issued = Instant.parse("2026-12-28T10:00:00Z");
+        SessionExpiry atIssue = new SessionExpiry(fixedClock("2026-12-28T10:00:30Z"));
+        SessionExpiry afterTtl = new SessionExpiry(fixedClock("2026-12-28T10:01:30Z"));
+
+        assertEquals(false, atIssue.isExpired(issued, 60));
+        assertEquals(true, afterTtl.isExpired(issued, 60));
+    }
+
+    @Test
+    void theRealClockStillWorks() {
+        SessionExpiry real = new SessionExpiry(Clock.systemUTC()::instant);
+        assertEquals(false, real.isExpired(Instant.now(), 3600));
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -59,13 +135,40 @@ final class FixedClock implements Clock { ... }
 
 Further design and diagnosis: Fixture values should explain why the result is expected. Use a date just before a cutoff, a quantity equal to the limit, or a string with the exact normalization issue being tested. Avoid random values unless the property being tested is statistical and the seed and failure output are controlled. Keep test records synthetic and minimal. If a builder has a default that changes the intended role, currency, zone, or status, make the override explicit in the test. A readable fixture is part of the test's documentation, not merely setup code.
 """,
-      'code': r"""cases = [
-  Case(input=0, expected=0),
-  Case(input=1, expected=base),
-  Case(input=limit, expected=base)
-]
-""",
-      'lang': 'text',
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+class Order {
+    final long priceMinor;
+    final int quantity;
+    Order(long priceMinor, int quantity) { this.priceMinor = priceMinor; this.quantity = quantity; }
+    static Builder builder() { return new Builder(); }
+
+    static final class Builder {
+        private long priceMinor = 1000L;
+        private int quantity = 1;
+        Builder priceMinor(long value) { this.priceMinor = value; return this; }
+        Builder quantity(int value) { this.quantity = value; return this; }
+        Order build() { return new Order(priceMinor, quantity); }
+    }
+}
+
+class UT3 {
+    // one row per equivalence class, not per value
+    @ParameterizedTest(name = "{0} x {1} -> {2}")
+    @CsvSource({
+            "0,     1, 0",
+            "49900, 1, 49900",
+            "49900, 3, 149700",
+            "1,     1, 1",
+    })
+    void totalsEachEquivalenceClass(long priceMinor, int quantity, long expected) {
+        Order order = Order.builder().priceMinor(priceMinor).quantity(quantity).build();
+        assertEquals(expected, order.priceMinor * order.quantity);
+    }
+}""",
+      'lang': 'java',
     },
     {
       'name': 'Assertions, exceptions, and useful failure messages',
@@ -73,10 +176,32 @@ Further design and diagnosis: Fixture values should explain why the result is ex
 
 Further design and diagnosis: A failure assertion should identify the public promise that was broken. Check the result, relevant state transition, or contractually important side effect. For rejected operations, assert that state remains safe. Do not match a full exception message that includes runtime details unless the exact message is part of the user-facing contract. A custom matcher should say what comparison failed and show useful actual values. A test that asserts only that a list is non-null can pass when the list is empty or contains the wrong record; strengthen it to the smallest expected set that makes the behavior distinct.
 """,
-      'code': r"""assertThrows(InvalidQuantity.class, () ->
-    cart.add(item, -1));
-assertEquals(0, cart.itemCount());
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import org.junit.jupiter.api.Test;
+
+class Money {
+    static long add(long a, long b) { return Math.addExact(a, b); }
+    static long parse(String text) { return Long.parseLong(text.replace(",", "")); }
+}
+
+class UT4 {
+    @Test
+    void reportsEveryBrokenFieldInOneFailure() {
+        assertAll("order total",
+                () -> assertEquals(199900L, Money.parse("199,900")),
+                () -> assertEquals(1999L, Money.parse("1999")),
+                () -> assertEquals(0L, Money.parse("0")));
+    }
+
+    @Test
+    void overflowIsAnErrorRatherThanASilentWrap() {
+        ArithmeticException error = assertThrows(ArithmeticException.class,
+                () -> Money.add(Long.MAX_VALUE, 1L));
+        assertEquals("long overflow", error.getMessage());
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -85,9 +210,45 @@ assertEquals(0, cart.itemCount());
 
 Further design and diagnosis: If time is the dependency, use a clock, scheduler, or time provider that can be fixed in a test. If randomness is part of the behavior, inject a seeded generator and record the seed on failure. If filesystem order matters, sort explicitly or test an order-independent result. For concurrency, use coordination points and explicit completion rather than sleeping an arbitrary interval. Tests should own their temporary files, rows, or ports and clean up even after a failure. When a test cannot be deterministic, explain which external system makes it so and isolate it from the fast unit suite.
 """,
-      'code': r"""Clock fake = new FixedClock(Instant.parse("2026-01-01T00:00:00Z"));
-// No Thread.sleep; inject controlled time
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Test;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Random;
+
+class TokenFactory {
+    private final Clock clock;
+    private final Random random;
+    TokenFactory(Clock clock, Random random) { this.clock = clock; this.random = random; }
+
+    String next() {
+        long millis = clock.millis();
+        int suffix = random.nextInt(1000);
+        return "tok_" + millis + "_" + suffix;
+    }
+}
+
+class UT5 {
+    private TokenFactory factoryAt(String instant) {
+        Clock clock = Clock.fixed(Instant.parse(instant), ZoneOffset.UTC);
+        return new TokenFactory(clock, new Random(42L)); // seeded, so the value is known
+    }
+
+    @Test
+    void theSameInputsProduceTheSameToken() {
+        String first = factoryAt("2026-12-28T10:00:00Z").next();
+        String second = factoryAt("2026-12-28T10:00:00Z").next();
+        assertEquals(first, second);
+    }
+
+    @Test
+    void aDifferentInstantChangesTheToken() {
+        String atTen = factoryAt("2026-12-28T10:00:00Z").next();
+        String atEleven = factoryAt("2026-12-28T11:00:00Z").next();
+        assertEquals(false, atTen.equals(atEleven));
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -96,10 +257,34 @@ Further design and diagnosis: If time is the dependency, use a clock, scheduler,
 
 Further design and diagnosis: Coverage can show that a line or branch ran, but not that the chosen output was correct. A useful adequacy review samples high-risk behaviors and asks what wrong implementation could still pass. Mutation tools can help test the assertions, though equivalent mutations need judgment. Keep a trace from a reported production defect to a regression case if the defect could recur. Do not flood the suite with tests for every private branch if they duplicate an existing behavioral check. A smaller suite with strong assertions can provide better feedback than a larger suite that records only execution.
 """,
-      'code': r"""// A branch must be asserted, not merely executed
-assertEquals(Discount.NONE, policy.forCart(belowLimit));
-assertEquals(Discount.FREE_SHIP, policy.forCart(atLimit));
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+class TieredDiscount {
+    // 10% above 1000 minor units, 0 at or below it
+    int discountPercent(long subtotalMinor) {
+        return subtotalMinor > 1000 ? 10 : 0;
+    }
+}
+
+class UT6 {
+    private final TieredDiscount discount = new TieredDiscount();
+
+    // boundary values: just below, exactly at, just above the threshold
+    @ParameterizedTest(name = "{0} -> {1}%")
+    @CsvSource({"999,0", "1000,0", "1001,10", "0,0"})
+    void discountChangesOnlyAboveTheThreshold(long subtotal, int expected) {
+        assertEquals(expected, discount.discountPercent(subtotal));
+    }
+
+    @Test
+    void theThresholdIsInclusiveAtTheLowerBound() {
+        assertEquals(0, discount.discountPercent(1000));
+        assertEquals(10, discount.discountPercent(1001));
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -108,10 +293,44 @@ assertEquals(Discount.FREE_SHIP, policy.forCart(atLimit));
 
 Further design and diagnosis: When a test fails only in CI, preserve the first failing log and note the exact source revision, command, operating system, runtime, and parallel setting. Reproduce with one variable changed at a time. A red test may be a product bug, a test bug, or an infrastructure failure; a retry can help characterize the issue but should remain visible. If a retry passes, keep the original failure and investigate why. Assign an owner and a date to a quarantine only when the runner supports a visible quarantine state and the team has a plan to remove it.
 """,
-      'code': r"""CI summary: revision, test target, environment, failure class
-Keep initial failure and retry outcome separate.
-""",
-      'lang': 'text',
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.platform.launcher.Launcher;
+import org.junit.platform.launcher.LauncherDiscoveryRequest;
+import org.junit.platform.launcher.core.LauncherFactory;
+import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
+import org.junit.platform.launcher.listeners.TestExecutionSummary;
+import java.io.PrintWriter;
+
+import static org.junit.platform.engine.discovery.DiscoverySelectors.selectClass;
+import static org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder.request;
+
+class FastChecks {
+    @Test
+    @Tag("fast")
+    void totalsAreExact() { assertEquals(4L, 2L + 2L); }
+
+    @Test
+    @Tag("slow")
+    void slowCheck() { assertEquals(9L, 3L * 3L); }
+}
+
+class UT7 {
+    public static void main(String[] args) {
+        LauncherDiscoveryRequest onlyFast = request()
+                .selectors(selectClass(FastChecks.class))
+                .filters(org.junit.platform.launcher.TagFilter.includeTags("fast"))
+                .build();
+        Launcher launcher = LauncherFactory.create();
+        SummaryGeneratingListener listener = new SummaryGeneratingListener();
+        launcher.execute(onlyFast, listener);
+        TestExecutionSummary summary = listener.getSummary();
+        summary.printTo(new PrintWriter(System.out));
+        assertEquals(1L, summary.getTestsSucceededCount());
+    }
+}""",
+      'lang': 'java',
     },
   ],
   'worked': [

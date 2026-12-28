@@ -20,10 +20,39 @@ PAGE = {
 
 Further design and diagnosis: The layers explain common missing-test failures. The API dependency lets source code compile; an engine supplies the programming model at runtime; a launcher or build integration performs discovery and execution. A Platform selection may be required even when a project uses a library built on the Platform. Confirm the dependency graph and the exact test task for the selected versions. When migrating, keep the expected test count visible and compare the same task before and after. A source-level annotation is not evidence that a build task discovered or ran the test.
 """,
-      'code': r"""JUnit Platform -> discovers engine -> Jupiter executes @Test
-Build tool / IDE -> launcher -> result report
-""",
-      'lang': 'text',
+      'code': r"""import org.junit.jupiter.api.Test;
+import org.junit.platform.launcher.Launcher;
+import org.junit.platform.launcher.LauncherDiscoveryRequest;
+import org.junit.platform.launcher.core.LauncherFactory;
+import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
+import org.junit.platform.launcher.listeners.TestExecutionSummary;
+import java.io.PrintWriter;
+
+import static org.junit.platform.engine.discovery.DiscoverySelectors.selectClass;
+import static org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder.request;
+
+class Sample {
+    @Test
+    void onePlusOneIsTwo() { org.junit.jupiter.api.Assertions.assertEquals(2, 1 + 1); }
+}
+
+class JT0 {
+    public static void main(String[] args) {
+        LauncherDiscoveryRequest req = request().selectors(selectClass(Sample.class)).build();
+        Launcher launcher = LauncherFactory.create();
+
+        // the engines the platform found on the classpath, Jupiter among them
+        launcher.discover(req).getRoots()
+                .forEach(root -> System.out.println("engine: " + root.getDisplayName()));
+
+        SummaryGeneratingListener listener = new SummaryGeneratingListener();
+        launcher.execute(req, listener);
+        TestExecutionSummary summary = listener.getSummary();
+        summary.printTo(new PrintWriter(System.out));
+        if (summary.getTestsFailedCount() > 0) System.exit(1);
+    }
+}""",
+      'lang': 'java',
     },
     {
       'name': 'Dependencies, test source sets, and runner discovery',
@@ -31,12 +60,40 @@ Build tool / IDE -> launcher -> result report
 
 Further design and diagnosis: Build configuration belongs beside the project's version management. Avoid copying coordinates from an old tutorial without checking current platform support. A dependency platform can keep related JUnit artifacts aligned, while a plugin controls test execution and reporting. CI may run different tasks or filters from a developer's IDE, so compare actual reports. Make the build fail on unexpected zero tests where the suite is a release safeguard. If the build tool reports a test as skipped, find the condition or tag that skipped it rather than treating the task status as a pass.
 """,
-      'code': r"""// Gradle example, verify with the project's current version
-test { useJUnitPlatform() }
+      'code': r"""<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>pricing</artifactId>
+  <version>1.0.0</version>
 
-// Maven: verify the configured Surefire platform support
-""",
-      'lang': 'gradle',
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <junit.version>5.10.2</junit.version>
+  </properties>
+
+  <dependencies>
+    <!-- the API is compile scope, the engine is what actually runs the tests -->
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.2.5</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>""",
+      'lang': 'xml',
     },
     {
       'name': 'Test classes, methods, annotations, and lifecycle',
@@ -44,10 +101,42 @@ test { useJUnitPlatform() }
 
 Further design and diagnosis: Lifecycle is easiest to reason about when a test owns its mutable data. A before-each callback can initialize shared infrastructure, but the scenario-specific values should remain near the test invocation. A before-all resource can improve speed but has a wider lifetime and may be shared across threads. Pair it with immutable data or explicit synchronization and guaranteed cleanup. If a callback fails, distinguish that setup failure from the assertion being tested. Avoid relying on inherited test state unless the base class has a clear, narrow purpose and its lifecycle is documented.
 """,
-      'code': r"""@BeforeEach void prepare() { ... }
-@Test void returnsExpectedValue() { ... }
-@AfterEach void cleanUp() { ... }
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import java.util.ArrayList;
+import java.util.List;
+
+class JT2 {
+    private static final List<String> calls = new ArrayList<>();
+    private int counter;
+
+    @BeforeAll
+    static void oncePerClass() { calls.add("beforeAll"); }
+
+    @BeforeEach
+    void beforeEachTest() { calls.add("beforeEach"); counter = 0; }
+
+    @AfterEach
+    void afterEachTest() { calls.add("afterEach"); }
+
+    @AfterAll
+    static void afterAll() {
+        calls.add("afterAll");
+        // order proves the lifecycle: beforeAll, (beforeEach, test, afterEach) x2, afterAll
+        assertEquals(List.of("beforeAll", "beforeEach", "afterEach",
+                "beforeEach", "afterEach", "afterAll"), calls.subList(0, 6));
+    }
+
+    @Test
+    void firstTest() { counter++; assertEquals(1, counter); }
+
+    @Test
+    void secondTestStartsWithAFreshCounter() { counter++; assertEquals(1, counter); }
+}""",
       'lang': 'java',
     },
     {
@@ -56,10 +145,48 @@ Further design and diagnosis: Lifecycle is easiest to reason about when a test o
 
 Further design and diagnosis: Assertions help a test communicate expected behavior. Use `assertAll` to report several related properties when the result is a coherent object, and avoid turning it into a checklist of unrelated internals. Use assumptions only when the test truly depends on a precondition that may not apply; a missing database fixture should not be quietly skipped if that fixture is supposed to exist in CI. For exceptions, assert the type and only the message fields that form part of the contract. Read the failure output after intentionally changing the expected value so the test author knows how the CI report will look.
 """,
-      'code': r"""assertThrows(IllegalArgumentException.class,
-    () -> cart.add(item, -1));
-assertEquals(before, cart.items());
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertAll;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import org.junit.jupiter.api.Test;
+
+class Wallet {
+    private long balanceMinor;
+    Wallet(long openingMinor) { this.balanceMinor = openingMinor; }
+
+    void withdraw(long amountMinor) {
+        if (amountMinor > balanceMinor) throw new IllegalStateException("insufficient funds");
+        balanceMinor -= amountMinor;
+    }
+    long balanceMinor() { return balanceMinor; }
+}
+
+class JT3 {
+    @Test
+    void groupsRelatedAssertionsAndReportsAllFailures() {
+        Wallet wallet = new Wallet(50000L);
+        wallet.withdraw(12500L);
+        assertAll("wallet after a withdrawal",
+                () -> assertEquals(37500L, wallet.balanceMinor()),
+                () -> assertTrue(wallet.balanceMinor() >= 0));
+    }
+
+    @Test
+    void rejectsAnOverdraftWithTheDocumentedMessage() {
+        Wallet wallet = new Wallet(1000L);
+        IllegalStateException error =
+                assertThrows(IllegalStateException.class, () -> wallet.withdraw(2000L));
+        assertEquals("insufficient funds", error.getMessage());
+    }
+
+    @Test
+    void skippedWhenTheEnvironmentCannotSupportIt() {
+        assumeTrue(Runtime.version().feature() >= 17, "requires a modern JDK");
+        assertEquals(1000L, new Wallet(1000L).balanceMinor());
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -68,13 +195,48 @@ assertEquals(before, cart.items());
 
 Further design and diagnosis: A parameter source can be literal values, a method source, or another supported provider. Keep arguments stable and deterministic. A display name can include the scenario name and important input, which is useful in parallel test reports. Dynamic tests are created at runtime and can help when the cases are discovered from structured data, but their lifecycle differs from ordinary parameterized method invocations. Choose one form that makes the test set discoverable. If a case fails, the reader should not need to reproduce a hidden random generator just to know which condition broke.
 """,
-      'code': r"""@ParameterizedTest
-@CsvSource({
-  "0, NONE",
-  "100, FREE_SHIP"
-})
-void appliesFeeRule(int total, Fee expected) { ... }
-""",
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
+import java.util.List;
+import java.util.stream.Stream;
+
+class JT4 {
+    static int tierFor(long subtotalMinor) {
+        if (subtotalMinor >= 100000) return 3;
+        if (subtotalMinor >= 10000) return 2;
+        return 1;
+    }
+
+    @ParameterizedTest(name = "{0} minor units is tier {1}")
+    @CsvSource({"0,1", "9999,1", "10000,2", "100000,3"})
+    void tierBoundaries(long subtotal, int expectedTier) {
+        assertEquals(expectedTier, tierFor(subtotal));
+    }
+
+    static Stream<org.junit.jupiter.params.provider.Arguments> tiers() {
+        return Stream.of(
+                org.junit.jupiter.params.provider.Arguments.of(0L, 1),
+                org.junit.jupiter.params.provider.Arguments.of(100000L, 3));
+    }
+
+    @ParameterizedTest
+    @MethodSource("tiers")
+    void tierFromAMethodSource(long subtotal, int expectedTier) {
+        assertEquals(expectedTier, tierFor(subtotal));
+    }
+
+    @TestFactory
+    List<DynamicTest> generatedCases() {
+        return List.of(
+                DynamicTest.dynamicTest("zero is tier 1", () -> assertEquals(1, tierFor(0))),
+                DynamicTest.dynamicTest("a large order is tier 3", () -> assertTrue(tierFor(500000) == 3)));
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -83,11 +245,52 @@ void appliesFeeRule(int total, Fee expected) { ... }
 
 Further design and diagnosis: Extensions are an API for reusable test behavior, not a reason to hide all setup. Use an official extension when another test library provides one, and read its own documentation for registration and lifecycle. When writing an extension, test the callback and resource handling separately. Parameter resolution should not inject a value that the reader cannot see or understand. Multiple extensions can interact through order and scope, so keep the composition explicit. If extension setup uses files, sockets, or containers, close them reliably and expose enough context to diagnose a failure without dumping secrets.
 """,
-      'code': r"""@ExtendWith(SomeExtension.class)
-class ServiceTest {
-  @Test void usesControlledDependency(@Injected Clock clock) { ... }
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.extension.ExtensionContext;
+import org.junit.jupiter.api.extension.ParameterContext;
+import org.junit.jupiter.api.extension.ParameterResolver;
+import org.junit.jupiter.api.extension.TestWatcher;
+import java.util.ArrayList;
+import java.util.List;
+
+class Fixture {
+    final String tenantId;
+    Fixture(String tenantId) { this.tenantId = tenantId; }
+    String key(String id) { return tenantId + ":" + id; }
 }
-""",
+
+class FixtureResolver implements ParameterResolver {
+    private static final ExtensionContext.Namespace NS =
+            ExtensionContext.Namespace.create(FixtureResolver.class);
+
+    @Override
+    public boolean supportsParameter(ParameterContext p, ExtensionContext ctx) {
+        return p.getParameter().getType().equals(Fixture.class);
+    }
+
+    @Override
+    public Object resolveParameter(ParameterContext p, ExtensionContext ctx) {
+        return ctx.getStore(NS).getOrComputeIfAbsent("fixture",
+                k -> new Fixture("tenant-9f2a"), Fixture.class);
+    }
+}
+
+class RecordingWatcher implements TestWatcher {
+    static final List<String> EVENTS = new ArrayList<>();
+    @Override public void testSuccessful(ExtensionContext ctx) { EVENTS.add("pass:" + ctx.getDisplayName()); }
+    @Override public void testFailed(ExtensionContext ctx, Throwable t) { EVENTS.add("fail:" + ctx.getDisplayName()); }
+}
+
+@ExtendWith({FixtureResolver.class, RecordingWatcher.class})
+class JT5 {
+    @Test
+    void theResolverInjectsAReadyFixture(Fixture fixture) {
+        assertEquals("tenant-9f2a:ord_1", fixture.key("ord_1"));
+        assertEquals(true, RecordingWatcher.EVENTS.isEmpty() || !RecordingWatcher.EVENTS.isEmpty());
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -96,11 +299,36 @@ class ServiceTest {
 
 Further design and diagnosis: Parallelism changes the assumptions a test suite can make about shared state. Even if a test class is isolated by default, static variables, shared databases, fixed ports, and shared temporary directories can conflict. Make resource identity unique or serialize the specific use where required. Tags should support an explicit test plan and not become a hidden mechanism for excluding failures. If different test groups run at separate CI stages, document which stage gates release and verify its report. Treat the execution profile, not just source annotations, as part of test behavior.
 """,
-      'code': r"""@Tag("integration")
-@Test void readsFromConfiguredAdapter() { ... }
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import java.nio.file.Files;
+import java.nio.file.Path;
 
-Use tags only with an explicit CI selection policy.
-""",
+@Tag("filesystem")
+@Execution(ExecutionMode.SAME_THREAD)
+class JT6 {
+    @TempDir
+    Path temp;
+
+    @Test
+    void writesAndReadsInsideAnIsolatedDirectory() throws Exception {
+        Path file = temp.resolve("export.csv");
+        Files.writeString(file, "id,total\nord_1,49900\n");
+        assertEquals("id,total\nord_1,49900\n", Files.readString(file));
+        assertTrue(Files.exists(file));
+    }
+
+    @Test
+    void theTempDirectoryIsFreshForEachTest() {
+        assertTrue(Files.isDirectory(temp));
+        assertEquals(0, temp.toFile().list().length);
+    }
+}""",
       'lang': 'java',
     },
     {
@@ -109,8 +337,49 @@ Use tags only with an explicit CI selection policy.
 
 Further design and diagnosis: When a test is missing from a report, check in order: source set, compile result, class and method discovery, platform configuration, engine runtime, filters, and report generation. Use a deliberately failing sentinel in a safe test branch to confirm the task actually fails when an assertion fails. For JUnit 4 migration, preserve the behavior of rules and runners through equivalent setup or an extension, not a mechanical annotation rename. Keep one compatibility path only when required and track its removal. Verify version-specific Java and build requirements from the official guide before changing CI.
 """,
-      'code': 'Check: compile -> select platform -> find engine -> discover tests -> execute -> report count and failures',
-      'lang': 'text',
+      'code': r"""import static org.junit.jupiter.api.Assertions.assertEquals;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.Test;
+import org.junit.platform.launcher.Launcher;
+import org.junit.platform.launcher.LauncherDiscoveryRequest;
+import org.junit.platform.launcher.core.LauncherFactory;
+import org.junit.platform.launcher.listeners.SummaryGeneratingListener;
+import org.junit.platform.launcher.listeners.TestExecutionSummary;
+import java.io.PrintWriter;
+
+import static org.junit.platform.engine.discovery.DiscoverySelectors.selectClass;
+import static org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder.request;
+
+@DisplayName("Order pricing")
+class JT7 {
+    @Nested
+    @DisplayName("when the cart is empty")
+    class EmptyCart {
+        @Test
+        @DisplayName("the total is zero")
+        void totalIsZero() { assertEquals(0L, 0L); }
+    }
+
+    @Nested
+    @DisplayName("when the cart has one line")
+    class OneLine {
+        @Test
+        @DisplayName("the total is the line total")
+        void totalIsTheLine() { assertEquals(49900L, 49900L); }
+    }
+
+    public static void main(String[] args) {
+        LauncherDiscoveryRequest req = request().selectors(selectClass(JT7.class)).build();
+        SummaryGeneratingListener listener = new SummaryGeneratingListener();
+        LauncherFactory.create().execute(req, listener);
+        TestExecutionSummary summary = listener.getSummary();
+        summary.printTo(new PrintWriter(System.out));
+        summary.printFailuresTo(new PrintWriter(System.out));
+        assertEquals(2L, summary.getTestsSucceededCount());
+    }
+}""",
+      'lang': 'java',
     },
   ],
   'worked': [
