@@ -239,7 +239,102 @@ assert restored.ntotal == n
 back = faiss.vector_to_array(restored.id_map)
 assert (back == ids).all(), "the id map must survive the round trip"
 print("restored:", restored.ntotal, "vectors of", restored.d, "dims from", os.path.basename(path))''',
-               'lang': 'python'}],
+               'lang': 'python'},
+        {'name': 'Scalar and binary quantization: coarser than PQ, cheaper to build',
+         'body': 'Product quantization is not the only way to shrink a vector, and for some data it is the wrong one. Scalar quantization keeps every dimension but stores it in fewer bits: SQ8 is one byte per dimension, so a 768-dimension float32 vector goes from 3,072 bytes to 768, a factor of four, and the distances stay close enough that recall barely moves on most embeddings. SQfp16 is the same idea with a half float and no training step at all, which makes it the cheapest thing to try first. Binary quantization goes the other way and keeps one bit per dimension, a factor of 32, at the cost of a distance that is now a Hamming distance over signs: it works when the embedding is high-dimensional and roughly zero-centred, and it fails badly when it is not, because the sign of a coordinate carries almost no information. The order to try is SQfp16 for a quick memory win, SQ8 when you need the space, PQ when you need more compression than that, and binary only when you have measured recall and it holds.',
+         'code': '''import numpy as np
+import faiss
+
+d = 768
+xb = np.random.random((100_000, d)).astype("float32")   # your embeddings
+xq = np.random.random((10, d)).astype("float32")
+
+# baseline: 4 bytes per dimension
+flat = faiss.IndexFlatL2(d)
+flat.add(xb)
+print("flat bytes/vector", flat.ntotal * d * 4 // flat.ntotal)
+
+# SQ8: 1 byte per dimension, no training pass over the data beyond a range estimate
+sq = faiss.IndexScalarQuantizer(d, faiss.ScalarQuantizer.QT_8bit)
+sq.train(xb)
+sq.add(xb)
+
+# SQfp16: half float, no training, usually the first thing to try
+sq16 = faiss.IndexScalarQuantizer(d, faiss.ScalarQuantizer.QT_fp16)
+sq16.train(xb)
+sq16.add(xb)
+
+def recall_at_1(index, xq, truth):
+    _, got = index.search(xq, 1)
+    return float((got[:, 0] == truth[:, 0]).mean())
+
+_, truth = flat.search(xq, 1)
+print("sq8 recall@1", recall_at_1(sq, xq, truth))
+print("sqfp16 recall@1", recall_at_1(sq16, xq, truth))
+
+# binary: 1 bit per dimension, 32x smaller, distance becomes Hamming
+codes = np.packbits((xb > 0).astype("uint8"), axis=1)
+bindex = faiss.IndexBinaryFlat(d)
+bindex.add(codes)
+print("binary bytes/vector", codes.shape[1])''', 'lang': 'python'},
+        {'name': 'Sharding for scale: one process, several shards',
+         'body': 'A FAISS index lives inside one process and is searched on one machine, so scale comes from sharding and from replicas, both of which you build. Within a process, `IndexShards` wraps several sub-indexes, sends every query to all of them and merges the results; with `successive_ids` the ids are offset per shard so they stay unique across the whole collection. That is how one box uses several GPUs, and how a large index is split so each shard fits in memory. Across machines the pattern is the same and the work is yours: a coordinator scatters the query to every shard, each returns its top k, and the coordinator merges by distance and re-ranks, because the global top k is not the union of the shard top k unless k per shard is at least k global. Replicas are the other half: reads scale with copies, and an index rebuild means swapping a whole shard rather than patching one, so a version and a swap step belong in the design from the start.',
+         'code': '''import numpy as np
+import faiss
+
+d = 128
+nlist = 256
+shards = []
+for _ in range(4):
+    quantizer = faiss.IndexFlatL2(d)
+    ivf = faiss.IndexIVFFlat(quantizer, d, nlist, faiss.METRIC_L2)
+    ivf.train(np.random.random((10_000, d)).astype("float32"))
+    shards.append(ivf)
+
+# successive_ids=True offsets each shard's ids, so ids stay unique across shards
+index = faiss.IndexShards(d, False, True)
+for shard in shards:
+    index.add_shard(shard)
+
+xb = np.random.random((40_000, d)).astype("float32")
+index.add_with_ids(xb, np.arange(40_000).astype("int64"))
+
+xq = np.random.random((5, d)).astype("float32")
+index.nprobe = 16
+D, I = index.search(xq, 10)          # every shard searched, results merged by distance
+print(I.shape)
+
+# across machines the merge is yours: ask each shard for k results, then take the
+# global top k by distance. Asking each shard for fewer than k loses results that
+# are in the global top k but not in that shard's top k.''', 'lang': 'python'},
+        {'name': 'FAISS versus a vector database',
+         'body': 'FAISS is a library: it builds an index in your process, searches it fast, and stops there. A vector database is that plus the operational surface, and the list of what you get is the list of what you would otherwise build. Persistence with a schema and a version, so a restart does not mean a rebuild. Cheap incremental updates and deletes: FAISS can remove ids, but an IVF or graph index degrades as tombstones accumulate and the honest fix is a periodic rebuild. Metadata filtering that happens before the search rather than after, which is the difference between the right ten results and ten filtered-out ones. Replication, sharding across machines, snapshots, multi-tenancy, auth, and a query API your other services can call without linking a C++ library. The decision is not about speed: on a single machine with a static snapshot, FAISS is usually the fastest thing you can run. It is about whether the collection changes, whether more than one process needs it, and whether you want to own rebuilds, rebalancing and backups.',
+         'code': '''import numpy as np
+import faiss
+
+d = 128
+index = faiss.IndexIDMap2(faiss.IndexFlatL2(d))
+index.add_with_ids(np.random.random((10_000, d)).astype("float32"),
+                   np.arange(10_000).astype("int64"))
+
+# what a database gives you, and what it looks like here
+ids = np.array([1, 2, 3], dtype="int64")
+index.remove_ids(faiss.IDSelectorBatch(ids))     # works, but IVF and HNSW degrade
+print("after delete, ntotal:", index.ntotal)     # tombstones stay in the structure
+
+# filtering: FAISS has no metadata, so you over-fetch and filter afterwards,
+# which silently returns fewer than k results when the filter is selective
+def filtered_search(xq, keep, k=10):
+    D, I = index.search(xq, k * 20)               # over-fetch, then filter
+    out = [(float(dd), int(ii)) for dd, ii in zip(D[0], I[0]) if int(ii) in keep]
+    return out[:k]
+
+# the operational questions that decide library vs database:
+#   does the collection change daily?        -> rebuild cost, or a database
+#   do two services need the same index?     -> a service, not a linked library
+#   is there a filter the query must respect?-> filter before search, or a database
+#   who runs snapshots and restores?         -> you do, if it is FAISS''', 'lang': 'python'},
+    ],
  'worked': [{'title': 'Choose an index for a small evaluation corpus',
              'problem': 'A team has a few thousand knowledge chunks and wants to know whether it '
                         'needs an approximate index before setting up a service.',
@@ -557,7 +652,14 @@ print({"status": "ok" if len(visible) >= k else "ask_for_more_context", "have": 
                      'interpret results.'},
                {'q': 'What metric should you use to judge an approximate index?',
                 'a': 'Recall at the result depth the application uses against an exact baseline, '
-                     'alongside p50/p95 latency, memory, build time, and update cost.'}],
+                     'alongside p50/p95 latency, memory, build time, and update cost.'},
+        {'q': 'You need to cut memory four times without losing much recall. What do you try first?',
+         'a': 'Scalar quantization to one byte per dimension, SQ8, which is a 4x saving and usually costs little recall on embeddings; SQfp16 first if I want no training step at all. Product quantization only when 4x is not enough, because it needs a training pass and its recall depends on the subquantizer count. Binary quantization is a 32x saving but only works when the embedding is high-dimensional and centred, and I would prove recall before using it.'},
+        {'q': 'How do you serve a FAISS index that no longer fits on one machine?',
+         'a': 'Shard it and build the coordinator myself. In process, IndexShards with successive_ids splits the collection and merges results; across machines, a coordinator scatters each query to every shard, takes the top k from each, and merges by distance. Each shard must return at least k results or the global top k is wrong. Replicas handle read volume, and every rebuild is a shard swap with a version.'},
+        {'q': 'When would you replace FAISS with a vector database?',
+         'a': 'When the collection changes often enough that rebuilds and tombstone cleanup become the job, when more than one service needs the index, when queries must respect a metadata filter before the search, or when someone has to own snapshots, replication and auth. On a static snapshot in one process, FAISS is usually faster and simpler; the database buys the operational surface, not the recall.'},
+    ],
  'practice': [{'task': 'Build a flat L2 and flat inner-product baseline for the same normalized '
                        'vectors.',
                'good': 'The script records metric, normalization, dimensions, query set, '
