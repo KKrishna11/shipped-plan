@@ -462,7 +462,7 @@ include __DIR__ . "/pages/" . $file;""",
  ],
 }
 
-COMPANY = {
+COMPANY = [{
  "title": "A PHP app on four servers",
  "context": "A store runs on PHP 8.3 with nginx and PHP-FPM on four app servers behind a load balancer, MySQL for data, Redis for sessions and the queue, and a deploy that is a git checkout plus composer install. There is no long lived process and no in memory cache of its own, so every problem shows up either as a request that takes too long, a pool with no free workers, or code that is not the code you think is running.",
  "flow": [
@@ -518,7 +518,49 @@ systemctl reload php8.3-fpm
    "fix": "Move sessions to Redis or a dedicated volume, set logrotate on the PHP and nginx logs, alert on disk above 80 percent, and keep the application directory on a partition it cannot fill from logs."},
  ],
  "question": "A deploy goes out and nothing changes in the browser, while the file on disk is definitely new. What are the three things you check, in order, and how do you make the next deploy prove which code is live?",
-}
+}, {
+  "title": "A WordPress and Laravel estate on one box",
+  "context": "A small agency runs a dozen client sites on two servers: some WordPress, some Laravel, all behind nginx with one PHP-FPM pool each. The deploy is a git pull plus a script, and the failure modes are shared hosting failure modes at a smaller scale: one site's traffic spike is every site's outage, and one site's bad plugin is everyone's error log.",
+  "flow": [
+   {"step": "Separate the pools: each site gets its own FPM pool, user and memory budget",
+    "code": r"""[client-a]
+ user = clienta
+ listen = /run/php/client-a.sock
+ pm = dynamic
+ pm.max_children = 10
+ php_admin_value[memory_limit] = 256M
+ php_admin_value[open_basedir] = /srv/client-a:/tmp"""},
+   {"step": "Deploy: pull, install, clear the framework cache, reload only that pool",
+    "code": r"""cd /srv/client-a && git pull --ff-only
+ composer install --no-dev --optimize-autoloader
+ php artisan migrate --force && php artisan optimize
+ systemctl reload php8.3-fpm     # reloads every pool, not just one"""},
+   {"step": "Isolate the blast radius: nginx timeouts and a rate limit per site",
+    "code": r"""limit_req_zone $binary_remote_addr zone=clienta:10m rate=20r/s;
+ location ~ \.php$ { limit_req zone=clienta burst=40 nodelay;
+   fastcgi_read_timeout 30s; fastcgi_pass unix:/run/php/client-a.sock; }"""},
+   {"step": "Watch per site, because one log for twelve sites answers nothing",
+    "code": r"""# nginx: one access and error log per server block
+ access_log /var/log/nginx/client-a.access.log;
+ error_log  /var/log/nginx/client-a.error.log warn;"""},
+   {"step": "Back up the databases and the uploads, and test a restore once a quarter",
+    "code": r"""mysqldump --single-transaction clienta | gzip > /backups/clienta-$(date +%F).sql.gz
+ tar czf /backups/clienta-uploads-$(date +%F).tar.gz /srv/client-a/public/uploads"""},
+  ],
+  "failures": [
+   {"what": "One client's marketing email lands and every other site on the box returns 502",
+    "why": "All twelve sites shared a single FPM pool with pm.max_children = 20, so the traffic spike consumed every worker and the other sites queued behind it until nginx gave up.",
+    "fix": "One pool per site with its own max_children and memory limit, so a spike is contained, and a per-site rate limit at nginx so the spike is shaped before it reaches PHP."},
+   {"what": "A Laravel deploy appears to work but the client still sees the old page, and a rollback changes nothing either",
+    "why": "The framework cache and opcache were built from the previous release, and the deploy script pulled the code without running optimize or reloading FPM.",
+    "fix": "php artisan optimize and a pool reload as the last two steps of the deploy, and a /healthz that returns the git revision so the browser can prove which code is live."},
+   {"what": "One site fills the disk with a plugin's debug log and every site starts failing to write sessions",
+    "why": "All sites wrote sessions and logs to the same /tmp and the same partition, and nothing rotated the plugin's log. A shared resource turned one site's bug into an estate wide outage.",
+    "fix": "Per site log directories with logrotate, sessions in Redis or a per site directory, an alert at 80 percent disk, and a separate partition for the databases."},
+  ],
+  "question": "Twelve client sites share two servers. One of them is compromised. What in your setup decides how much of the rest goes with it, and what would you fix first?",
+ }
+]
 
 PROJECTS = [
  {"title": "A login system with four defences you can demonstrate",

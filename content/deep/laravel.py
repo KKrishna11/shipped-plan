@@ -452,7 +452,7 @@ php artisan queue:restart     # part of every deploy""",
  ],
 }
 
-COMPANY = {
+COMPANY = [{
  "title": "A Laravel product on managed hosting",
  "context": "A small SaaS built on Laravel 12, deployed from GitHub to a managed PHP host: a web process running nginx and PHP-FPM, a queue worker process, a scheduler, MySQL, Redis for cache and sessions. The deploy is a pipeline rather than an upload, and every step in it exists because something broke without it. This is the shape most Laravel products actually have in 2026, and the failures below are the three that show up in the first year.",
  "flow": [
@@ -498,7 +498,45 @@ Route::get('/healthz', fn() => response()->json([
    "fix": "Eager load with with() and withCount(), enable preventLazyLoading outside production so the next one throws during development, and assert a query count on list pages in the test suite."},
  ],
  "question": "A deploy goes out and a queued job keeps failing with the old error while the web app is fine. What are the first three things you check, and how would you have known before a customer told you?",
-}
+},
+ {
+  "title": "A Laravel API behind a mobile app, on separate worker and web fleets",
+  "context": "A marketplace app: the mobile client talks to a Laravel API, a separate fleet of queue workers handles payouts and notifications, and the scheduler runs every minute. MySQL with one read replica, Redis for cache, sessions and queues. The split exists because a slow payout must never make the app feel slow, and because the two fleets scale for different reasons.",
+  "flow": [
+   {"step": "Route: every API route is versioned and rate limited per user",
+    "code": r"""Route::prefix('v1')->middleware(['auth:sanctum', 'throttle:api'])->group(function () {
+    Route::get('/orders', [OrderController::class, 'index']);
+});"""},
+   {"step": "Read: list endpoints read from the replica, writes go to the primary",
+    "code": r"""'mysql' => ['read' => ['host' => ['replica.internal']], 'write' => ['host' => ['primary.internal']],
+             'sticky' => true]"""},
+   {"step": "Write: the request commits and hands slow work to a job",
+    "code": r"""DB::transaction(fn() => $order->update(['status' => 'paid']));
+DB::afterCommit(fn() => SendReceipt::dispatch($order->id)->onQueue('mail'));"""},
+   {"step": "Work: queues are separated by latency budget, not by convenience",
+    "code": r"""# supervisor: payouts, mail, default, each with its own worker count
+php artisan queue:work --queue=payouts --tries=3 --timeout=60
+php artisan queue:work --queue=mail,default --tries=3 --timeout=20"""},
+   {"step": "Serve: cache the read heavy endpoints and bust them on write",
+    "code": r"""$feed = Cache::remember("feed:{$userId}:{$page}", 120, fn() => Feed::forUser($userId, $page));
+Cache::forget("feed:{$userId}:1");   // on a new post by someone they follow"""},
+   {"step": "Observe: per endpoint latency, queue wait time, and the replica lag",
+    "code": r"""select variable_value from performance_schema.global_status where variable_name = 'Seconds_Behind_Source';"""},
+  ],
+  "failures": [
+   {"what": "Users see their own order missing for a few seconds right after placing it",
+    "why": "The list endpoint read from the replica and the write went to the primary, so a read a moment after the write hit a replica that had not caught up yet. It looks like data loss and is only lag.",
+    "fix": "Sticky reads for a short window after a write, or read the row from the primary by id on the order page, and alert on replica lag so a slow replica is visible before users notice."},
+   {"what": "Payout jobs stop running for two hours and the queue depth alert fires too late",
+    "why": "Payouts shared a worker with mail, and a mail provider outage made every send take 30 seconds, so the payout queue starved behind it. Nobody had separated the queues by latency budget.",
+    "fix": "One queue per latency budget with its own workers, a timeout on every external call inside a job, and an alert on queue wait time rather than queue length."},
+   {"what": "A cached feed shows a deleted post for two minutes after it is removed",
+    "why": "The delete path removed the row and forgot the cache keys, and the cache key included a page number, so a fan-out of pages stayed warm.",
+    "fix": "Invalidate by version: cache the key with a per-user version integer and bump it on write, so one increment clears every page at once."},
+  ],
+  "question": "A user posts a photo and pulls to refresh, and the post is not there for three seconds. Walk me through where that time goes, and which of those places you would fix in the code versus the infrastructure.",
+ }
+]
 
 PROJECTS = [
  {"title": "A multi-tenant task API with policies and tests",

@@ -458,7 +458,7 @@ Quote q = pool.submit(() -> pricing.get(sku)).get(800, TimeUnit.MILLISECONDS);""
  ],
 }
 
-COMPANY = {
+COMPANY = [{
  "title": "An order service in a container platform",
  "context": "A team of eight runs the order service for a mid-sized store: Spring Boot, three pods behind a load balancer, Postgres, a payment gateway, a broker for the events. The Java code is ordinary. What decides whether the service is healthy is everything around it: how the jar is built, which flags the JVM starts with, how the pool is sized, and what the process does when it gets a termination signal. This is the layer a tutorial skips and an on-call rotation teaches.",
  "flow": [
@@ -518,7 +518,44 @@ kubectl cp orders-7d9f:/dumps/live.hprof ./live.hprof"""},
    "fix": "One version pinned in dependencyManagement, maven-enforcer-plugin failing the build on duplicate classes, and a startup smoke test that calls the method so the deploy fails instead of the customer."},
  ],
  "question": "Walk me through everything that happens between the jar being built and the first request being served, and tell me which of those steps you would check first if p99 doubled overnight with no code change.",
-}
+}, {
+  "title": "A bank's batch job that must finish before the branch opens",
+  "context": "A nightly interest calculation over 40 million accounts, written in Java and run as a jar by a scheduler at 01:00, with a hard deadline of 05:00. It reads from a ledger database, writes accruals, and produces a settlement file the core banking system picks up. Nothing about it is web facing, which is why the failures are about memory, restarts and idempotency rather than latency.",
+  "flow": [
+   {"step": "Schedule: the jar is started by cron with a fixed heap and a log file",
+    "code": r"""0 1 * * * /usr/lib/jvm/temurin-21/bin/java -Xmx8g -XX:+ExitOnOutOfMemoryError \
+   -XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=/var/dumps \
+   -jar /opt/batch/interest.jar --business-date=$(date +\%F)"""},
+   {"step": "Read: stream accounts in pages, never load the book into memory",
+    "code": r"""try (var ps = conn.prepareStatement(
+         "select id, balance, rate from accounts where id > ? order by id limit 5000")) {
+     long last = 0;
+     while (true) { ps.setLong(1, last); var rs = ps.executeQuery();
+         int n = 0; while (rs.next()) { last = rs.getLong(1); accrue(rs); n++; }
+         if (n == 0) break; commit(); }
+ }"""},
+   {"step": "Write: one row per account per day, with the key that makes a rerun safe",
+    "code": r"""insert into accruals (account_id, business_date, amount)
+ values (?, ?, ?) on conflict (account_id, business_date) do nothing;"""},
+   {"step": "Checkpoint: record the last processed id so a crash resumes instead of restarting",
+    "code": r"""update batch_runs set last_account_id = ?, updated_at = now() where id = ?;"""},
+   {"step": "Produce: write the settlement file to a temp name, then rename it atomically",
+    "code": r"""Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);"""},
+  ],
+  "failures": [
+   {"what": "The job dies at 03:40 with OutOfMemoryError: Java heap space, after running fine for months",
+    "why": "An earlier step collected all 40 million accruals into an ArrayList before writing them, so the live set grew with the account count. The heap was sized for last year's book, and a 20 percent growth in accounts was enough to cross it.",
+    "fix": "Stream and page: process 5,000 rows per query, write per page, and never hold a collection that scales with the book. Add a heap ceiling alert at 70 percent and a load test on a copy of production data."},
+   {"what": "The job is restarted at 04:10 and the settlement file comes out with every amount doubled",
+    "why": "The accrual write used a plain insert and the rerun started from zero, so every account got a second accrual row for the same business date.",
+    "fix": "A unique key on (account_id, business_date) with an upsert, plus a checkpoint row so a restart resumes at the last committed id instead of reprocessing the book."},
+   {"what": "The settlement file is missing at 05:00 and nobody knows whether the job ran",
+    "why": "The job wrote the file under its final name while still streaming, so a downstream process picked up a partial file, and there was no run record to say what happened.",
+    "fix": "Write to a temporary name and rename atomically at the end, insert a row in batch_runs with status and row counts, and alert if the run has not reached done by 04:45."},
+  ],
+  "question": "Your batch job must be safe to rerun at 04:00 after a crash at 03:40. What makes the second run produce the same file as the first, and where does that guarantee actually live?",
+ }
+]
 
 PROJECTS = [
  {"title": "An orders API that survives a double tap",
