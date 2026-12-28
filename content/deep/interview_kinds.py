@@ -23,3 +23,6 @@ KINDS["function-calling-and-structured-outputs"] = ["fundamentals", "fundamental
 
 KINDS["fine-tuning-lora-and-qlora"] = ["fundamentals", "fundamentals", "fundamentals", "system design", "fundamentals",
                                           "system design", "debugging", "debugging", "system design", "debugging"]
+
+KINDS["multimodal-llms"] = ["fundamentals", "system design", "system design", "debugging", "debugging",
+                              "fundamentals", "system design", "debugging", "system design", "system design"]
