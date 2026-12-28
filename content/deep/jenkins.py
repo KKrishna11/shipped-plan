@@ -62,7 +62,9 @@ pipeline {
 }
 
 // or a Kubernetes pod template, which is the same idea at scale
-// podTemplate(yaml: readFile('ci/pod.yaml')) { node(POD_LABEL) { ... } }''',
+// podTemplate(yaml: readFile('ci/pod.yaml')) {
+//   node(POD_LABEL) { sh './gradlew test' }
+// }''',
    "lang": "groovy"},
   {"name": "Stages, steps and post: the shape of a pipeline",
    "body": "Stages are the units the UI shows and the units that fail: build, test, package, deploy. Steps are what happens inside one. Post blocks are what run after, and they are where most pipelines are actually wrong, because the cleanup, the report and the notification are the parts that get skipped when something fails early. The other structural decisions are `when`, which keeps a stage from running on every branch, `parallel`, which is the only way a slow test suite becomes acceptable, and `failFast`, which decides whether one broken shard stops the rest. A pipeline that only reports on success is a pipeline where a failure looks like a silence.",
@@ -164,7 +166,357 @@ post {
 // the part that usually blocks a migration: UI configured jobs
 // curl -s http://jenkins:8080/api/json?tree=jobs[name,_class] | jq '.jobs[] | select(._class|test("FreeStyle"))' | wc -l''',
    "lang": "bash"},
- ],
+  {'name': 'Declarative and scripted pipelines, and which one to write',
+   'body': 'A declarative pipeline is the structured form: a pipeline block with agent, stages, steps and post, and a fixed grammar the plugin validates before anything runs. A scripted pipeline is Groovy with a node block: it can do anything Groovy can, which is the problem, because anything includes a loop that calls an API and a try block nobody can read. Declarative covers most builds and gives you a syntax error before a build starts rather than a stack trace at minute nine. The escape hatch is the script block, which drops back into Groovy inside a declarative stage for the one thing the grammar cannot express. The rule that ages well is declarative by default, scripted only for a job that is genuinely a program, and neither for a build that would be four lines of shell.',
+   'lang': 'groovy',
+   'code': r"""// Jenkinsfile: declarative, the default choice
+pipeline {
+  agent { label 'linux' }
+  options { timeout(time: 20, unit: 'MINUTES') }
+
+  stages {
+    stage('Build') {
+      steps { sh './gradlew assemble' }
+    }
+    stage('Test') {
+      steps { sh './gradlew test' }
+      post { always { junit 'build/test-results/test/*.xml' } }
+    }
+    stage('Publish') {
+      when { branch 'main' }
+      steps {
+        script {
+          // the escape hatch: Groovy for the one thing the grammar cannot say
+          def version = sh(script: 'cat version.txt', returnStdout: true).trim()
+          echo "publishing ${version}"
+        }
+      }
+    }
+  }
+
+  post {
+    failure { echo 'build failed' }
+    always { cleanWs() }
+  }
+}"""},
+  {'name': 'Multibranch pipelines and pull request builds',
+   'body': 'A multibranch job points at a repository rather than at one branch: Jenkins scans it, finds every branch with a Jenkinsfile, and creates a job per branch that lives and dies with it. That is what makes the Jenkinsfile the real definition of the build, because a branch that changes its pipeline is built by the pipeline it ships. A pull request build is the same mechanism with the source plugin discovering the PR ref, so the review gets a result before the merge. Two things to get right: the scan has to be triggered by a webhook rather than a poll, and a pipeline that deploys must be guarded with a when condition on the branch, or a PR from a fork runs your deploy stage.',
+   'lang': 'groovy',
+   'code': r"""// Jenkinsfile in a multibranch job: one file, every branch and PR
+pipeline {
+  agent { label 'linux' }
+
+  stages {
+    stage('Verify') {
+      steps { sh './gradlew check' }
+    }
+    stage('Deploy to staging') {
+      when {
+        not { changeRequest() }        // never on a pull request
+        branch 'main'
+      }
+      steps { sh './deploy.sh staging' }
+    }
+  }
+}"""},
+  {'name': 'Triggers: webhooks, cron, and why polling is the last resort',
+   'body': 'A trigger is what starts a build: a webhook from the source host, a schedule, another job finishing, or a person clicking. A webhook is the only trigger that is both immediate and cheap, and it needs the source plugin configured to call Jenkins, which is a one-time setup per repository host. A cron trigger runs on a schedule and is right for a nightly job and wrong for a commit build, because it delays every build to the next tick. Polling asks the source host every few minutes whether anything changed, which costs a request per branch per interval and is why a large multibranch job can saturate an API rate limit. The H token in a Jenkins cron spreads jobs across the hour by hashing the job name, which is how a hundred nightly jobs stop starting at the same second.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent any
+
+  triggers {
+    // H spreads the load by hashing the job name instead of firing at :00
+    cron('H 4 * * *')                    // nightly, some minute between 4:00 and 4:59
+    upstream(upstreamProjects: 'lib-build', threshold: hudson.model.Result.SUCCESS)
+    // pollSCM('H/5 * * * *')            // only when a webhook is impossible
+  }
+
+  stages {
+    stage('Nightly') {
+      steps { sh './nightly.sh' }
+    }
+  }
+}"""},
+  {'name': 'Parameters, input approval, and where a value comes from',
+   'body': 'A parameter is a value a person supplies when starting a build: an environment, a version, a flag. It is fixed for the run, so it belongs in a parameter when a human chooses it, in an environment block when the pipeline owns it, and in a credential when it is a secret. The input step pauses a running build and waits for a person to approve it, which is how a deploy gets a gate that is not just a comment in a chat. Guard it with a timeout and a submitter list, because a build waiting forever holds an executor. The other distinction that bites is scope: an environment block set at pipeline level is visible to every stage, one set inside a stage disappears with it, and a value read with params.NAME is a string even when the parameter is declared as a boolean.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent any
+
+  parameters {
+    choice(name: 'ENV', choices: ['staging', 'production'], description: 'where to deploy')
+    booleanParam(name: 'RUN_SMOKE', defaultValue: true, description: 'run smoke tests')
+  }
+
+  environment {
+    APP = 'orders'
+  }
+
+  stages {
+    stage('Approve') {
+      when { expression { params.ENV == 'production' } }
+      steps {
+        timeout(time: 30, unit: 'MINUTES') {
+          input message: "Deploy ${params.APP} to production?", ok: 'Deploy', submitter: 'release-team'
+        }
+      }
+    }
+    stage('Deploy') {
+      environment {
+        TARGET = "${params.ENV}"
+      }
+      steps {
+        sh './deploy.sh "$TARGET"'
+        sh 'echo smoke=$RUN_SMOKE'          // still the string "true" or "false"
+      }
+    }
+  }
+}"""},
+  {'name': 'Parallel stages, failFast and matrix builds',
+   'body': 'A parallel block runs stages at the same time, which is how a pipeline turns four ten-minute suites into ten minutes, provided there are executors to run them. failFast aborts the siblings when one fails, which is right when the stages are checks on the same change and wrong when each one produces an artifact the others do not. A matrix expands one stage over the axes you declare, which is the honest way to build on three platforms without copying the stage three times. The constraint is executors: parallel work does not create capacity, so a pipeline that fans out ten ways on a two-executor agent simply queues, and a controller with no agents queues forever.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent none
+
+  stages {
+    stage('Checks') {
+      failFast true
+      parallel {
+        stage('Unit') {
+          agent { label 'linux' }
+          steps { sh './gradlew test' }
+        }
+        stage('Lint') {
+          agent { label 'linux' }
+          steps { sh './gradlew spotlessCheck' }
+        }
+      }
+    }
+    stage('Build matrix') {
+      matrix {
+        axes {
+          axis { name 'PLATFORM'; values 'linux', 'windows' }
+          axis { name 'JDK'; values '17', '21' }
+        }
+        agent { label "${PLATFORM}" }
+        stages {
+          stage('Package') {
+            steps { sh "./gradlew package -Pjdk=${JDK}" }
+          }
+        }
+      }
+    }
+  }
+}"""},
+  {'name': 'Artifacts, stash and the workspace between stages',
+   'body': 'An artifact is a file the build keeps: a jar, a report, a binary. Archiving it makes it downloadable from the build page and gives the next stage something to deploy without rebuilding. A stash is a temporary handoff between stages, often between agents, and it is deleted with the build, which is the difference that matters: stash for the next stage, archive for the record. Both are copies, so a large artifact costs time twice. The workspace itself is a directory on an agent that persists between builds unless something removes it, which is why a stale workspace is a classic source of a build that passes only on one machine, and why cleanWs in a post block is the default rather than a nicety.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent { label 'linux' }
+
+  stages {
+    stage('Build') {
+      steps {
+        sh './gradlew bootJar'
+        stash name: 'jar', includes: 'build/libs/*.jar'
+        archiveArtifacts artifacts: 'build/libs/*.jar', fingerprint: true
+      }
+    }
+    stage('Test on another agent') {
+      agent { label 'docker' }
+      steps {
+        unstash 'jar'
+        sh 'java -jar build/libs/*.jar --test'
+      }
+    }
+  }
+
+  post {
+    always {
+      junit allowEmptyResults: true, testResults: 'build/test-results/**/*.xml'
+      cleanWs()
+    }
+  }
+}"""},
+  {'name': 'Timeouts, retries and how long a build is kept',
+   'body': 'A pipeline without a timeout is a pipeline that can hold an executor for a day because a shell command is waiting on a prompt. A timeout wraps a stage or the whole pipeline and fails it rather than leaving it to a person to notice. A retry wraps a step that fails for reasons outside the code, such as a flaky network call to a registry, and it is the wrong tool for a failing test, which retries into a green build that proves nothing. Retention is the third option that keeps a controller alive: buildDiscarder keeps a number of builds and days rather than everything forever, and artifact and log storage is the thing that fills a disk quietly. Set all three at pipeline level so every branch inherits them.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent any
+
+  options {
+    timeout(time: 30, unit: 'MINUTES')
+    buildDiscarder(logRotator(numToKeepStr: '30', daysToKeepStr: '90'))
+    timestamps()
+    disableConcurrentBuilds()
+  }
+
+  stages {
+    stage('Push image') {
+      steps {
+        retry(3) {
+          sh './push-image.sh'        // the retry belongs on the flaky network call
+        }
+      }
+    }
+  }
+}"""},
+  {'name': 'Test reports, unstable builds and a quality gate that means something',
+   'body': 'Jenkins treats a non-zero exit as a failure and a published report as data. Publishing JUnit XML turns the results into a trend, a list of failed tests, and a per-test history, which is the difference between a build log nobody reads and a page that names the test. A build can also be marked unstable rather than failed, which is the right signal for a suite with new failures that should not block a merge and should not be ignored either. A quality gate is a threshold someone agreed to: coverage down, a new critical warning, a failing smoke test. The gate is only worth having if it fails the build, because a number on a page with no consequence is decoration.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent any
+
+  stages {
+    stage('Test') {
+      steps {
+        sh './gradlew test'
+      }
+      post {
+        always {
+          junit testResults: 'build/test-results/test/*.xml', allowEmptyResults: false
+          script {
+            def failed = currentBuild.result == 'UNSTABLE' || currentBuild.result == 'FAILURE'
+            if (failed && env.BRANCH_NAME != 'main') {
+              echo 'new failures on a branch: blocking the merge'
+            }
+          }
+        }
+      }
+    }
+  }
+}"""},
+  {'name': 'Container agents: docker and kubernetes',
+   'body': 'An agent can be a container, which is how a pipeline pins its toolchain instead of hoping the machine has the right JDK. A docker agent pulls an image and runs the stages inside it, and a dockerfile agent builds the image from the repository, which makes the build environment reviewable in the same diff as the code. On Kubernetes a pod template declares the containers a build needs, and the plugin creates the pod for the build and deletes it afterwards, which is what makes ephemeral agents practical at scale. The trade is startup time and image pulls: a container agent that pulls a two gigabyte image for a thirty second test is slower than the machine it replaced, so the image is part of the performance budget.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent {
+    kubernetes {
+      yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+    - name: maven
+      image: maven:3.9-eclipse-temurin-21
+      command: ['sleep']
+      args: ['infinity']
+'''
+    }
+  }
+
+  stages {
+    stage('Build') {
+      steps {
+        container('maven') {
+          sh 'mvn -B verify'
+        }
+      }
+    }
+  }
+}"""},
+  {'name': 'The Groovy sandbox, script approval and pipeline security',
+   'body': 'A Jenkinsfile is code from a repository, and a repository is something a contributor can change, so Jenkins runs pipelines in a Groovy sandbox that blocks classes and methods nobody approved. When a pipeline needs something outside the sandbox, an administrator approves it in the in-process script approval page, which is a security decision and should be reviewed like one. The sandbox is not a substitute for controlling who can push to a branch that a pipeline builds, because a pipeline that runs on every PR from a fork is remote code execution on your agents unless the source plugin restricts it. Secrets have their own rules: bind them with withCredentials rather than interpolating them into a shell string, and know that masking in logs is a best effort, so a secret echoed through base64 is printed in full.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent any
+
+  stages {
+    stage('Publish') {
+      steps {
+        // the credential is bound for the block, and masked in the log
+        withCredentials([usernamePassword(credentialsId: 'registry', usernameVariable: 'USER', passwordVariable: 'PASS')]) {
+          sh '''
+            echo "$PASS" | docker login --username "$USER" --password-stdin registry.example.com
+          '''
+        }
+      }
+    }
+  }
+}"""},
+  {'name': 'Configuration as code, backups and restoring a controller',
+   'body': 'A controller configured by clicking is a controller whose configuration exists in one place, on one disk, with no history. The configuration as code plugin reads a YAML file describing credentials references, agents, security and plugins, so a rebuild is a checkout plus a restart. The job DSL plugin covers the jobs a multibranch scan does not create. Neither replaces a backup of JENKINS_HOME, which holds the build history and the credentials themselves, so the pair is the answer: the YAML for the configuration, a snapshot for the state. Test the restore before you need it, because a backup that has never been restored is a hope, and the failure mode is a controller that comes back with no jobs and no idea why.',
+   'lang': 'bash',
+   'code': r"""# the configuration lives in the repository, not in the UI
+# jenkins.yaml, read by the configuration-as-code plugin at startup
+jenkins:
+  systemMessage: "managed by jenkins.yaml, do not edit in the UI"
+  numExecutors: 0                 # the controller runs no builds
+  securityRealm:
+    ldap:
+      configurations:
+        - server: "ldap://ldap.example.com"
+          rootDN: "dc=example,dc=com"
+  authorizationStrategy:
+    roleBased:
+      roles:
+        global:
+          - name: "admin"
+            permissions: ["Overall/Administer"]
+            assignments: ["admins"]
+
+# a backup of the state, taken on a schedule and restored in a test
+tar czf jenkins-home-$(date +%F).tgz -C /var/lib jenkins"""},
+  {'name': 'Making a pipeline fast without making it fragile',
+   'body': 'Most slow pipelines are slow for four reasons: a full clone of a large repository, no cache for dependencies, one shell command per file, and stages that could run in parallel but do not. A shallow clone with a depth of one is the cheapest win. A cached dependency directory, mounted or restored between builds, is the next. Parallel stages are free once there are executors, and failFast keeps the cost of a failure low. What makes a pipeline fragile is the opposite instinct: caching a directory that the build then mutates, or skipping the clean step to save thirty seconds, so the build passes on the agent with the warm cache and fails on a fresh one. Speed that changes what is tested is not speed, it is a different test.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent { label 'linux' }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout([$class: 'GitSCM',
+                  branches: [[name: '*/main']],
+                  userRemoteConfigs: [[url: 'git@github.com:org/repo.git']],
+                  extensions: [[$class: 'CloneOption', depth: 1, shallow: true, noTags: true]]])
+      }
+    }
+    stage('Warm cache') {
+      steps {
+        cache(maxCacheSize: 500, caches: [[$class: 'ArbitraryFileCache',
+          path: '~/.m2/repository', includes: '**/*']]) {
+          sh 'mvn -B -o dependency:go-offline'
+        }
+      }
+    }
+    stage('Verify') {
+      steps { sh 'mvn -B verify' }
+    }
+  }
+}"""},
+  {'name': 'sh, exit codes and interpolation: the three bugs in every Jenkinsfile',
+   'body': 'The sh step is where most pipeline bugs live, and there are three of them. The first is the exit code: by default a non-zero exit fails the stage, which is what you want, and returnStatus true hands you the code instead, which is what you want when a failure is expected. The second is output: returnStdout gives you the output as a string, and forgetting to trim it puts a newline in the middle of a version tag. The third is quoting. A single-quoted Groovy string is literal, so the shell expands $VAR inside it; a double-quoted Groovy string interpolates before the shell sees it, which is right for a Groovy variable and wrong for a secret. A secret interpolated into a double-quoted command ends up in the process list and the log.',
+   'lang': 'groovy',
+   'code': r"""pipeline {
+  agent any
+
+  stages {
+    stage('Three sh rules') {
+      steps {
+        script {
+          // 1. the default: a non-zero exit fails the stage
+          sh './verify.sh'
+
+          // 1b. when a failure is expected, ask for the code instead
+          def code = sh(script: './maybe-fails.sh', returnStatus: true)
+          echo "exit was ${code}"
+
+          // 2. capture output, and trim the newline
+          def version = sh(script: 'cat version.txt', returnStdout: true).trim()
+          echo "version=${version}"
+
+          // 3. single quotes: the shell expands $HOME, Groovy does not
+          sh 'echo $HOME'
+          // double quotes: Groovy expands ${version} before the shell runs
+          sh "echo ${version}"
+        }
+      }
+    }
+  }
+}"""},
+],
  "worked": [
   {"title": "The build that passed on one agent and failed on another",
    "problem": "A pipeline passes on the linux-1 agent and fails on linux-2 with a dependency error. Same commit, same Jenkinsfile. Rerunning on linux-1 passes again, so the team assumes the second agent is broken.",
@@ -302,7 +654,59 @@ df -h /var/jenkins_home | awk 'NR==2 {print $5}' ''',
    "right": r'''options { buildDiscarder(logRotator(numToKeepStr: '30')) }
 post { always { cleanWs() } }''',
    "why": "Every build keeps a log, an artefact and a workspace reference, and every workspace is disk on an agent. A pipeline that runs a hundred times a day fills a volume in months, and the failure is a hard stop on a Sunday with nobody sure what is safe to delete. You find it as a disk graph with a straight line up. Set retention per job, clean workspaces, and archive only what a deploy actually consumes."},
- ],
+  {'title': 'Running builds on the controller',
+   'wrong': 'numExecutors: 2 on the controller, because the agents were busy',
+   'right': 'zero executors on the controller, and capacity added as agents',
+   'why': 'Builds share the controller heap with the job database and the UI, so a memory-hungry build takes the whole server down and every pipeline with it. You catch it when the UI is slow during a build, and the fix is a label on the agents rather than a bigger controller.'},
+  {'title': 'Configuring a job by clicking and calling it done',
+   'wrong': 'a job configured in the UI with no Jenkinsfile and no record of the settings',
+   'right': 'a Jenkinsfile in the repository, and configuration as code for everything around it',
+   'why': 'The definition exists in one place with no diff, no review and no way to rebuild it, and the next person inherits settings nobody can explain. You catch it by asking what happens if the controller is lost, which is the question the next incident asks for you.'},
+  {'title': 'Binding a credential for the whole pipeline',
+   'wrong': 'environment { TOKEN = credentials("slack-token") } at pipeline level',
+   'right': 'withCredentials around the one step that needs it',
+   'why': 'Every stage, every shell and every plugin sees the secret for the length of the build, so one echoed variable leaks it and the blast radius is the whole pipeline. You catch it by reading the environment block as a list of what every step is trusted with.'},
+  {'title': 'Loading a shared library from a moving branch',
+   'wrong': '@Library("shared") _   // whatever main happens to be today',
+   'right': '@Library("shared@v1.4.0") _   // a tag or a commit',
+   'why': 'A change to the library changes every pipeline at once, with no diff in the repositories that broke, so the failure appears in a project nobody edited. You catch it by pinning the version and bumping it deliberately, which also gives you a rollback.'},
+  {'title': 'Keeping every build and every workspace forever',
+   'wrong': 'no buildDiscarder, and no cleanWs in the post block',
+   'right': 'a log rotator per pipeline, and cleanWs() in post always',
+   'why': 'The controller disk fills with logs and the agents fill with stale workspaces, and the build that then fails fails for a reason unrelated to the code. You catch it before the disk does, with a retention policy in the pipeline rather than in a wiki.'},
+  {'title': 'Assuming a webhook is configured because the job has a trigger',
+   'wrong': 'a multibranch job that scans every four hours instead of receiving events',
+   'right': 'the source plugin webhook installed on the repository, and polling removed',
+   'why': 'Polling costs a request per branch per interval and delays every build to the next scan, and on a large repository it hits API rate limits. You catch it by looking at the build cause: an SCM poll cause on every build means the webhook never arrived.'},
+  {'title': 'Deploying from a pull request build',
+   'wrong': 'a deploy stage with no when guard in a multibranch pipeline',
+   'right': 'when { not { changeRequest() }; branch "main" } on the deploy stage',
+   'why': 'A PR from a fork runs the repository pipeline with the credentials the job holds, which is remote code execution with your deploy rights. You catch it by reading the when conditions on every stage that touches an environment.'},
+  {'title': 'Retrying a failing test until it passes',
+   'wrong': 'retry(3) around the test stage',
+   'right': 'retry around the flaky network call, and a real fix for the test',
+   'why': 'The retry turns a real intermittent bug into a green build, and the bug is still there for a user to find. You catch it in the test report, where the same test appears with a failure followed by a pass.'},
+  {'title': 'Treating a published report as a gate',
+   'wrong': 'junit publishes the results and the build is green with 40 failures',
+   'right': 'fail the build when the suite fails, and mark unstable only for what you can defend',
+   'why': 'A report nobody acts on is a page that looks like coverage and behaves like decoration. You catch it by making one test fail on purpose and checking that the build goes red.'},
+  {'title': 'Pinning nothing, so the toolchain drifts',
+   'wrong': 'agent any, and whatever JDK the machine happens to have',
+   'right': 'a docker or kubernetes agent with a pinned image',
+   'why': 'The build depends on the machine, so it passes on the agent that was provisioned in 2023 and fails on the new one, and nobody can reproduce either. You catch it when a rebuild of an old commit produces a different result.'},
+  {'title': 'Approving a script without reading it',
+   'wrong': 'clicking approve on every pending signature to unblock a pipeline',
+   'right': 'reading what the method does, and preferring a step that is already in the sandbox',
+   'why': 'Script approval is the boundary between a repository and the controller, so approving blindly hands that boundary to whoever can push. You catch it by treating the approval page as a security review with a name attached.'},
+  {'title': 'Caching a directory the build mutates',
+   'wrong': 'restoring the whole workspace between builds to save a checkout',
+   'right': 'caching the dependency directory, and cleaning everything else',
+   'why': 'The build passes on the agent with the warm cache and fails on a fresh one, so the pipeline reports the machine rather than the code. You catch it by running the same commit on a clean agent, which is the test the cache was supposed to make unnecessary.'},
+  {'title': 'Interpolating a secret into a double quoted sh',
+   'wrong': 'sh "docker login -p ${PASS}"',
+   'right': 'sh \'echo "$PASS" | docker login --password-stdin\' with the secret bound by withCredentials',
+   'why': 'The password is expanded into the command line, where it appears in the process list and in any log that records the command. You catch it by grepping the console output of a build that used the credential, and the fix is stdin plus single quotes.'},
+],
  "interview": [
   {"q": "What are the parts of Jenkins and which one runs your build?",
    "a": "A controller and a set of agents. The controller holds the job definitions, schedules builds, and serves the UI and the API. The agents execute: they are machines, containers or pods with labels, and a build runs in a workspace on the agent whose label matches. The controller should have zero executors, because a build running on it competes with the scheduler for memory and can take the whole CI system down. Understanding the split answers most operational questions: a slow queue is an agent problem, an unresponsive UI is a controller problem, and a build that behaves differently on two machines is a workspace problem."},
@@ -324,7 +728,33 @@ post { always { cleanWs() } }''',
    "a": "When the code is on GitHub or GitLab and nothing needs to run inside a private network, because hosted CI removes the maintenance entirely and the pipeline definition is closer to the code. When the team has no one who wants to own a controller, its plugins and its Groovy. And when the pipeline is simple enough that a YAML file with a few steps covers it. Jenkins earns its cost when something must run where hosted runners cannot reach, when a system with no API has to be driven, or when compliance requires the build to stay inside the estate."},
   {"q": "Design CI for a team of forty with a monorepo and a mix of Java, Node and Python.",
    "a": "One Jenkinsfile pattern, parameterised per service, with a shared library pinning the standard steps so forty pipelines are one standard plus configuration. Ephemeral agents per language, labelled by toolchain, so a Node build never waits behind a Java build and nothing is cached by accident. Path filtering so a change to one service builds that service and its dependents, not the whole repository. Parallel stages for test shards with a timeout per stage. Artefacts pushed to a registry once and deployed by digest, so what was tested is what ships. Retention and cleanup on every job, a controller with zero executors, and a backup restore tested once a quarter."},
- ],
+  {'q': 'What are the parts of Jenkins, and which one runs your build?',
+   'a': 'A controller holds the jobs, schedules work and serves the UI; agents are the machines that execute. A build runs in a workspace on an agent whose labels match the pipeline. The controller should have zero executors, because a build sharing its heap is how one memory-hungry job takes every pipeline down.'},
+  {'q': 'Why does the Jenkinsfile matter more than the job configuration?',
+   'a': 'The Jenkinsfile lives with the code, so it is reviewed in the same pull request, versioned with the same commit, and restored with the same checkout. A job configured in the UI exists once, on one disk, with no diff. The Jenkinsfile also makes a branch able to change its own build, which is what a multibranch pipeline relies on.'},
+  {'q': 'When do you choose a static agent over an ephemeral one?',
+   'a': 'A static agent is faster to start and right for a toolchain that takes a long time to install, and it accumulates state, which is the problem. An ephemeral agent, from a container or a Kubernetes pod, starts clean every time and costs a pull. I default to ephemeral for anything that deploys, and accept a static agent only where the image is too large to pull per build.'},
+  {'q': 'A pipeline needs a registry password and a chat token. How do you handle them?',
+   'a': 'As credentials in the Jenkins store, bound with withCredentials around the single step that uses them, referenced by id and never written in the Jenkinsfile. The password goes in on stdin rather than as an argument, because an argument appears in the process list. Masking in logs is best effort, so the pipeline also avoids echoing anything derived from the secret.'},
+  {'q': 'What is a shared library for, and what goes wrong with it?',
+   'a': 'It is a git repository of Groovy that pipelines load, with vars/ holding one global step per file, which is how twenty pipelines share a deploy step instead of copying it. What goes wrong is loading it from a moving branch: one commit changes every pipeline at once, with no diff in the repositories that broke. Pin a tag and bump it deliberately.'},
+  {'q': 'Builds are queuing for forty minutes. How do you diagnose it?',
+   'a': 'Read the queue page to see which label each waiting build wants, then compare that with the executors actually online. The usual answers are a label only one agent has, an agent that is offline, a build holding an executor while it waits on a person, or too few executors for the parallel stages the pipeline fans out into. The fix is capacity or a label change, not a bigger controller.'},
+  {'q': 'How do you keep a controller healthy for years?',
+   'a': 'No builds on it, a retention policy on every pipeline so the disk does not fill, configuration as code so a rebuild is a checkout, a tested backup of JENKINS_HOME, plugins updated on a schedule with a rollback, and a limit on how many agents it manages. Most controller deaths are a full disk or an unupgraded plugin, both of which are policy problems.'},
+  {'q': 'How do you make a pipeline fast without making it fragile?',
+   'a': 'A shallow clone, a cached dependency directory, parallel stages where the checks are independent, and fewer shell invocations. What makes it fragile is caching something the build mutates, or skipping a clean step so the result depends on which agent ran it. Speed that changes what is tested is not speed.'},
+  {'q': 'When would you not use Jenkins?',
+   'a': 'When the build is a few steps on a hosted repository, because a managed runner gives you the same result with no controller to patch. Jenkins wins when you need it inside a network with no outbound access, when the build needs hardware or a licensed tool on a specific machine, or when the pipelines are old enough that a migration is a project rather than a change.'},
+  {'q': 'Declarative or scripted pipeline: how do you decide?',
+   'a': 'Declarative by default, because the grammar is validated before the build starts and the structure is readable to someone who does not know Groovy. Scripted when the job is genuinely a program with loops and conditionals that the grammar cannot express. The middle ground is a script block inside a declarative stage for the one thing that needs it.'},
+  {'q': 'How does a multibranch pipeline decide what to build?',
+   'a': 'It scans the repository, finds every branch and pull request that contains a Jenkinsfile, and creates a job for each, deleting it when the branch goes. A webhook triggers the scan, so a push starts a build within seconds. Deploy stages need a when guard on the branch, or a pull request from a fork runs them with the job credentials.'},
+  {'q': 'What does the H in a Jenkins cron expression do?',
+   'a': 'It replaces a fixed minute or hour with a value derived from hashing the job name, so a hundred jobs scheduled with H 4 * * * spread across the 4am hour instead of starting at the same second. It is the difference between a nightly load spike and a queue, and it is why the docs recommend it over a literal time.'},
+  {'q': 'How do you make a failing test block a merge?',
+   'a': 'Publish the JUnit XML so the failures are attributed to tests, then let the non-zero exit fail the stage, which fails the build and the pull request check. Marking a build unstable is for a signal you can defend, such as new failures on a branch that should not merge yet. A published report with a green build is decoration, not a gate.'},
+],
  "practice": [
   {"task": "Convert a freestyle job into a Jenkinsfile, and make the pipeline runnable locally.",
    "good": "A Jenkinsfile that calls scripts in the repository rather than inlining them, so the same scripts run on a laptop. Stages that fail independently, a post block that publishes results and notifies on failure, and a timeout. And the proof: the same script run locally produces the same result as the build, which is the test that the definition left the UI."},
@@ -516,6 +946,9 @@ npm test -- --reporter=junit --outputFile=build/test-results/unit.xml''',
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "practical", "practical", "practical",
  "practical", "debugging", "practical", "practical", "system design",
+ "practical", "system design", "practical", "practical", "practical",
+ "practical", "debugging", "practical", "practical", "system design",
+ "practical", "practical", "practical",
 ]
 
 DIAGRAMS = {"concept": {
