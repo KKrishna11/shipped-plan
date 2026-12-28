@@ -273,7 +273,7 @@ EXPOSE 3000
 CMD ["node", "server.js"]
 
 # docker build --build-arg NEXT_PUBLIC_API_URL=https://api.example.com -t shop .
-# docker run -p 3000:3000 -e DATABASE_URL=... shop""",
+# docker run -p 3000:3000 -e DATABASE_URL=postgresql://app:pw@db:5432/shop shop""",
   },
 ]
 
@@ -409,7 +409,7 @@ useEffect(() => setId(crypto.randomUUID()), []);"""},
 
 PAGE['mistakes'] = [
   {'title': 'Putting "use client" at the top of the tree',
-   'wrong': '// app/layout.tsx\n"use client";\nexport default function RootLayout({ children }) { ... }',
+   'wrong': '// app/layout.tsx\n"use client";\nexport default function RootLayout({ children }) {\n  return <html><body>{children}</body></html>;\n}',
    'right': 'keep the layout a Server Component, and put "use client" on the one button that needs state',
    'why': 'The directive marks a module graph boundary, so every import below it joins the client bundle: the header, the nav, the markdown renderer, the date library. Pages that used to ship 90kB now ship 400kB and the server components inside that tree stop being server components. You find it in the build output, where First Load JS for every route jumps at once, and in the browser bundle analyzer where a component you never imported on the client is suddenly there. Push the boundary down to the leaf that actually needs state, and pass data in as props.'},
   {'title': 'Fetching in useEffect what a Server Component could fetch',
@@ -514,7 +514,7 @@ export default function proxy(request: NextRequest) { /* same logic, new name */
 revalidateTag("products", "max");   // the SWR behaviour you actually wanted"""},
    {'step': 'The rollback path was a rebuild of the previous tag, which took nine minutes because the pipeline had no prebuilt previous image.',
     'code': """# what they added: keep the last two images tagged and deployable
-docker pull registry/shop:previous && docker tag ... && deploy"""}],
+docker pull registry/shop:previous && docker tag registry/shop:previous registry/shop:current && deploy"""}],
   'failures': [
    {'what': 'The upgrade was verified on the homepage and the build output.',
     'why': 'A build that compiles proves the types line up, not that a route renders: async params and proxy changes only fail when a request arrives, which is the one thing the homepage did not exercise.',
@@ -669,3 +669,198 @@ DIAGRAMS = {"concept": {
     ),
   },
 }}
+BODIES = {
+ 0: "A Server Component runs only on the server. It can be async, it can query the database directly, and it ships no JavaScript of its own, which is why the default in the app router is a server component and the client boundary is opt in. A Client Component starts with the use client directive, runs on the server for the initial HTML and then again in the browser, and ships its code and its dependencies. The directive marks a boundary rather than a file: everything imported below it becomes part of the client bundle, so a single use client at the top of a tree pulls the whole subtree to the browser. That is why the pattern is to keep the boundary low and small, a single interactive island such as a search box or a cart button, and to pass it server rendered children rather than making the parent a client component. Props crossing the boundary have to be serialisable, so a function, a Date or a database row with a class instance cannot cross, and that constraint is a useful signal that the boundary is in the wrong place. The mistake people make is marking a layout as a client component to get one interactive element, which turns every page under it into client rendered code and quietly undoes the reason for using the framework.",
+ 1: "The app directory is the router, and the file names are the contract. A folder is a URL segment, page.tsx is the UI for that URL, layout.tsx wraps that segment and everything under it and does not re-render when you navigate between its children, loading.tsx is the Suspense fallback for the segment, error.tsx is its error boundary, not-found.tsx is its 404, and route.ts is an HTTP handler for the same path. A folder in brackets is a dynamic segment, a folder with three dots inside brackets catches the rest of the path, and a folder in parentheses groups files without adding a segment so two sections can have different layouts over the same URL space. template.tsx looks like a layout but remounts on every navigation, which is what you want for a per page analytics event or an enter animation. Then the rules that decide whether the structure is right: a layout cannot read the search params of the page below it, a page is the only file that receives the params, and a shared piece of UI belongs in a component rather than in a layout if it needs the current route. The mistake people make is putting a data fetch in a layout for data the page needs, which runs for every child route and cannot be revalidated per page.",
+ 2: "Every route ends up in one of three states and the build prints which. Static means the HTML and the React Server Component payload were produced at build time and are served from the CDN, so the response is fast and the data is as fresh as the last build or revalidation. Dynamic means the route runs on the server for every request, which is what a per user dashboard or a search page needs. Streaming means a prerendered shell goes out immediately and the slow parts arrive as they resolve, which is the state you get for free when a slow component sits inside Suspense. What decides the state is the set of dynamic APIs the route touches: cookies, headers, search params and a fetch with no-store all opt the route into dynamic rendering, and the surprise is usually a small call deep in a component that opts an entire page out of static generation. Reading the build output is the first step of any performance conversation, because it tells you which of your pages are actually being served from the edge and which are paying for a render on every request. The mistake people make is assuming a page is static because it has no obvious dynamic call, when a cookie read three components down made it dynamic months ago.",
+ 3: "In a server component data fetching is a line of code: await the call and render the result, with no client side fetching library and no loading spinner unless you add Suspense. The trap is the waterfall, where two awaits that do not depend on each other run one after the other, so a page that needs three independent calls takes the sum of their latencies rather than the maximum. Promise.all starts them together, and a Suspense boundary around a slow component lets the rest of the page stream while it resolves, which is usually better than blocking the whole route. Fetch is extended with caching semantics, so the same URL fetched twice in one render is deduplicated, and the cache option decides whether the result is stored, revalidated on a timer, or refetched every time. Where the data comes from matters less than where the boundary is: a server component can query the database directly, and going through your own API route adds a network hop and a second serialisation for no benefit. The mistake people make is putting every slow call behind one Suspense boundary at the top of the page, which gives the user a blank screen until the slowest call finishes and none of the streaming benefit.",
+ 4: "A Server Action is an async function marked use server that a form or a button can call as if it were local, and under the hood it compiles to a POST to the current route carrying an action id and serialised arguments. That is the whole mental model: it is a public endpoint with a generated name, so it needs the same treatment as one, which means validating the input, checking the session and the permission inside the function rather than trusting that the form only renders for allowed users, and returning a result the UI can display. Progress and error states come from the form hooks, so a submit button can show pending and an error can be rendered next to the field instead of replacing the page. Revalidation is explicit: an action that changes data calls the revalidation for the paths or tags it affected, and without it the user sees the old value until a reload. Actions are also the place to put the mutation that needs several writes, because the whole function runs on the server in one request, so a transaction belongs there rather than in a client handler that makes three calls. The mistake people make is treating the action as trusted because it was defined in the same codebase, when anyone can post to it with any arguments.",
+ 5: "Four layers hold a copy of your page and each has its own lifetime, which is why a stale value can survive a deploy. The router cache lives in the browser and decides what the back button serves. The CDN in front of the deployment holds the prerendered HTML and payload. The full route cache on the server holds the prerendered result of a static route. The data cache holds the result of individual fetches and database calls. Tags and paths are the invalidation keys: revalidatePath invalidates by route and revalidateTag invalidates everything that was fetched with that tag, and the tag is what makes a targeted invalidation possible when one product changes rather than the whole catalogue. The subtlety is scope, since a revalidation inside a server action applies to the request that ran it, while a revalidation from a route handler or a webhook applies globally, and a client side router refresh only clears the browser layer. The mistake people make is setting a short revalidate everywhere to feel safe, which turns a static page into a render on every request and removes the reason for prerendering it.",
+ 6: "route.ts exports GET, POST and the rest for real HTTP endpoints: a payment provider's webhook, an OAuth callback, a file download, anything a browser or another server calls directly. The proxy file, which is middleware.ts before Next 16 and proxy.ts after, runs before a request reaches a route or a page, and it is the right place for a redirect, a locale header or a coarse session check, not for the authorisation decision, because it does not know what the handler does and its matcher can miss a path. The runtime is a per route decision: the node runtime gives you the database driver, the filesystem and long lived connections, the edge runtime gives you a fast start and web standard APIs only, and importing a node only module into an edge route fails at build time or at request time depending on the module. Pick node for anything that talks to a database and edge for a redirect or a lightweight personalisation, and declare it explicitly rather than relying on the default. The mistake people make is putting a database call in the proxy to check a session, which either fails on the edge runtime or adds a round trip to every request including static assets.",
+ 7: "next build writes the build output and prints the table that tells you which routes are static and which are dynamic, which is the first artefact to read before optimising anything. The standalone output writes a minimal server with only the dependencies it needs, which is what you copy into a container rather than the whole node_modules tree. Environment variables are split by prefix for a reason: only the ones marked public are inlined into the client bundle, so a secret without the prefix stays on the server, and a secret with the prefix is published to every browser, which is a mistake that survives code review because the code looks identical either way. Runtime configuration is the other half, since a value baked at build time cannot change per environment, so anything that differs between staging and production has to be read at request time rather than inlined. Then the operational parts: a health endpoint, a graceful shutdown that drains, and a check that the deployment actually serves the new build rather than a cached one. The mistake people make is building one image and promoting it through environments while the public variables were inlined at build time, so staging's API URL ships to production.",
+}
+
+for index, body in BODIES.items():
+    PAGE["concepts"][index]["body"] = body
+
+C = []
+
+C.append({
+ "name": "Rendering modes: SSR, SSG, ISR and CSR",
+ "lang": "tsx",
+ "body": "The four names describe when the HTML is produced, and the app router replaced the per page choice with a per route inference, so the useful skill is knowing what makes a route take each mode. Static generation produces the HTML at build time and serves the same bytes to everyone, which is the fastest option and the right one for a marketing page or a product detail page that changes hourly. Incremental static regeneration keeps the static delivery and adds a revalidation window, so the first request after the window gets the stale copy and a background render refreshes it, which is the right trade for a catalogue of ten thousand pages. Server side rendering produces the HTML per request, which is what you need when the response depends on the caller, and the cost is a render on every hit. Client side rendering ships a shell and fetches in the browser, which is the old single page app model, and it is now the exception rather than the default because it costs a waterfall and a blank first paint. Then the detail that decides most real pages: a route can be static and still contain a dynamic hole, because a component inside Suspense can read cookies and stream in while the shell is prerendered. The mistake people make is choosing a mode per page by hand in a config, when the framework infers it from the code and a stray dynamic call has already overridden the choice.",
+ "code": """// the mode is inferred from what the route touches, and each can be forced explicitly
+export const dynamic = "force-static";      // prerender at build, ignore dynamic APIs
+export const revalidate = 3600;             // ISR: refresh at most once an hour
+// export const dynamic = "force-dynamic";  // render on every request
+
+import { Suspense } from "react";
+import { cookies } from "next/headers";
+
+// a static shell with a dynamic hole: the page is prerendered, this part streams
+async function Personalised() {
+  const session = (await cookies()).get("session")?.value;
+  return <span>{session ? "welcome back" : "sign in"}</span>;
+}
+
+export default async function Page() {
+  const products = await listProducts();      // cached at build, revalidated hourly
+
+  return (
+    <main>
+      <h1>Catalog</h1>
+      <Suspense fallback={<span>loading your session</span>}>
+        <Personalised />
+      </Suspense>
+      <ul>
+        {products.map((p) => (
+          <li key={p.id}>{p.name}</li>
+        ))}
+      </ul>
+    </main>
+  );
+}
+
+async function listProducts() {
+  return [{ id: "p-1", name: "Running shoes" }];
+}""",
+})
+
+C.append({
+ "name": "Metadata and SEO",
+ "lang": "tsx",
+ "body": "Metadata in the app router is exported from the page or generated from its data, and the framework merges it from the root layout down, which means a title set in a layout is inherited and a page can override it. The static export is an object for a page whose metadata does not depend on the data, and generateMetadata is an async function for a page whose title comes from the record it just fetched, which is the common case for a product or an article. Then the parts that decide whether the page is found and how it looks when shared: a canonical URL so a filtered listing does not compete with itself, open graph images and descriptions because the link preview is often the first impression, and structured data as JSON-LD for the entities a search engine understands, such as a product with a price and availability. The technical half matters as much: a sitemap generated from the same data as the routes, a robots policy that keeps the account pages out of the index, and the knowledge that a page which only renders on the client shows the crawler an empty shell unless it is prerendered or streamed. The mistake people make is generating a title from a database field without a fallback, so a missing value produces a page titled undefined and a search result nobody clicks.",
+ "code": """// app/products/[slug]/page.tsx
+import type { Metadata } from "next";
+
+type Props = { params: Promise<{ slug: string }> };
+
+export async function generateMetadata({ params }: Props): Promise<Metadata> {
+  const { slug } = await params;
+  const product = await getProduct(slug);
+  if (!product) {
+    return { title: "Product not found" };
+  }
+  const title = product.name || "Product";
+  return {
+    title,
+    description: product.summary || "View this product",
+    alternates: { canonical: "https://shop.example.com/products/" + slug },
+    openGraph: { title, description: product.summary, images: [product.imageUrl], type: "website" },
+  };
+}
+
+export default async function Page({ params }: Props) {
+  const { slug } = await params;
+  const product = await getProduct(slug);
+  const jsonLd = {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    name: product?.name,
+    offers: { "@type": "Offer", price: (product?.priceCents ?? 0) / 100, priceCurrency: "INR" },
+  };
+
+  return (
+    <article>
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }} />
+      <h1>{product?.name ?? "Product"}</h1>
+    </article>
+  );
+}
+
+async function getProduct(slug: string) {
+  return { name: "Running shoes", summary: "Lightweight road shoe", imageUrl: "/shoe.png", priceCents: 420000, slug };
+}
+
+// app/sitemap.ts: the same data as the routes, so they cannot drift
+export default async function sitemap() {
+  const products = await listSlugs();
+  return products.map((slug) => ({
+    url: "https://shop.example.com/products/" + slug,
+    lastModified: new Date(),
+    changeFrequency: "weekly" as const,
+    priority: 0.7,
+  }));
+}
+
+async function listSlugs() {
+  return ["running-shoes", "trail-shoes"];
+}""",
+})
+
+C.append({
+ "name": "Hydration errors",
+ "lang": "tsx",
+ "body": "Hydration is React attaching to the HTML the server already sent, and it fails when the markup the client produces does not match that HTML, which is why the error says the tree hydrated but the attributes did not match. The causes are all about something that differs between the two runs. A date formatted with the server's timezone and the browser's. A random value or an id generated at render. A value read from local storage or a cookie during render. A browser extension injecting markup into the body. A component that renders differently when the window exists. The fix is to make the first client render produce exactly what the server produced, and to move the differing value into an effect that runs after hydration, or to suppress hydration for a subtree whose content is genuinely client only. Then the cost of getting it wrong: React throws away the server HTML for the mismatched subtree and re-renders it on the client, which is a flash, a layout shift and a slower first paint, and in production the error is often swallowed into a console warning that nobody sees. The mistake people make is silencing the warning with a suppressHydrationWarning on a large subtree, which hides a real mismatch across the whole page instead of fixing the one value that differs.",
+ "code": """// app/components/local-time.tsx
+"use client";
+
+import { useEffect, useState } from "react";
+
+// the server cannot know the browser's timezone, so the first render must match the server
+export function LocalTime({ iso }: { iso: string }) {
+  const [formatted, setFormatted] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFormatted(new Date(iso).toLocaleString());
+  }, [iso]);
+
+  return <time dateTime={iso} suppressHydrationWarning>{formatted ?? iso}</time>;
+}
+
+// a random or time based value must not be part of the first render
+export function IdBadge() {
+  const [id, setId] = useState("");
+  useEffect(() => {
+    setId(crypto.randomUUID().slice(0, 8));
+  }, []);
+  return <span>{id || "pending"}</span>;
+}
+
+// browser only state, read after mount, never during render
+export function ThemeLabel() {
+  const [theme, setTheme] = useState<"light" | "dark" | null>(null);
+  useEffect(() => {
+    setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
+  }, []);
+  return <span>{theme ?? "light"}</span>;
+}
+
+// and the pattern that causes it: reading storage during render
+export function BadExample() {
+  // const theme = localStorage.getItem("theme");   <- different on server and client
+  return <span>theme</span>;
+}""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "A use client at the top of the tree",
+  "wrong": "The layout is marked as a client component so one interactive button works, and every page under it becomes client rendered code that ships to the browser.",
+  "right": "Keep the boundary low: a small client component for the interactive part, passed the server rendered children it needs.",
+  "why": "The directive marks a boundary, not a file. Everything imported below it joins the client bundle, so one line at the top of a layout undoes the server rendering for the whole application.",
+ },
+ {
+  "title": "Silencing a hydration warning with a wide suppress",
+  "wrong": "The mismatch warning is suppressed on a large subtree so the console stays clean, and the real difference between the server and client render stays in the page.",
+  "right": "Find the value that differs, move it into an effect, and suppress only on the single element whose text is genuinely environment dependent.",
+  "why": "Suppressing hides the symptom and keeps the cost: React still discards and re-renders the mismatched subtree, so the flash and the layout shift remain.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What decides whether a page is static or dynamic in the app router?",
+  "a": "The dynamic APIs the route touches. cookies, headers, search params and a fetch with no-store opt the route into dynamic rendering, and the build output tells you which state each route ended up in. A route can be static with a dynamic hole, where a component inside Suspense reads the dynamic value and streams in while the shell is prerendered."},
+ {"q": "When would you choose ISR over SSR?",
+  "a": "When the same page can be shared by everyone and the data tolerates being a little old: a catalogue, a product page, a blog. ISR serves a static copy and revalidates on a timer or a tag, so most requests never hit the server. SSR is for responses that depend on the caller, such as a dashboard or a search page, where a shared copy would be wrong."},
+ {"q": "How do you keep a page indexable when part of it is client rendered?",
+  "a": "Prerender or stream the content that matters, so the crawler receives it in the HTML. Metadata comes from generateMetadata, with a canonical URL, an open graph image and JSON-LD for the entities. A sitemap generated from the same data as the routes keeps the URLs in sync, and a client only page that fetches after mount is the case that fails."},
+ {"q": "What causes a hydration mismatch, and what does it cost?",
+  "a": "Anything that differs between the server render and the first client render: a timezone dependent date, a random id, storage read during render, a browser extension. React discards the mismatched subtree and re-renders it on the client, which is a flash, a layout shift and lost server rendering, and in production it is often only a console warning."},
+ {"q": "Why is a secret read at build time a security problem?",
+  "a": "Because a variable with the public prefix is inlined into the client bundle at build time, so it ships to every browser and cannot be changed without a rebuild. A secret without the prefix stays on the server. The trap is that one image promoted through environments carries the build time value into production, so runtime configuration belongs in a request time read."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "practical", "debugging", "practical"])
