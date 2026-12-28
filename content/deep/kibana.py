@@ -207,7 +207,7 @@ curl -s "localhost:9200/_cluster/health?pretty" | jq '{status, number_of_nodes, 
 # the indices a wildcard is really touching, and how big they are
 curl -s "localhost:9200/_cat/indices/logs-app-*?v&s=index&h=index,docs.count,store.size,pri"
 # logs-app-2026.09.01   412033   1.8gb   5
-# ... 90 of these, 5 primary shards each: 450 shards for one chart
+# logs-app-2026.12.28   391002   1.7gb   5      <- 90 indices like this, 450 primary shards
 
 # the search that is taking 38 seconds, by task
 curl -s "localhost:9200/_tasks?actions=*search*&detailed=true" \
@@ -226,6 +226,108 @@ curl -s -X PUT "localhost:9200/_ilm/policy/logs-app" -H 'Content-Type: applicati
     "delete": {"min_age": "30d", "actions": {"delete": {}}}
   }}}'""",
    "lang": "bash"},
+  {
+           'name': "Field-level security",
+           'body': r"""Field-level security is a property of the Elasticsearch role, not of Kibana: the role names the indices it applies to and lists the fields to grant or to except, and the cluster removes the excluded fields from what the user can read. Document-level security is the same idea one level down, expressed as a query attached to the role, so a role can see only the documents that match it. Both are applied when the query runs as the user, which is why they work in Kibana at all and why a Kibana that queries as a service account bypasses every one of them.
+
+A worked case is a support role that needs the logs but must not see the customer's email address. The role grants read on logs-app-*, excludes customer.email and customer.phone, and attaches a query that limits documents to one tenant. The support dashboard then works, the columns are missing, and an aggregation on an excluded field fails rather than returning a count. That failure is the feature: it is the difference between hiding a column and actually withholding the value.
+
+The mistake this prevents: hiding fields in the Kibana UI and calling it security. A dashboard that does not display a column still lets Discover, a saved search or the query bar read the value, because the restriction lives in the browser and not in the cluster. The role definition is the only place the restriction is real.""",
+           'code': r"""PUT _security/role/support_agent
+{
+  "indices": [
+    {
+      "names": ["logs-app-*"],
+      "privileges": ["read", "view_index_metadata"],
+      "field_security": { "grant": ["*"], "except": ["customer.email", "customer.phone"] },
+      "query": "{\"term\": {\"tenant.keyword\": \"t_9\"}}"
+    }
+  ],
+  "kibana": [{ "base": ["all"], "spaces": ["support"] }]
+}
+
+# what the user sees: the fields are gone from the document, not hidden in the UI
+GET logs-app-*/_search { "query": { "match_all": {} }, "size": 1 }
+# _source: { "tenant": "t_9", "message": "upstream connect error or disconnect/reset before headers", "customer": { "id": "c-88" } }
+
+# an aggregation on an excluded field fails instead of counting it
+GET logs-app-*/_search { "aggs": { "by_email": { "terms": { "field": "customer.email" } } } }
+# 400: Field [customer.email] is not available for aggregation""",
+           'lang': "json",
+  },
+  {
+           'name': "Cases",
+           'body': r"""A case is a saved object that turns an alert into a piece of work with an owner: a title, a description, tags, a severity, comments, attachments and a status that moves through open, in progress and closed. It lives in a space, so the team that triages an alert can be the only team that sees the case. Alerts attach to a case from the alert detail screen or from the rule's action, and an attachment carries the alert's query and time range, which is the context a responder would otherwise have to reconstruct.
+
+The useful configuration is small and worth doing on day one: a case template that pre-fills the fields your team actually fills in, custom fields for service and environment so cases can be filtered, and a connector that pushes a case to the external incident tool if one exists, rather than asking people to copy the description. A worked case: a rule for checkout 5xx above two percent opens a case automatically, with the alert attached and the service field set, an on-call engineer claims it, and the resolution comment links the deploy that fixed it.
+
+The mistake this prevents: triage that lives in a chat thread. The alert fires, someone pastes a screenshot, the thread scrolls away, and the next occurrence starts from zero because nobody can find the earlier one. A case is searchable, has a status and keeps the alert's exact query, which is what makes the second occurrence cheaper than the first.""",
+           'code': r"""# open a case from the API (the same object the alert action creates)
+POST /api/cases
+kbn-xsrf: true
+{
+  "title": "Checkout 5xx above 2%",
+  "description": "checkout-5xx fired at 14:02 IST; 5xx at 3.4% for 10 minutes across two pods.",
+  "tags": ["checkout", "sev2"],
+  "owner": "observability",
+  "settings": { "syncAlerts": true },
+  "customFields": [{ "key": "service", "value": "checkout" },
+                   { "key": "environment", "value": "prod" }]
+}
+
+# then: assign, comment, attach the alert, close with the fix
+POST /api/cases/{case_id}/comments
+{ "comment": "Root cause: connection pool exhausted after the 14:00 deploy. Rolled back.", "owner": "observability" }""",
+           'lang': "json",
+  },
+  {
+           'name': "Logs UI and streams",
+           'body': r"""The Logs app in Observability is a different view of the same data as Discover, built for reading a stream rather than running a search. It shows a live tail of the newest documents, a rate chart above it, and a categories panel that groups messages by pattern so ten thousand identical errors collapse into one line with a count. The documents come from data streams whose names follow the logs-* convention, and the stream is the tail of whichever data streams your source configuration selected, which is the first thing to check when the screen is empty while the index clearly has documents.
+
+A worked case: a checkout service writes ECS-shaped logs with service.name, log.level and a message. Filter to service.name: "checkout" and log.level: "error", and the rate chart shows the spike, the categories panel shows that 96 percent of the volume is one connection-pool message, and the tail gives you the exact stack trace without leaving the page. That sequence, filter, rate, category, tail, is the whole skill, and it is much faster than scrolling Discover when the volume is high.
+
+The mistake this prevents: treating the stream as the only view. The stream is a tail with a short time range; the durable question ("what did this look like last Tuesday at 02:00") is still a Discover query against the same data streams, and the two views should be used together rather than one instead of the other.""",
+           'code': r"""# Observability -> Logs -> Stream
+# data streams the view is reading (Settings -> Indices / source configuration)
+.ds-logs-app-prod-2026.12.28-000012
+.ds-logs-checkout-prod-2026.12.28-000031
+
+# the filter that turns a noisy stream into one service
+service.name: "checkout" and log.level: "error"
+
+# then read the panels in this order
+1. rate chart     -> is this a spike or a plateau, and when did it start
+2. categories     -> which single message is most of the volume
+3. the tail       -> the stack trace and the request id for one occurrence
+
+# and for the durable question, the same data streams in Discover
+service.name: "checkout" and log.level: "error"
+  and @timestamp >= '2026-12-22T02:00:00' and @timestamp <= '2026-12-22T03:00:00'""",
+           'lang': "text",
+  },
+  {
+           'name': "Anomaly detection UI",
+           'body': r"""Anomaly detection in Kibana is a machine-learning job: it learns a baseline for a metric over time and scores each bucket by how far it departs from what the model expected. You create a job from the Machine Learning app by pointing it at an index or a saved search, choosing a detector such as count or a mean of a numeric field, a bucket span, and optionally a field to split by, so one job covers a metric per service rather than one job per service. The job needs history to learn from, so the first hours produce weak results and a job created during an incident is not an alerting tool for that incident.
+
+Results appear as a swimlane in the Anomaly Explorer, one row per split value, and as a single metric chart with the model's bounds drawn over it. A worked case: a job on checkout 5xx count with a five minute bucket, split by service.name, which learns that a Saturday morning is quiet and flags a 3.4 percent error rate at 14:02 as anomalous even though the absolute number is below a static threshold. Alerting then uses a rule of the anomaly detection type with a severity threshold, rather than a fixed count.
+
+Two constraints decide whether this is worth it. Machine learning is not part of the free tier, so the feature is a licensing decision; and every job consumes resources continuously, so a job nobody looks at is a cost with no reader. The mistake this prevents: replacing thresholds with anomalies everywhere. A static threshold is better for a number that must never cross a line, and anomaly detection is better for a number whose normal changes with the hour and the weekday.""",
+           'code': r"""# what the wizard asks for, and what it leaves behind
+job:        checkout-5xx-rate            bucket span: 5m
+detector:   count, split by service.name  (or high_mean of latency_ms)
+datafeed:   index logs-app-*, every 1m, query service.name: "checkout"
+results:    swimlane in Anomaly Explorer, severity 0-100 per bucket
+alert:      rule type "Anomaly detection", severity threshold, action = connector
+
+# what the swimlane shows after a week of learning
+14:00   severity 82   count 41   expected 8-14    <- 3.4% error rate, below the static 5% threshold
+15:30   severity 6    count 11   expected 8-14
+
+# a threshold and a model answer different questions:
+#   static rule  -> "error rate above 5%"      (must never cross a line)
+#   anomaly job  -> "unusual for this hour"    (normal moves with the weekday)""",
+           'lang': "text",
+  },
  ],
 }
 
