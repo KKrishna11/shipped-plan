@@ -18,105 +18,515 @@ PAGE = {
  },
  "concepts": [
   {"name": "The Messages API: roles, and the one endpoint",
-   "body": "A request has a model, max_tokens, an optional system string, and messages. Each message has a role of user or assistant and content that is either a string or a list of blocks. The response is one assistant message with content blocks, a stop_reason and usage. There is no server-side conversation: to continue, you append the assistant message and the next user message and send the whole list again. That design is what makes the API stateless and cheap to reason about, and it is also why context management is your job, not the API's.",
-   "code": r'''resp = client.messages.create(
-    model=MODEL   # the current model id from the models page,
-    max_tokens=1024,
-    system="You answer support questions about the Shipped product. Be brief.",
-    messages=[{"role": "user", "content": "How do I export my data?"}],
-)
-print(resp.content[0].text)     # content is a list of blocks, not a string
-print(resp.stop_reason, resp.usage.input_tokens, resp.usage.output_tokens)''',
+   "body": "A request carries a model, max_tokens, an optional system string and a list of messages. Each message has a role of user or assistant and content that is either a string or a list of typed blocks: text, image, tool_use, tool_result, thinking. The response is one assistant message with its own block list, a stop_reason and a usage object. There is no conversation on the server. To continue you append the assistant message and the next user message and send the whole list again, which is why context management is your job and not the API's. Roles have to alternate, so two user messages in a row is a bug in your loop rather than a style choice. Two habits pay for themselves immediately. Read stop_reason on every call, because end_turn, max_tokens, stop_sequence and tool_use each want different handling and a client that ignores it treats a truncated answer as a complete one. And keep the request as a value you can log, so a bad answer can be reproduced from the exact request that produced it instead of from a description of it.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()          # reads ANTHROPIC_API_KEY from the environment
+MODEL = os.environ["ANTHROPIC_MODEL"]   # the current id from the provider's models page
+
+req = {
+    "model": MODEL,
+    "max_tokens": 1024,
+    "system": "You answer support questions about the Shipped product. Be brief.",
+    "messages": [
+        {"role": "user", "content": "How do I export my data?"},
+        {"role": "assistant", "content": "Open Settings, then"},  # prefill: the reply continues here
+    ],
+}
+
+resp = client.messages.create(**req)
+print(resp.stop_reason)          # end_turn | max_tokens | stop_sequence | tool_use
+print(resp.content[0].text)      # content is a list of blocks, not a string
+print(resp.usage.input_tokens, resp.usage.output_tokens)
+
+log.info("llm.call", extra={"request": req, "stop": resp.stop_reason})''',
    "lang": "python"},
   {"name": "Tokens, context and cost",
-   "body": "You are billed for input tokens and output tokens, and the context window is a limit on the sum of the conversation you send plus the reply. Every turn resends the history, so a long conversation costs more per turn even though the new message is short. Token counts are not characters: code, JSON and non-English text tokenize differently, and a rough four-characters-per-token rule is only a planning heuristic. The practical discipline is to measure usage from the response rather than estimate it, and to keep the history bounded by summarising or dropping old turns deliberately rather than discovering the limit in production.",
-   "code": r'''# measure, do not guess
-u = resp.usage
-cost_input = u.input_tokens / 1_000_000 * PRICE_IN    # prices from the model page, not from memory
-cost_output = u.output_tokens / 1_000_000 * PRICE_OUT
-log.info("tokens in=%s out=%s cost=%.4f", u.input_tokens, u.output_tokens, cost_input + cost_output)
+   "body": "You are billed for input tokens and output tokens, and output tokens cost several times what input tokens cost, so the reply length is usually the number that decides the invoice. The context window limits the sum of everything you send plus everything that comes back, which means a long conversation gets more expensive per turn even when the new message is one line. Token counts are not characters: code, JSON, Hindi text and emoji tokenize at different rates, so a characters-divided-by-four estimate is a planning heuristic and nothing more. The practical discipline is to measure instead of estimating. Read usage from every response, log it against the feature and the customer, and alert on the daily total rather than discovering it on the invoice. Then bound the history on purpose, by summarising or dropping old turns at a fixed budget, because the alternative is a request that fails at the window edge during your busiest hour. The counting endpoint answers what a request will cost before you send it, which is the right check for a big document or a batch of tickets.",
+   "code": r'''import os
+import anthropic
 
-# and keep the history bounded on purpose
-if token_count(messages) > BUDGET: messages = summarise_oldest(messages)''',
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+PRICE_IN, PRICE_OUT = 3.00, 15.00      # per million tokens, from the provider's price page
+
+def usage_cost(u):
+    return (u.input_tokens * PRICE_IN + u.output_tokens * PRICE_OUT) / 1_000_000
+
+req = {"model": MODEL, "max_tokens": 600,
+       "messages": [{"role": "user", "content": "Summarise this contract in five bullets."}]}
+
+# what will this cost before we send it? the counter takes the same shape as create
+n = client.messages.count_tokens(**req).input_tokens
+if n > 150_000:
+    raise ValueError(f"prompt is {n} tokens, over the per-request budget")
+
+resp = client.messages.create(**req)
+print(f"in={resp.usage.input_tokens} out={resp.usage.output_tokens} cost={usage_cost(resp.usage):.4f}")''',
    "lang": "python"},
   {"name": "System prompts and steering",
-   "body": "The system prompt is a separate field, not the first message, and it is the right place for role, tone, constraints and output format rules. Instructions in the system prompt carry more weight than the same words in a user turn, which matters when a user turn tries to override them. Keep it short and specific: a system prompt that lists forty rules is a prompt the model will satisfy partially. Put the invariants there, put task detail in the user message, and put examples where the format is genuinely ambiguous.",
-   "code": r'''SYSTEM = """You are a support assistant for Shipped.
+   "body": "The system prompt is a separate top-level field, not the first message, and it is where role, tone, hard constraints and output format rules belong. Instructions there carry more weight than the same words in a user turn, which matters when a user turn tries to talk the model out of its rules. Keep it short and specific. A system prompt with forty rules is a prompt the model satisfies partially, and nobody can tell which rule it dropped. Put invariants in the system prompt, task detail in the user message, and examples only where the format is genuinely ambiguous. It is also the stable prefix of every request, so it is the natural thing to mark as cacheable, and it must not contain anything that changes per call if you want the cache to hit. Do not put secrets or keys in it: the system prompt is part of every request and every log that captures one. And do not treat it as a security boundary. A rule that says never reveal the discount codes is a preference; the enforcement is that the model never has the codes to reveal.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+POLICY = open("policy.md").read()      # long, stable text: cacheable
+
+SYSTEM = """You are a support assistant for Shipped.
 Rules:
-- Answer only from the provided documentation. If it is not there, say so.
-- Never invent order numbers, prices or delivery dates.
+- Answer only from the policy text below. If the answer is not there, say you will escalate.
+- Never invent order numbers, prices, delivery dates or refund amounts.
 - Reply in under 120 words unless the user asks for detail.
 """
-resp = client.messages.create(model=M, max_tokens=600, system=SYSTEM, messages=msgs)''',
+
+resp = client.messages.create(
+    model=MODEL, max_tokens=600,
+    system=[{"type": "text", "text": SYSTEM},
+            {"type": "text", "text": POLICY, "cache_control": {"type": "ephemeral"}}],
+    messages=[{"role": "user", "content": "My parcel is late and I want a refund."}])
+print(resp.content[0].text)''',
    "lang": "python"},
   {"name": "Tool use: the loop you write yourself",
-   "body": "You declare tools with a name, a description and a JSON schema for input. The model may reply with a tool_use block containing a name and an input object. The API does not run the tool: your code does, and then you send back a user message whose content contains a tool_result block referencing the tool_use id. The loop continues until stop_reason is end_turn. The important parts are validating the input against your own rules before executing, treating the tool result as untrusted data, and stopping the loop after a bounded number of iterations so a confused model cannot spin forever.",
-   "code": r'''tools = [{"name": "get_order",
-          "description": "Look up an order by id. Returns status and delivery date.",
-          "input_schema": {"type": "object", "properties": {"order_id": {"type": "string"}},
+   "body": "You declare tools with a name, a description and a JSON schema for the input. The model may answer with one or more tool_use blocks, each with a name, an input object and an id. The API never runs them: your code validates the input, executes the tool, and sends back a single user message whose content is one tool_result block per tool_use id. The loop ends when stop_reason is no longer tool_use. The parts that decide whether this survives production are all in your code. Validate the input against your own rules before executing, because a schema says a field is a string and says nothing about whether this user may see that order. Mark a failed tool with is_error so the model can recover instead of retrying the same bad call. Cap the iterations, since a confused model will otherwise loop until the bill arrives. And treat tool output as untrusted text, because it can contain instructions written by whoever controls the data.",
+   "code": r'''import json, os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+TOOLS = [{"name": "get_order",
+          "description": "Look up one order by id. Returns status and delivery date.",
+          "input_schema": {"type": "object",
+                           "properties": {"order_id": {"type": "string"}},
                            "required": ["order_id"]}}]
+
+def get_order(order_id, customer_id):
+    if not order_id.isalnum():
+        raise ValueError("bad order id")
+    return {"id": order_id, "status": "in_transit", "eta": "2026-12-30"}
+
 msgs = [{"role": "user", "content": "Where is order 4412?"}]
-for _ in range(5):                       # bounded loop
-    r = client.messages.create(model=M, max_tokens=800, tools=tools, messages=msgs)
-    if r.stop_reason != "tool_use": break
+for _ in range(5):                                  # bounded loop
+    r = client.messages.create(model=MODEL, max_tokens=800, tools=TOOLS, messages=msgs)
+    if r.stop_reason != "tool_use":
+        break
     msgs.append({"role": "assistant", "content": r.content})
     results = []
     for b in r.content:
-        if b.type == "tool_use":
-            out = get_order(**b.input)     # validate b.input before this
+        if b.type != "tool_use":
+            continue
+        try:
+            out = get_order(**b.input, customer_id="c_88")   # validate b.input first
             results.append({"type": "tool_result", "tool_use_id": b.id, "content": json.dumps(out)})
-    msgs.append({"role": "user", "content": results})''',
+        except Exception as e:
+            results.append({"type": "tool_result", "tool_use_id": b.id,
+                            "content": f"error: {e}", "is_error": True})
+    msgs.append({"role": "user", "content": results})
+
+print(r.content[0].text if r.content else "no answer")''',
    "lang": "python"},
   {"name": "Streaming a response",
-   "body": "Streaming matters when the output is long or when a human is waiting. The request takes stream=True and the response becomes a sequence of events: message_start, content_block_start, content_block_delta with text pieces, content_block_stop, message_delta with the stop reason, and message_stop. You assemble the text yourself. With tool use, deltas are input_json_delta fragments, so the tool input arrives as a partial JSON string that you concatenate and parse only at the end. The mistake is parsing each delta: the fragments are not valid JSON individually, and a client that tries produces a parse error on every chunk.",
-   "code": r'''with client.messages.stream(model=MODEL, max_tokens=1500,
+   "body": "Streaming matters when the output is long or a person is watching, because the first token arrives in a fraction of the time the full answer takes. The request takes stream=True and the response becomes a sequence of events: message_start, content_block_start, content_block_delta, content_block_stop, message_delta and message_stop. You assemble the text from the deltas. With tool use the deltas are input_json_delta fragments, so the tool input arrives as a partial JSON string that you concatenate and parse once, at the end; parsing each fragment is the classic bug, because a fragment is not valid JSON on its own. The SDK's stream helper does the assembly for you and hands you text pieces plus a get_final_message at the end, which is what most applications should use. Two operational details: a stream can fail halfway, so the consumer needs to know that a partial answer was not the answer, and a proxy in front of your service has to stop buffering or the client sees one chunk at the end and wonders why you bothered.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+with client.messages.stream(model=MODEL, max_tokens=1500,
                             messages=[{"role": "user", "content": "Explain the retry policy."}]) as s:
-    for text in s.text_stream:
-        print(text, end="", flush=True)     # forward each piece to the UI
-    final = s.get_final_message()           # the complete message, for logging''',
+    for text in s.text_stream:          # text deltas, already assembled
+        print(text, end="", flush=True)
+    final = s.get_final_message()       # the complete message, for logging and stop_reason
+
+# the same stream by hand, to see what the deltas actually are
+with client.messages.create(model=MODEL, max_tokens=200, stream=True,
+                            messages=[{"role": "user", "content": "Say hello in three words."}]) as raw:
+    for event in raw:
+        if event.type == "content_block_delta" and event.delta.type == "text_delta":
+            print(event.delta.text, end="")
+        if event.type == "message_stop":
+            print()''',
    "lang": "python"},
   {"name": "Structured output you can parse",
-   "body": "Models are good at producing JSON and not reliable enough to skip validation. Three approaches, in order of preference: use a tool definition whose input schema is the structure you want and read the tool_use input, which the API guarantees to be an object; ask for JSON with a schema in the prompt and parse it defensively; or ask for text and hope. Whichever you choose, validate against the schema in your own code, handle the case where validation fails by retrying with the error text appended, and never let a parse failure turn into a 500 for the user. A retry with the validation error and the bad output is the cheapest fix and usually works on the second attempt.",
-   "code": r'''SCHEMA = {"type": "object", "required": ["category", "urgency"],
+   "body": "Models are good at producing JSON and not reliable enough to skip validation. Three approaches, in order of preference. Define a tool whose input schema is the structure you want, set tool_choice to force that tool, and read the input object: the API guarantees the argument is an object that matches the schema, which removes the whole class of truncated-JSON failures. Or ask for JSON in the prompt with the schema inline and parse it defensively, which is fine for a prototype. Or ask for prose and parse it with a regex, which is the option that fails on the first unusual input. Whichever you choose, validate against the schema in your own code, because a schema-valid object can still be wrong about the world. When validation fails, retry once with the validation error and the bad output appended, which usually fixes it; then give up and route to a human rather than turning a parse failure into a 500 for the user. Keep the schema small, and make every enum value one your code already handles.",
+   "code": r'''import json, os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+SCHEMA = {"type": "object", "required": ["category", "urgency"],
           "properties": {"category": {"type": "string", "enum": ["billing", "bug", "other"]},
                          "urgency": {"type": "integer", "minimum": 1, "maximum": 5}}}
 
-def classify(text):
-    r = client.messages.create(model=MODEL, max_tokens=200,
-                               tools=[{"name": "classify", "description": "Classify a ticket",
-                                       "input_schema": SCHEMA}],
-                               tool_choice={"type": "tool", "name": "classify"},
-                               messages=[{"role": "user", "content": text}])
-    block = next(b for b in r.content if b.type == "tool_use")
-    validate(block.input, SCHEMA)     # your validator, not the model's promise
-    return block.input''',
+def check(obj):
+    if obj["category"] not in ("billing", "bug", "other"):
+        raise ValueError("category out of range")
+    if not 1 <= int(obj["urgency"]) <= 5:
+        raise ValueError("urgency out of range")
+    return obj
+
+def classify(text, attempts=2):
+    prompt = text
+    for i in range(attempts):
+        r = client.messages.create(
+            model=MODEL, max_tokens=200,
+            tools=[{"name": "classify", "description": "Classify one support ticket",
+                    "input_schema": SCHEMA}],
+            tool_choice={"type": "tool", "name": "classify"},
+            messages=[{"role": "user", "content": prompt}])
+        block = next(b for b in r.content if b.type == "tool_use")
+        try:
+            return check(block.input)
+        except (ValueError, KeyError) as e:
+            prompt = f"{text}\n\nYour last answer was invalid: {e}. Return valid JSON."
+    raise RuntimeError("classifier failed twice")''',
    "lang": "python"},
   {"name": "Prompt caching and batching",
-   "body": "Two features exist purely to cut cost and latency at volume. Prompt caching marks a prefix of the request as cacheable so repeated calls with the same long prefix, a system prompt, a document, a tool list, bill the cached part at a much lower rate and return faster. It rewards a stable prefix and punishes a prompt you rebuild in a different order every call. Batching takes a set of independent requests, runs them asynchronously at a discount, and returns results within a window rather than immediately. Both are for offline or background work; neither helps an interactive turn that has never been seen before.",
-   "code": r'''# cacheable prefix first, variable part last
-resp = client.messages.create(
-    model=MODEL, max_tokens=800,
-    system=[{"type": "text", "text": LONG_POLICY,
-             "cache_control": {"type": "ephemeral"}}],
-    messages=[{"role": "user", "content": question}])
+   "body": "Two features exist purely to cut cost and latency at volume. Prompt caching marks a prefix of the request as cacheable, so repeated calls that share that prefix bill the cached part at a much lower rate and start answering sooner. It rewards a stable prefix and punishes a prompt you rebuild in a different order each call: cache the system prompt, the tool list and any long document, put the variable question last, and mark the last block of the stable part. The usage object then tells you how many tokens were written to the cache and how many were read from it, which is the only way to know whether caching is working at all. The cache also expires, and every hit refreshes it, so a prefix used once an hour behaves differently from one used once a second. Batching takes a set of independent requests, runs them asynchronously at a discount, and returns results within a window rather than immediately, with a custom_id to match each result back to its input. Both features are for background work. Neither helps an interactive turn nobody has sent before.",
+   "code": r'''import os
+import anthropic
 
-# batching: many independent requests, results later
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+POLICY = open("policy.md").read()
+
+def answer(question):
+    r = client.messages.create(
+        model=MODEL, max_tokens=800,
+        system=[{"type": "text", "text": "Answer only from the policy.",
+                 "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": POLICY, "cache_control": {"type": "ephemeral"}}],
+        messages=[{"role": "user", "content": question}])
+    u = r.usage
+    print("cache write", getattr(u, "cache_creation_input_tokens", 0),
+          "cache read", getattr(u, "cache_read_input_tokens", 0))
+    return r.content[0].text
+
+tickets = ["Where is my refund?", "Can I change my address?", "How do I cancel?"]
 batch = client.messages.batches.create(requests=[
-    {"custom_id": f"t{i}", "params": {"model": MODEL, "max_tokens": 300,
-     "messages": [{"role": "user", "content": t}]}} for i, t in enumerate(tickets)])
-# poll batch.processing_status, then read results by custom_id''',
+    {"custom_id": f"t{i}",
+     "params": {"model": MODEL, "max_tokens": 400,
+                "messages": [{"role": "user", "content": t}]}}
+    for i, t in enumerate(tickets)])
+
+# later: poll batch.processing_status, then read results by custom_id
+print(batch.id, batch.processing_status)''',
    "lang": "python"},
   {"name": "Errors, rate limits and retries",
-   "body": "There are four families of failure and they want different handling. A 400 means your request is wrong: a malformed block, a bad schema, a missing field. Retrying it wastes money and time, so fix the request. A 429 is a rate limit, and the response says whether it is per minute or per day; retry with exponential backoff and jitter, and honour any retry-after. A 500 or 529 is the provider having a bad time: retry with backoff, but cap the attempts and have a fallback. A timeout may have succeeded on the server, so a blind retry of a tool-using request can duplicate a side effect, which is why side effects belong behind an idempotency key.",
-   "code": r'''def call_with_retry(fn, attempts=4):
+   "body": "There are four families of failure and they want different handling. A 400 means the request is wrong: a malformed block, a schema the model cannot satisfy, a missing field. Retrying it wastes money and hides the bug. A 401 or 403 is a key or permission problem, which a retry will never fix. A 429 is a rate limit, and the error names the scope, requests per minute, input tokens per minute or output tokens per minute, so the right response depends on which one you hit; back off with jitter and honour any retry-after header. A 500 or 529 is the provider having a bad minute: retry with backoff, cap the attempts, and have a fallback message or a smaller model. A timeout is the dangerous one, because the request may have succeeded on the server, so a blind retry around a tool that charges a card charges it twice. That is what idempotency keys are for. The SDK retries some of this for you with its own bounded policy; know what it does before you add a second retry loop on top, because two layers multiply into a very long wait.",
+   "code": r'''import os, random, time
+import anthropic
+
+client = anthropic.Anthropic(max_retries=0)      # this code owns the retry policy
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+def call_with_retry(req, attempts=4):
     for i in range(attempts):
         try:
-            return fn()
-        except (RateLimitError, APIStatusError) as e:
-            if isinstance(e, APIStatusError) and 400 <= e.status_code < 500 and e.status_code != 429:
-                raise                      # your bug: do not retry
-            if i == attempts - 1: raise
-            time.sleep(min(30, 2 ** i) * (0.5 + random.random()))''',
+            return client.messages.create(**req)
+        except anthropic.RateLimitError as e:            # 429: back off
+            wait = float(e.response.headers.get("retry-after", 2 ** i))
+            time.sleep(min(60, wait) * (0.5 + random.random()))
+        except anthropic.APIStatusError as e:
+            if e.status_code < 500:                      # 4xx: your bug, do not retry
+                raise
+            if i == attempts - 1:
+                raise
+            time.sleep(min(30, 2 ** i) * (0.5 + random.random()))
+        except anthropic.APIConnectionError:             # timeout: safe only if idempotent
+            if i == attempts - 1:
+                raise
+    raise RuntimeError("unreachable")''',
+   "lang": "python"},
+  {"name": "Sampling parameters: temperature, top_p and top_k",
+   "body": "Temperature scales the randomness of the next-token choice. Low values make the same prompt produce nearly the same answer, high values make it wander, and zero is as close to deterministic as the API gets, which is close and not exact. top_p is nucleus sampling: keep the smallest set of tokens whose probabilities add up to p and sample from those. top_k keeps the k most likely tokens. They all reshape the same distribution, so changing temperature and top_p together makes the result impossible to reason about, and the usual advice is to set one and leave the rest at their defaults. The mapping to work is simple: extraction, classification, routing and anything with a schema want temperature near zero, because variety is a defect there. Drafting, naming and brainstorming want something higher, because the first answer is often the most obvious one. Temperature cannot fix a prompt that is ambiguous, and raising it to get more creative output usually produces more confident nonsense. Determinism at zero is a convenience for tests, not a guarantee to build a cache on.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+def extract(text):
+    """Deterministic job: one right answer, so no variety wanted."""
+    return client.messages.create(
+        model=MODEL, max_tokens=300, temperature=0,
+        system="Return only the fields asked for.",
+        messages=[{"role": "user", "content": f"Extract the invoice number: {text}"}])
+
+def brainstorm(problem, n=5):
+    """Divergent job: variety is the point, so sample warm."""
+    out = set()
+    for _ in range(n):
+        r = client.messages.create(
+            model=MODEL, max_tokens=200, temperature=0.9, top_p=0.95,
+            messages=[{"role": "user", "content": f"One name for: {problem}"}])
+        out.add(r.content[0].text.strip())
+    return out
+
+print(extract("Invoice INV-2291 for 4,200 due 30 Dec").content[0].text)
+print(len(brainstorm("a CLI that reviews SQL")), "distinct names")''',
+   "lang": "python"},
+  {"name": "Stop sequences",
+   "body": "A stop sequence is a string that ends generation when the model produces it. The text is not included in the output, and stop_reason comes back as stop_sequence so you can tell a deliberate stop from a natural end or a token cap. It is the cheapest way to keep a chatty model inside a format when you cannot use a tool schema: ask for a header, stop at the next header, and you get one section instead of five. Two rules keep it predictable. Choose a sequence that cannot appear in legitimate output, because a stop on a common word truncates mid-sentence and the answer looks broken rather than stopped. And remember the sequence is matched as text, so trailing whitespace and newline handling differ from what you expect; if the output keeps losing its last line, the stop sequence is probably eating it. Use it for format control, not for length control, since max_tokens is the field for that, and not as a replacement for structured output, since a stopped string still needs parsing.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+# one section per call: stop when the model starts the next heading
+r = client.messages.create(
+    model=MODEL, max_tokens=600,
+    stop_sequences=["\n## "],          # not included in the output
+    system="Write release notes. Use ## headings. Do not repeat a heading.",
+    messages=[{"role": "user", "content": "Write the Notes and the Upgrade sections."}])
+
+print(r.stop_reason)                   # 'stop_sequence' when it hit the heading
+print(r.content[0].text)
+
+# a stop that cannot appear in real output is safer than a stop on a word
+r2 = client.messages.create(
+    model=MODEL, max_tokens=200, stop_sequences=["<END>"],
+    messages=[{"role": "user", "content": "List three HTTP status codes, then <END>."}])
+print(repr(r2.content[0].text))''',
+   "lang": "python"},
+  {"name": "Parallel tool calls",
+   "body": "One assistant turn can contain several tool_use blocks, which is the model saying it wants three independent lookups before it can answer. The protocol has one rule that trips people up: every tool_use id must come back in a single user message, as one tool_result block per id. Splitting the results across two user messages is rejected, and so is dropping one because it failed. That shape is also an opportunity, because the blocks are independent by construction, so the handler should run them concurrently and let the slowest one set the latency instead of the sum. Give the fan-out a deadline and return a timeout result for anything that misses it, so one slow tool cannot hold the whole turn. A failed call comes back with is_error and a message the model can act on, which is better than an exception that kills the turn. If a tool has side effects, run the writes in a fixed order even when the reads are concurrent, and key each one so a retry cannot double it.",
+   "code": r'''import asyncio, json, os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+TOOLS = [{"name": "get_stock", "description": "Stock for one sku",
+          "input_schema": {"type": "object", "properties": {"sku": {"type": "string"}},
+                           "required": ["sku"]}}]
+
+async def get_stock(sku):
+    await asyncio.sleep(0.05)
+    return {"sku": sku, "on_hand": 12}
+
+async def run_block(b, deadline=2.0):
+    try:
+        out = await asyncio.wait_for(get_stock(**b.input), deadline)
+        return {"type": "tool_result", "tool_use_id": b.id, "content": json.dumps(out)}
+    except Exception as e:
+        return {"type": "tool_result", "tool_use_id": b.id,
+                "content": f"error: {e}", "is_error": True}
+
+async def turn(msgs):
+    r = client.messages.create(model=MODEL, max_tokens=600, tools=TOOLS, messages=msgs)
+    if r.stop_reason != "tool_use":
+        return r
+    msgs.append({"role": "assistant", "content": r.content})
+    blocks = [b for b in r.content if b.type == "tool_use"]
+    # every tool_use id answered, in one user message, run concurrently
+    msgs.append({"role": "user", "content": await asyncio.gather(*(run_block(b) for b in blocks))})
+    return await turn(msgs)
+
+print(asyncio.run(turn([{"role": "user", "content": "Do we have sku A1 and sku B2?"}])))''',
+   "lang": "python"},
+  {"name": "Vision and multimodal input",
+   "body": "An image goes in as a content block alongside text blocks in the same user message: either base64 bytes with a media type, or a URL the API fetches. Order matters, because the model reads the blocks in sequence and a question that follows the image is answered about that image. Images cost tokens in proportion to their pixel area, so a 4000 pixel screenshot is expensive and no more legible than a resized one; resize to something around 1500 pixels on the long edge before sending, and crop to the region that matters. The quality ceiling is resolution, not model intelligence: small print in a dense table is unreadable at thumbnail size, and no prompt fixes that. Use vision for layout, forms, screenshots and photos of things, and do not use it as an OCR engine for a scanned contract when a text extraction step exists. Ask for what you want in structured terms, one question per image, and validate the answer like any other model output.",
+   "code": r'''import base64, os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+def image_block(path):
+    data = base64.standard_b64encode(open(path, "rb").read()).decode()
+    media = "image/png" if path.endswith(".png") else "image/jpeg"
+    return {"type": "image", "source": {"type": "base64", "media_type": media, "data": data}}
+
+r = client.messages.create(
+    model=MODEL, max_tokens=500, temperature=0,
+    messages=[{"role": "user", "content": [
+        image_block("receipt.jpg"),                 # image first, question after
+        {"type": "text", "text": "Return the merchant, the total and the date as JSON."},
+    ]}])
+print(r.content[0].text)
+
+# a URL instead of bytes, when the image is already hosted somewhere public
+r2 = client.messages.create(
+    model=MODEL, max_tokens=300,
+    messages=[{"role": "user", "content": [
+        {"type": "image", "source": {"type": "url", "url": "https://example.com/chart.png"}},
+        {"type": "text", "text": "What is the highest bar?"}]}])
+print(r2.content[0].text)''',
+   "lang": "python"},
+  {"name": "Extended thinking",
+   "body": "Extended thinking asks the model to work through a problem in its own scratch space before it answers, and returns that work as thinking blocks alongside the answer. You turn it on with a thinking budget, which is a ceiling on how many tokens the reasoning may use, and the budget has to leave room inside max_tokens for the answer itself, so a budget that fills the whole request produces a truncated reply. Reasoning tokens are billed as output, which is the real cost of the feature: a hard problem gets a better answer and a bigger invoice. Two rules matter in code. In a multi-turn or tool loop the thinking blocks from the previous assistant turn must be passed back unmodified in the assistant message, or the model loses the thread of its own reasoning and the request may be rejected. And thinking is not a debugging window: it is a summary of the reasoning, not the full internal trace, so do not build a feature that depends on reading it.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+msgs = [{"role": "user", "content": "A shop sells 3 items at 40 each and gives 15 percent off "
+                                    "orders over 100. What does the customer pay, and why?"}]
+r = client.messages.create(
+    model=MODEL, max_tokens=3000,
+    thinking={"type": "enabled", "budget_tokens": 1500},   # reasoning allowance, under max_tokens
+    messages=msgs)
+
+for block in r.content:
+    if block.type == "thinking":
+        print("[reasoning used]", len(block.thinking), "chars")
+    elif block.type == "text":
+        print(block.text)
+
+# the next turn must carry the thinking block back, unmodified
+msgs.append({"role": "assistant", "content": r.content})
+msgs.append({"role": "user", "content": "Now do it for 5 items at 40."})
+r2 = client.messages.create(model=MODEL, max_tokens=3000,
+                            thinking={"type": "enabled", "budget_tokens": 1500},
+                            messages=msgs)
+print(r2.content[-1].text)''',
+   "lang": "python"},
+  {"name": "Citations",
+   "body": "Citations make the model point at the part of a document it used. You pass the documents as content blocks with citations enabled, and the text blocks in the reply come back with citation entries that carry the quoted span, which document it came from, and character offsets into that document, plus a page number when the source was a PDF. That is the difference between an answer a user can check and an answer they have to trust. Two things to get right. The documents are sent with the request, so this is a feature for a handful of documents you already chose, not a replacement for retrieval over a corpus. And a citation proves the sentence came from the document, not that the document is correct or current, so a stale policy cited perfectly is still a stale policy. Store the cited spans with the answer if the answer is going to be audited, because the offsets only mean something against the exact version of the document you sent.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+REFUND_POLICY = """Refunds are issued within 14 days of delivery.
+Items must be unworn. Sale items are final and cannot be refunded.
+Shipping is not refunded unless the item arrived damaged."""
+
+r = client.messages.create(
+    model=MODEL, max_tokens=500,
+    messages=[{"role": "user", "content": [
+        {"type": "document",
+         "source": {"type": "text", "media_type": "text/plain", "data": REFUND_POLICY},
+         "title": "Refund policy", "citations": {"enabled": True}},
+        {"type": "text", "text": "Can I refund a sale item?"}]}])
+
+for block in r.content:
+    if block.type != "text":
+        continue
+    print(block.text)
+    for c in (block.citations or []):
+        print("  cited:", repr(c.cited_text), "doc", c.document_index)''',
+   "lang": "python"},
+  {"name": "MCP integration",
+   "body": "MCP is a protocol for exposing tools and data to a model from a separate process, so the same server works with any client instead of every application writing its own Slack or Postgres integration. A server publishes tools with schemas, resources with URIs, and prompts; a client connects, lists what is available, and calls them. In an application the shape is the same as ordinary tool use: list the server's tools, convert each into a tool definition, run the loop, and proxy each call to the server. The API also offers a connector that lets it reach a remote MCP server directly, which saves you the proxy but moves the call inside the provider's boundary. The judgement calls are the same either way. A remote server is third party code with access to whatever you give it, so allowlist the servers, keep credentials in the server's own config rather than the prompt, and treat everything a server returns as untrusted text, because a resource can contain instructions as easily as data.",
+   "code": r'''import json, os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+class McpServer:
+    """Minimal stand-in for an MCP client session: list tools, call one."""
+    def __init__(self, name, tools, handler):
+        self.name, self.tools, self.handler = name, tools, handler
+
+    def as_anthropic_tools(self):
+        return [{"name": f"{self.name}__{t['name']}", "description": t["description"],
+                 "input_schema": t["input_schema"]} for t in self.tools]
+
+    def call(self, name, args):
+        tool = name.split("__", 1)[1]
+        return self.handler(tool, args)
+
+docs = McpServer("docs",
+    [{"name": "search", "description": "Search internal docs",
+      "input_schema": {"type": "object", "properties": {"q": {"type": "string"}},
+                       "required": ["q"]}}],
+    lambda tool, args: {"hits": [f"result for {args['q']}"]})
+
+msgs = [{"role": "user", "content": "Find the onboarding checklist."}]
+r = client.messages.create(model=MODEL, max_tokens=600, tools=docs.as_anthropic_tools(), messages=msgs)
+if r.stop_reason == "tool_use":
+    msgs.append({"role": "assistant", "content": r.content})
+    msgs.append({"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": b.id,
+         "content": json.dumps(docs.call(b.name, b.input))}
+        for b in r.content if b.type == "tool_use"]})
+    r = client.messages.create(model=MODEL, max_tokens=600, tools=docs.as_anthropic_tools(), messages=msgs)
+print(r.content[0].text)''',
+   "lang": "python"},
+  {"name": "Evaluation and testing",
+   "body": "A prompt is code, and code without tests is a guess. The workable version is small: collect thirty to a hundred real inputs with the output you would accept, run the prompt over them, and assert on the properties that matter rather than on exact text. For structured output that means the schema and the values. For free text it means a rubric, either a keyword check, a handful of must-mention facts, or a second model call grading against written criteria. Record the pass rate, not just pass or fail, so a change that fixes two cases and breaks three is visible. Put the suite in CI with a fixed temperature and a small subset on every pull request, and the full set nightly, because every run costs money. Then keep the failures: each production incident becomes a case, and the set slowly becomes the specification of what your prompt is supposed to do. A change that improves the average while breaking a case you already knew about is the one to catch before it ships.",
+   "code": r'''import json, os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+CASES = [("My card was charged twice", "billing"),
+         ("The export button does nothing", "bug"),
+         ("Do you ship to Nepal?", "other")]
+
+def classify(text):
+    r = client.messages.create(model=MODEL, max_tokens=20, temperature=0,
+        system="Reply with one word: billing, bug or other.",
+        messages=[{"role": "user", "content": text}])
+    return r.content[0].text.strip().lower()
+
+def run_suite(cases=CASES, threshold=0.9):
+    passed = [classify(t) == want for t, want in cases]
+    rate = sum(passed) / len(passed)
+    print(f"{sum(passed)}/{len(passed)} = {rate:.0%}")
+    for (t, want), ok in zip(cases, passed):
+        if not ok:
+            print("  FAIL", repr(t), "wanted", want, "got", classify(t))
+    assert rate >= threshold, "prompt regression"
+
+run_suite()''',
+   "lang": "python"},
+  {"name": "Safety and moderation",
+   "body": "A hosted model already refuses a large class of requests, and the part you own is everything around that. A refusal is a legitimate response, not an error: it arrives as a short message with a stop_reason that says the model declined, so your code should show it calmly, log it, and not retry it in a loop hoping for a different answer. Inputs are the first layer: validate length, strip control characters, and screen anything user generated against your own policy before it reaches the model, because a moderation pass you control is cheaper than a policy change you cannot. Outputs are the second: a generated link, a generated SQL statement or a generated shell command is untrusted text and must be validated before it is executed, which is the same rule as tool arguments. Tool access is the third and the most important, since a model with a delete tool and a vague instruction will eventually delete something: scope credentials to the minimum, require confirmation for destructive actions, and keep an audit log of every tool call with the arguments.",
+   "code": r'''import os
+import anthropic
+
+client = anthropic.Anthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+
+BLOCKED = ("home address", "card number", "password")
+
+def safe_answer(question):
+    low = question.lower()
+    if any(b in low for b in BLOCKED):
+        return {"answer": "I cannot help with that. Please contact support.", "refused": True}
+    r = client.messages.create(
+        model=MODEL, max_tokens=400,
+        system="You are a support assistant. Decline anything outside product support.",
+        messages=[{"role": "user", "content": question}])
+    if r.stop_reason == "refusal":                       # a decline, not a failure
+        return {"answer": "I cannot answer that one.", "refused": True}
+    return {"answer": r.content[0].text, "refused": False}
+
+print(safe_answer("What is my card number?"))
+print(safe_answer("How do I reset my password?")["answer"])''',
+   "lang": "python"},
+  {"name": "Concurrency and throughput",
+   "body": "Rate limits are counted per organisation and per model, in several dimensions at once: requests per minute, input tokens per minute and output tokens per minute. Which one binds depends on your traffic, and a service sending a few very long documents hits the token limit while its request rate looks idle, so measure both before you size anything. The first design decision is concurrency, not retries: an async client with a semaphore set below your observed ceiling keeps you under the limit and turns a 429 storm into a queue. The second is queueing. Interactive calls should go to the front and batch work should be submitted as a batch rather than competing for the same capacity, because a nightly job that saturates the limit will page someone at 2am about slow chat replies. The third is pooling: reuse one client for the process, since each client carries its own connection pool and its own retry policy. If the volume is predictable and the latency matters, ask about provisioned throughput, which buys capacity ahead of time instead of racing for it.",
+   "code": r'''import asyncio, os
+import anthropic
+
+client = anthropic.AsyncAnthropic()
+MODEL = os.environ["ANTHROPIC_MODEL"]
+SEM = asyncio.Semaphore(8)          # stay under the observed requests-per-minute ceiling
+
+async def one(text):
+    async with SEM:
+        r = await client.messages.create(
+            model=MODEL, max_tokens=200, temperature=0,
+            messages=[{"role": "user", "content": f"One-line summary: {text}"}])
+        return r.content[0].text.strip()
+
+async def run(items):
+    results = await asyncio.gather(*(one(t) for t in items), return_exceptions=True)
+    ok = [r for r in results if isinstance(r, str)]
+    bad = [r for r in results if not isinstance(r, str)]
+    return ok, bad
+
+if __name__ == "__main__":
+    ok, bad = asyncio.run(run(["ticket one", "ticket two", "ticket three"]))
+    print(len(ok), "ok,", len(bad), "failed")''',
    "lang": "python"},
  ],
  "worked": [
