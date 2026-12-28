@@ -129,6 +129,329 @@ Follow pagination and use a checkpoint
 """,
       'lang': 'text',
     },
+  {"name": "Hooks: where custom code belongs, and why filters must return",
+   "body": r"""WooCommerce is extended through WordPress hooks, and the two kinds behave differently. An action is a moment you can add work to, and its callback returns nothing. A filter is a value passing through, and its callback must return that value, changed or not, or the value becomes null and something downstream breaks in a way that points at the wrong file. Three details decide whether an integration survives an update. Register on a specific hook rather than a general one, declare the priority and the number of arguments you accept, and put the code in a small plugin of your own rather than in the theme, because a theme change removes business logic that the shop depends on.""",
+   "code": r'''<?php
+/**
+ * Plugin Name: Acme Checkout Rules
+ * Description: Adds a handling note to orders that contain a fragile item.
+ */
+
+add_action( 'woocommerce_checkout_order_processed', 'acme_note_fragile_order', 10, 3 );
+
+function acme_note_fragile_order( $order_id, $posted_data, $order ) {
+    foreach ( $order->get_items() as $item ) {
+        $product = $item->get_product();
+        if ( $product && $product->get_meta( '_fragile' ) === 'yes' ) {
+            $order->add_order_note( 'Contains a fragile item: pack with the double box.' );
+            return;
+        }
+    }
+}
+
+// a filter must return the value, always
+add_filter( 'woocommerce_email_recipient_new_order', 'acme_route_fragile_emails', 10, 2 );
+
+function acme_route_fragile_emails( $recipient, $order ) {
+    if ( ! $order instanceof WC_Order ) {
+        return $recipient;
+    }
+    if ( $order->get_meta( '_fragile' ) === 'yes' ) {
+        return 'warehouse@example.com';
+    }
+    return $recipient;
+}''',
+   "lang": "php"},
+  {"name": "Tax and rounding: the two paise that fail reconciliation",
+   "body": r"""WooCommerce can hold prices with tax included or excluded, and the setting changes every total you compute. The rule that saves a project: never add up tax yourself from the line items, ask the cart and the order for the totals, because they apply the store's rounding mode and the tax tables in the order they were configured. Rounding happens at a level the setting decides, so a line rounded to two decimals and then summed differs from a total rounded at the end, and the difference is the reconciliation break finance finds a month later. Coupons interact here too: a discount applied before tax changes the tax, applied after it does not, and the store setting decides which one happens.""",
+   "code": r'''<?php
+// ask the objects, never recompute: they apply the store's rounding and tax tables
+$order = wc_get_order( $order_id );
+
+$net_total   = (float) $order->get_total();
+$tax_total   = (float) $order->get_total_tax();
+$shipping    = (float) $order->get_shipping_total();
+$discount    = (float) $order->get_discount_total();
+
+foreach ( $order->get_items() as $item_id => $item ) {
+    $line_net = (float) $item->get_total();          // after discount, before tax
+    $line_tax = (float) $item->get_total_tax();
+    // the sum of the lines is what the gateway charged, to the paise
+    printf( "%s: %0.2f + %0.2f tax\n", $item->get_name(), $line_net, $line_tax );
+}
+
+// and the check that catches a rounding setting that changed under you
+$sum_of_lines = 0.0;
+foreach ( $order->get_items() as $item ) {
+    $sum_of_lines += (float) $item->get_total() + (float) $item->get_total_tax();
+}
+if ( abs( $sum_of_lines - ( $net_total + $tax_total ) ) > 0.01 ) {
+    error_log( "order {$order_id}: lines do not sum to the order total" );
+}''',
+   "lang": "php"},
+  {"name": "Page cache, object cache, and the cart that must never be cached",
+   "body": r"""A WooCommerce shop is a dynamic site with a cache in front of it, and the cart is the part that must not be cached by anyone. Three caches matter. The page cache holds rendered HTML, so the cart, checkout and account pages have to be excluded, which most hosts do by path and which a custom template can defeat by not looking like a cart page. The object cache holds query results in memory, and WooCommerce uses it heavily for product and term lookups, so a stale key is a price that does not change. The transients API is the same store with an expiry, which is the right place for an expensive report rather than a request path. Measure with the cache on, because a shop that is fast only when logged in as admin is a shop that is slow for everyone.""",
+   "code": r'''<?php
+// an expensive query cached for ten minutes, keyed by the inputs that change it
+function acme_top_sellers( int $days = 30 ): array {
+    $key = 'acme_top_sellers_' . $days;
+    $cached = get_transient( $key );
+    if ( is_array( $cached ) ) {
+        return $cached;
+    }
+
+    global $wpdb;
+    $rows = $wpdb->get_results(
+        $wpdb->prepare(
+            "SELECT order_item_name AS name, SUM(product_qty) AS units
+               FROM {$wpdb->prefix}woocommerce_order_items
+              WHERE order_item_type = 'line_item'
+                AND order_id IN (
+                    SELECT ID FROM {$wpdb->prefix}posts
+                     WHERE post_type = 'shop_order'
+                       AND post_date > DATE_SUB( NOW(), INTERVAL %d DAY )
+                )
+              GROUP BY order_item_name
+              ORDER BY units DESC
+              LIMIT 10",
+            $days
+        ),
+        ARRAY_A
+    );
+
+    set_transient( $key, $rows, 10 * MINUTE_IN_SECONDS );
+    return $rows;
+}
+
+// and the pages that must never be served from a page cache
+add_action( 'template_redirect', function () {
+    if ( function_exists( 'is_cart' ) && ( is_cart() || is_checkout() || is_account_page() ) ) {
+        if ( ! defined( 'DONOTCACHEPAGE' ) ) {
+            define( 'DONOTCACHEPAGE', true );
+        }
+    }
+} );''',
+   "lang": "php"},
+  {"name": "Security in a store: nonces, capabilities, escaping, and the server as the judge",
+   "body": r"""A shop has three kinds of request that need checking, and each has its own tool. A form or an AJAX call from your own page needs a nonce, which proves the request came from a page you rendered, not that the user is allowed to do it. The permission itself is a capability check, such as manage_woocommerce, and it is the one that matters, because a nonce is not authorization. Anything that reaches the database needs preparation, and anything that goes back into HTML needs escaping at the point of output. The client-side check is a convenience for the user, never a rule: prices, discounts and shipping are recomputed on the server, because the browser is the attacker's machine.""",
+   "code": r'''<?php
+add_action( 'wp_ajax_acme_apply_credit', 'acme_apply_credit' );
+
+function acme_apply_credit(): void {
+    // 1. the request came from our page
+    check_ajax_referer( 'acme_credit_nonce', 'nonce' );
+
+    // 2. and this user is allowed to do it
+    if ( ! current_user_can( 'manage_woocommerce' ) ) {
+        wp_send_json_error( array( 'message' => 'Not allowed' ), 403 );
+    }
+
+    // 3. the input is treated as hostile until it is cleaned
+    $order_id = isset( $_POST['order_id'] ) ? absint( wp_unslash( $_POST['order_id'] ) ) : 0;
+    $amount   = isset( $_POST['amount'] ) ? (float) wp_unslash( $_POST['amount'] ) : 0.0;
+
+    $order = wc_get_order( $order_id );
+    if ( ! $order || $amount <= 0 || $amount > (float) $order->get_total() ) {
+        wp_send_json_error( array( 'message' => 'Invalid amount' ), 400 );
+    }
+
+    $order->add_order_note( sprintf( 'Store credit applied: %0.2f', $amount ) );
+    $order->save();
+
+    wp_send_json_success( array( 'note' => 'Credit applied' ) );
+}
+
+// and the output is escaped where it is printed, not where it is stored
+echo '<p>' . esc_html( $order->get_order_number() ) . '</p>';''',
+   "lang": "php"},
+  {"name": "Testing a store: a clone, a test gateway, and orders you can create on demand",
+   "body": r"""You cannot test a shop on the live site, and you cannot test it on an empty install either, because the bugs live in the interaction between the theme, six plugins and the tax tables. The setup that works is a clone of production with payment in test mode, a test gateway that can be told to decline, and a script that creates the orders you need rather than a person clicking through checkout twenty times. Then the cases worth running are the boring ones: a coupon at its expiry minute, a partial refund, a variation that goes out of stock mid-checkout, and an order email with a non-ASCII name. A staging clone also lets you rehearse the plugin update that scares you.""",
+   "code": r'''#!/bin/bash
+set -euo pipefail
+
+# 1. a copy of the live database into a staging site, never the other way round
+wp db export /tmp/live.sql
+wp db import /tmp/live.sql --url=staging.example.com
+
+# 2. payments in test mode, so a real card is never charged
+wp option update woocommerce_ccavenue_settings --format=json <<'JSON'
+{"enabled":"yes","mode":"test","title":"Card (test)"}
+JSON
+
+# 3. orders you can reproduce, instead of clicking through checkout by hand
+wp wc order create --user=1 --status=processing \
+  --line_items='[{"product_id":123,"quantity":2}]' \
+  --billing='{"first_name":"Test","email":"test@example.com"}' \
+  --payment_method="ccavenue"
+
+# 4. and the refund path, which is where the accounting bugs are
+wp wc order update 4321 --status=refunded
+wp wc order note create 4321 --note="partial refund test: 250.00" --user=1''',
+   "lang": "php"},
+  {"name": "Email and transactional templates",
+   "body": r"""Order emails are the part of a store customers judge it by, and they are generated from templates inside the plugin. The rule is the same as with any plugin file: do not edit it, override it in the theme at woocommerce/emails/ and keep the override to the smallest change, because a plugin update rewrites the original and your edit disappears without an error. Recipients and content are filters, so routing a warehouse copy or adding a line to the footer is a filter rather than a template fork. Then send a real one to a real mailbox, because the failure modes are delivery rather than rendering: the site sends from a domain with no SPF record, the mail lands in spam, and nobody notices until a customer says they never got the confirmation.""",
+   "code": r'''<?php
+// add a warehouse copy of the new order email, without touching the template
+add_filter( 'woocommerce_email_recipient_new_order', function ( $recipient, $order ) {
+    if ( ! $order instanceof WC_Order ) {
+        return $recipient;
+    }
+    return $recipient . ', warehouse@example.com';
+}, 10, 2 );
+
+// add one line to the footer of every customer email
+add_action( 'woocommerce_email_footer', function ( $email ) {
+    if ( $email->id === 'customer_processing_order' ) {
+        echo '<p style="font-size:12px">Questions? Reply to this email and a person will answer.</p>';
+    }
+} );
+
+// and the setting that decides whether mail arrives at all: a from-address on
+// a domain with SPF and DKIM, not the default wordpress@the-server-hostname
+add_filter( 'woocommerce_email_from_address', function () {
+    return 'orders@example.com';
+} );''',
+   "lang": "php"},
+  {"name": "Long jobs belong on Action Scheduler",
+   "body": r"""Sending five thousand back-in-stock emails inside a page request times out, and a cron job that does it in one pass does the same thing more slowly. WooCommerce ships Action Scheduler for exactly this: you queue a job, it runs in the background in small batches, and the queue survives a deploy because it lives in the database. Three habits make it usable. Schedule one action per item rather than one action for the whole list, so a failure is one item and not the run. Check whether the action is already scheduled before you queue it, or a page refresh queues it twice. And give the action a unique hook name with an argument that identifies the work, so a retry is idempotent.""",
+   "code": r'''<?php
+// queue one background job per order, and never the same one twice
+function acme_queue_review_request( int $order_id ): void {
+    $hook = 'acme_send_review_request';
+    $args = array( $order_id );
+
+    if ( as_has_scheduled_action( $hook, $args, 'acme' ) ) {
+        return;                                   // already queued, so do not queue again
+    }
+
+    as_schedule_single_action(
+        time() + 7 * DAY_IN_SECONDS,              // a week after the order
+        $hook,
+        $args,
+        'acme'                                    // a group, so the queue is readable
+    );
+}
+
+add_action( 'acme_send_review_request', function ( int $order_id ) {
+    $order = wc_get_order( $order_id );
+    if ( ! $order || $order->get_meta( '_review_requested' ) === 'yes' ) {
+        return;                                   // idempotent: a retry does nothing
+    }
+
+    wp_mail(
+        $order->get_billing_email(),
+        'How was your order?',
+        'One question, two clicks: https://example.com/review?order=' . $order_id
+    );
+
+    $order->update_meta_data( '_review_requested', 'yes' );
+    $order->save();
+} );''',
+   "lang": "php"},
+  {"name": "Updating a store without breaking it",
+   "body": r"""A WooCommerce update is three updates at once: WordPress, the plugins, and the theme, each able to break the other. The order that works is a staging clone, the update applied there, and a checklist run against it: add to cart, checkout with the test gateway, an order email, a refund, and the payment webhook. Pin the versions in composer or in your deploy script so a plugin cannot update itself on a Friday. Two specific things bite: an extension that still reads the posts table after High Performance Order Storage is enabled, and a checkout block that a plugin has not declared compatible, which renders a fallback that looks fine and behaves differently. Check both before the update, not after.""",
+   "code": r'''#!/bin/bash
+set -euo pipefail
+
+# what is installed, what is outdated, and which plugins claim block compatibility
+wp plugin list --fields=name,version,status,update
+wp wc hpos status
+
+# pin what you have, so nothing updates itself between deploys
+wp plugin list --format=json | jq -r '.[] | "\(.name):\(.version)"' > plugin-lock.txt
+
+# rehearse on the clone, then run the same five checks a customer would
+wp plugin update --all --dry-run
+wp wc order create --user=1 --status=processing \
+  --line_items='[{"product_id":123,"quantity":1}]' \
+  --payment_method="ccavenue"
+wp wc order note create 4322 --note="update rehearsal ok" --user=1
+
+# and only then, on live, with a database backup taken first
+wp db export /tmp/live-before-update.sql''',
+   "lang": "php"},
+  {"name": "Subscriptions are not repeated orders",
+   "body": r"""A subscription is a contract with a schedule, not a row you create every month. The renewal engine owns the next payment date, the retry schedule and the state of the contract, and an order is what a renewal produces. That distinction decides the design. A failed renewal is a subscription in a dunning state rather than a failed order, so the retry ladder and the email sequence belong to the subscription. A pause, a skip, a plan change and a prorated upgrade all edit the contract and then produce an order, and none of them are a refund. The mistake is building renewals as a cron that creates orders, because the moment a customer pauses or a card fails, the cron and the customer's expectation disagree and nobody can say which one is right.""",
+   "code": r'''<?php
+// the renewal is the subscription's job; the order is its output
+$subscription = wcs_get_subscription( $subscription_id );
+
+if ( ! $subscription || ! $subscription->has_status( 'active' ) ) {
+    return;                                   // a paused or cancelled contract renews nothing
+}
+
+// a plan change edits the contract, then the next renewal uses the new price
+$subscription->set_total( 1499.00 );
+$subscription->add_order_note( 'Plan changed to Pro from the next renewal.' );
+$subscription->save();
+
+// and a failed renewal is a state on the contract, with a retry ladder
+add_action( 'woocommerce_subscription_payment_failed', function ( $subscription ) {
+    $attempts = (int) $subscription->get_meta( '_failed_payment_attempts' ) + 1;
+    $subscription->update_meta_data( '_failed_payment_attempts', $attempts );
+    $subscription->save();
+
+    if ( $attempts >= 3 ) {
+        $subscription->update_status( 'on-hold', 'Three failed renewal attempts.' );
+    }
+}, 10, 1 );''',
+   "lang": "php"},
+  {"name": "Scaling the orders table",
+   "body": r"""Orders are the fastest growing table in a shop and the one every report reads. Two things make it survive: the storage the platform now recommends, and the queries you are allowed to write. High Performance Order Storage moves orders out of the posts table into their own tables with their own indexes, which turns a report from a meta-join over millions of postmeta rows into an indexed range scan. The habit that matters more is never querying by meta: an order query filtered on a meta key cannot use an index, so it reads the whole table, and the report that took two seconds at ten thousand orders takes two minutes at a million. Archive what is closed, and report from a copy.""",
+   "code": r'''<?php
+// slow: a meta filter cannot use an index, so it scans every order
+$slow = wc_get_orders( array(
+    'limit'      => -1,
+    'meta_query' => array( array( 'key' => '_delivery_slot', 'value' => 'evening' ) ),
+) );
+
+// better: a first-class field or a lookup table you can index
+$fast = wc_get_orders( array(
+    'limit'  => 100,
+    'status' => array( 'wc-processing', 'wc-completed' ),
+    'date_created' => '>' . gmdate( 'Y-m-d', strtotime( '-30 days' ) ),
+) );
+
+// and the archive: closed orders older than a year move to a reporting copy
+// so the live table stays small enough to index and to back up nightly
+global $wpdb;
+$wpdb->query(
+    $wpdb->prepare(
+        "DELETE FROM {$wpdb->prefix}wc_orders
+          WHERE status IN ('wc-completed','wc-cancelled','wc-refunded')
+            AND date_created_gmt < %s
+          LIMIT 5000",
+        gmdate( 'Y-m-d H:i:s', strtotime( '-1 year' ) )
+    )
+);''',
+   "lang": "php"},
+  {"name": "Multi-currency: a price per currency, not a conversion at checkout",
+   "body": r"""Selling in two currencies is a pricing decision before it is a technical one. Converting the store currency at the current rate means the price moves every hour, which customers notice and finance cannot reconcile. Setting a price per currency keeps the number stable and lets you round it to something a human would write, and it means the order stores the currency it was placed in, with its own totals. The three places this breaks: a gateway that does not support the currency, a refund issued in the store currency instead of the order's, and a report that adds two currencies together. Check the gateway first, then the refund path, then the reporting.""",
+   "code": r'''<?php
+// the price per currency is data on the product, not a conversion at render time
+add_filter( 'woocommerce_product_get_price', function ( $price, $product ) {
+    $currency = get_woocommerce_currency();
+    if ( $currency === get_option( 'woocommerce_currency' ) ) {
+        return $price;                        // the store currency keeps its own price
+    }
+
+    $local = $product->get_meta( '_price_' . strtolower( $currency ) );
+    return $local !== '' ? (float) $local : $price;
+}, 10, 2 );
+
+// and a refund must be issued in the currency the order was placed in
+$order = wc_get_order( $order_id );
+$refund = wc_create_refund( array(
+    'order_id' => $order->get_id(),
+    'amount'   => 25.00,
+    'currency' => $order->get_currency(),     // never the store default
+    'reason'   => 'Goodwill',
+) );
+
+if ( is_wp_error( $refund ) ) {
+    error_log( 'refund failed: ' . $refund->get_error_message() );
+}''',
+   "lang": "php"},
   ],
   'worked': [
     {
@@ -329,6 +652,22 @@ Follow pagination and use a checkpoint
       'q': 'How do you test a refund or partial fulfillment safely?',
       'a': 'Use a development store and known test order; verify amount/line allocation, gateway result, order record, notification, and inventory behavior without exposing customer or payment details.',
     },
+  {"q": "A filter you added returns nothing and a price shows as blank. What happened?",
+   "a": r"""The callback did not return the value. A filter is a value passing through, so returning nothing replaces the value with null, and the symptom appears downstream in a template rather than in my code. I check that every filter returns its input on every path, including the early return when the condition does not apply, and I keep the callback's accepted arguments and priority declared so it is registered as intended."""},
+  {"q": "Where does the tax rounding difference come from, and how do you avoid it?",
+   "a": r"""From rounding at two levels: the store can round each line and then sum, or sum and round the total, and the setting decides which. I never recompute tax from line items. I read the totals from the order and cart objects, which apply the same setting the checkout did, and I run a reconciliation check that the lines sum to the order total within a paisa. Coupons add the second variable, because a discount before tax changes the tax and one after does not."""},
+  {"q": "A customer says the cart shows an old price. Where do you look?",
+   "a": r"""Caches in order: the page cache, which must exclude cart and checkout and sometimes does not because a custom template does not look like a cart page to the host's rules; the object cache, where a stale product key survives a price change until it expires; and finally the browser. I reproduce logged out, because an admin session usually bypasses both caches and hides the problem."""},
+  {"q": "What checks does an AJAX endpoint in a store need?",
+   "a": r"""A nonce to prove the request came from a page we rendered, a capability check to prove this user may do it, and sanitising on the way in with escaping at the point of output. The nonce is not authorization, which is the mistake I see most. And any value that affects money is recomputed on the server, because the browser is the attacker's machine."""},
+  {"q": "How do you test a checkout change before it goes live?",
+   "a": r"""On a clone of production with payments in test mode, with orders created by script rather than by hand so the cases are reproducible: a coupon at its expiry minute, a partial refund, a variation going out of stock mid-checkout, and an email with a non-ASCII name. That clone is also where I rehearse plugin updates, because the bugs live in the interaction between the theme, the plugins and the tax settings."""},
+  {"q": "An order email never arrived. What do you check?",
+   "a": r"""Whether the site sent it and whether it was delivered, in that order. The WooCommerce email log or the mail plugin tells me it was generated, the from-address tells me the domain, and the domain's SPF and DKIM records tell me whether receiving servers will trust it. Rendering problems are visible in the preview; delivery problems are only visible in a real mailbox, which is why I send a real one after every template change."""},
+  {"q": "How do you send five thousand emails without timing out?",
+   "a": r"""Action Scheduler, one action per recipient, so a failure costs one item rather than the run. I check as_has_scheduled_action before queueing so a page refresh does not double the list, name the hook and its arguments so the action is idempotent, and put the queue in its own group so it is readable in the admin. The work runs in batches in the background and survives a deploy because the queue is in the database."""},
+  {"q": "How do you update plugins on a live store without breaking checkout?",
+   "a": r"""On a staging clone first, with the same five checks a customer would run: add to cart, checkout with the test gateway, an order email, a refund, and the payment webhook. I pin versions so nothing updates itself, and I check the two things that bite: an extension still reading the posts table after HPOS is on, and a checkout block whose plugin has not declared compatibility. Then the live update, with a database backup taken first."""},
   ],
   'practice': [
     {
@@ -570,18 +909,7 @@ PROJECTS = [
   },
 ]
 
-INTERVIEW_KINDS = [
-  'fundamentals',
-  'practical',
-  'system design',
-  'practical',
-  'system design',
-  'debugging',
-  'system design',
-  'practical',
-  'debugging',
-  'practical',
-]
+INTERVIEW_KINDS = ['fundamentals', 'practical', 'system design', 'practical', 'system design', 'debugging', 'system design', 'practical', 'debugging', 'practical', 'fundamentals', 'debugging', 'debugging', 'practical', 'practical', 'debugging', 'practical', 'practical']
 
 DIAGRAMS = {
   "concept": {
