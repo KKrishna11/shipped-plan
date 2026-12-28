@@ -16,8 +16,18 @@ PAGE = {
   'concepts': [
     {
       'name': 'The Jest test runner: test, describe, and the CLI',
-      'body': 'test (or it) declares a case, describe groups them, and beforeEach, afterEach, beforeAll and afterAll run hooks. Jest discovers files matching testMatch, runs each file in a worker with its own module registry, and reports per test. The CLI is where most of the daily value is: a path filter runs one file, -t filters by test name, --watch reruns on change, --onlyChanged runs what a git diff touches. A test file should be independent of every other, which Jest enforces by isolation rather than by discipline.',
+      'body': r"""test (or its alias it) declares one case, describe groups related cases, and the four hooks run in a fixed order: beforeAll once per describe, beforeEach before every test, afterEach after every test, afterAll last. Jest discovers files through testMatch, whose default is anything in a __tests__ folder plus any *.test.js or *.spec.js file, then runs each file in a worker with its own module registry and its own environment. Between files nothing is shared. Inside a file everything is shared: a module-level object keeps whatever the previous test left in it, which is why a fixture belongs in beforeEach rather than at the top of the file.
+
+The CLI is where most of the daily value sits. A path filter runs one file, -t runs the tests whose full name matches, --watch reruns on change, --onlyChanged runs the files a git diff touches, --listTests prints what Jest would run without running it, and --runInBand removes worker parallelism when you need to know whether a failure depends on test order. A worked case is a cart suite whose fixture is rebuilt per test and whose quantity cases come from test.each, so a new case is one row instead of one function.
+
+The mistake this prevents: a file called cart-tests.js matches neither default pattern, so it never runs, and the suite stays green while the cart has no tests at all. npx jest --listTests takes a second and answers the question directly.""",
       'code': r"""// cart.test.js
+class Cart {
+  constructor() { this.items = []; }
+  add(item, qty = 1) { this.items.push({ ...item, qty }); return this; }
+  total() { return this.items.reduce((sum, i) => sum + i.price * i.qty, 0); }
+}
+
 describe('Cart', () => {
   let cart;
   beforeEach(() => { cart = new Cart(); });
@@ -34,28 +44,66 @@ describe('Cart', () => {
 
 // npx jest cart.test.js
 // npx jest -t "starts empty"
-// npx jest --watch --onlyChanged""",
+// npx jest --listTests        <- proves the file is discovered at all""",
       'lang': 'js',
     },
     {
       'name': 'Matchers: toBe, toEqual, and snapshot testing',
-      'body': 'toBe is Object.is: right for primitives and identity, wrong for objects. toEqual compares structure; toStrictEqual also checks class and undefined keys. toMatchObject asserts a subset, which keeps a test alive when unrelated fields are added. toHaveBeenCalledWith works with mock functions. Snapshots serialise a value to a file and compare it next run: powerful for large rendered trees, dangerous as a substitute for an assertion, because a snapshot asserts everything and therefore usually nothing in particular. Use inline snapshots for small values and delete any snapshot file nobody reviews.',
-      'code': r"""expect(cart.total()).toBe(500);                              // number
-expect(cart.items).toEqual([{ sku: 'TEA-01', qty: 2 }]);
-expect(order).toMatchObject({ status: 'placed' });            // subset
-expect(price).toBeCloseTo(1179.0, 2);                         // floats
-expect(() => cart.add(null)).toThrow(/item/i);
+      'body': r"""toBe is Object.is, so it is right for primitives and for identity and wrong for anything constructed. toEqual compares structure and ignores undefined keys and class identity; toStrictEqual also checks the class and treats a missing key as different from an undefined one. toMatchObject asserts a subset, which keeps a test alive when someone adds a field. toBeCloseTo exists because 0.1 + 0.2 is not 0.3 in binary floating point, and money that passes through floats needs it or integer paise. toThrow takes a string, a regex or a class.
 
-// snapshot: small, reviewed, inline
-expect(renderBadge({ count: 3 })).toMatchInlineSnapshot(`"<span>3</span>"`);""",
+A worked case: a discount function that returns a total in paise. The test asserts the number with toBe, the shape with toEqual, the rounding with toBeCloseTo when the input is a percentage, and the refusal path with toThrow. Snapshot testing serialises a value into a file and compares it next run; it is worth using only for a small, reviewed, inline value such as a formatted badge, and never for a money screen, because a snapshot asserts everything and therefore usually nothing in particular.
+
+The mistake this prevents: expect(order).toBe({ total: 500 }) fails on every run because two object literals are never the same object, so people "fix" it by loosening the assertion to toBeTruthy, and the test stops checking the total at all.""",
+      'code': r"""// discount.js
+function totalWithDiscount({ price, pct }) {
+  if (price <= 0) throw new Error('price must be positive');
+  const off = Math.round((price * pct) / 100);
+  return Math.max(0, price - off);
+}
+const formatMoney = (paise) => 'Rs ' + (paise / 100).toFixed(2);
+module.exports = { totalWithDiscount, formatMoney };
+
+// discount.test.js
+const { totalWithDiscount, formatMoney } = require('./discount');
+
+test('caps the discount so the total never goes below zero', () => {
+  expect(totalWithDiscount({ price: 500, pct: 10 })).toBe(450);
+  expect(totalWithDiscount({ price: 999, pct: 150 })).toBe(0);
+});
+
+test('compares structure, not object identity', () => {
+  const order = { id: 'o-9', total: 450, lines: [{ sku: 'TEA-01', qty: 2 }] };
+  expect(order).toEqual({ id: 'o-9', total: 450, lines: [{ sku: 'TEA-01', qty: 2 }] });
+  expect(order).toMatchObject({ total: 450 });   // subset: survives a new field
+  expect(0.1 + 0.2).toBeCloseTo(0.3, 10);        // floats
+  expect(() => totalWithDiscount({ price: 0, pct: 10 })).toThrow(/positive/i);
+});
+
+test('a small snapshot, reviewed in the diff', () => {
+  expect(formatMoney(125000)).toMatchInlineSnapshot(`"Rs 1250.00"`);
+});""",
       'lang': 'js',
     },
     {
       'name': 'Mocking modules with jest.mock and the module registry',
-      'body': 'jest.fn creates a mock function. jest.spyOn wraps a method on an object and can be restored. jest.mock replaces a whole module for the file, resolved through the module registry, so every import of that path gets the mock. jest.mocked gives typed access to the mock in TypeScript. The three rules that prevent most confusion: mock at the module boundary the code imports, not the internal function it calls; reset between tests with clearAllMocks or restoreAllMocks, because call history accumulates; and remember that a mock factory is hoisted above imports, so it cannot reference an outer variable unless the name starts with mock.',
-      'code': r"""jest.mock('./api', () => ({ charge: jest.fn() }));
-import { charge } from './api';
-import { pay } from './payments';
+      'body': r"""jest.fn() creates a bare mock function. jest.spyOn(object, 'method') wraps a real method and can be restored. jest.mock('./path') replaces a whole module for this file by resolved path, so every import of that path gets the mock, including the import inside the module under test. jest.mocked() gives a typed view of the mock in TypeScript. The factory passed to jest.mock is hoisted above the imports, so it cannot close over an outer variable unless the name begins with mock, and the error when you try is explicit about it.
+
+Three rules prevent most confusion. Mock the module boundary that the code under test imports, not a helper it happens to call, because a mock on a path nobody resolves is created and never used. Reset between tests, since call history accumulates across tests in the same file: jest.clearAllMocks() empties history, jest.resetAllMocks() also removes implementations, jest.restoreAllMocks() puts spied originals back, and clearMocks or restoreMocks in the config does it without a hook. A worked case is a payments test that mocks ./api, resolves a captured charge, and asserts both the call count and the argument shape.
+
+The mistake this prevents: the test asserts toHaveBeenCalledTimes(1) and fails with 3, because two earlier tests in the same file called the same mock and nothing reset it. The suite then passes alone and fails in the file, which reads as flakiness rather than shared state.""",
+      'code': r"""// api.js
+async function charge(payload) { throw new Error('real network call'); }
+module.exports = { charge };
+
+// payments.js
+const { charge } = require('./api');
+async function pay(order) { return charge({ amount: order.total, currency: 'INR' }); }
+module.exports = { pay };
+
+// payments.test.js
+jest.mock('./api', () => ({ charge: jest.fn() }));
+const { charge } = require('./api');
+const { pay } = require('./payments');
 
 beforeEach(() => { jest.clearAllMocks(); });
 
@@ -64,74 +112,221 @@ test('charges once with the order total', async () => {
   await pay({ id: 'o-9', total: 125000 });
   expect(charge).toHaveBeenCalledTimes(1);
   expect(charge).toHaveBeenCalledWith(expect.objectContaining({ amount: 125000 }));
+});
+
+test('a second test starts with empty call history', async () => {
+  charge.mockResolvedValue({ id: 'pay_2', status: 'captured' });
+  await pay({ id: 'o-10', total: 500 });
+  expect(charge).toHaveBeenCalledTimes(1);   // 2 without the clearAllMocks
 });""",
       'lang': 'js',
     },
     {
       'name': 'Fake timers and async: promises, waitFor, and done',
-      'body': 'Jest waits for a test that returns a promise, and for one that calls done. It does not wait for work you start and do not return, which is how async tests pass while the feature is broken. For timers, jest.useFakeTimers() replaces setTimeout and Date; jest.advanceTimersByTime(ms) moves the clock and jest.runAllTimers() drains the queue. Fake timers do not flush promise callbacks, so an async function that awaits inside a timer needs its microtasks drained with await Promise.resolve() or by advancing inside await. For component tests, waitFor from Testing Library polls the assertion instead of guessing a delay.',
-      'code': r"""test('retries after the backoff', async () => {
+      'body': r"""Jest waits for a test that returns a promise and for one that calls done, and it waits for nothing else. A test that starts async work without returning it finishes immediately, so its assertion either runs after the test is reported or never runs at all, and the suite reports a pass. jest.useFakeTimers() replaces setTimeout, setInterval and Date, and jest.advanceTimersByTime(ms) moves the clock. Fake timers do not flush promise callbacks on their own, which is why jest.advanceTimersByTimeAsync(ms) exists: it advances and drains the microtasks between timers.
+
+A worked case: a retry helper with a one second backoff. The test installs fake timers, gives the sender one rejection and one success, starts the promise without awaiting it, advances the clock asynchronously past the backoff, then awaits the promise and asserts two calls. jest.useRealTimers() in afterEach keeps the next test honest. For component tests, waitFor from Testing Library polls the assertion until it holds or the timeout expires, and findByText does the same in one call.
+
+The mistake this prevents: a fixed sleep of 500ms passes on a laptop and fails on a loaded CI runner, so the team raises it to 2000ms, and the suite gets slower without getting more reliable. Waiting on the condition instead of the clock removes the race rather than widening it.""",
+      'code': r"""// retry.js
+async function retry(fn, { attempts = 2, backoffMs = 1000 } = {}) {
+  let lastError;
+  for (let i = 0; i < attempts; i++) {
+    try { return await fn(); }
+    catch (err) {
+      lastError = err;
+      if (i < attempts - 1) await new Promise((r) => setTimeout(r, backoffMs));
+    }
+  }
+  throw lastError;
+}
+module.exports = { retry };
+
+// retry.test.js
+const { retry } = require('./retry');
+
+afterEach(() => { jest.useRealTimers(); });
+
+test('waits out the backoff, then retries once', async () => {
   jest.useFakeTimers();
   const send = jest.fn()
     .mockRejectedValueOnce(new Error('503'))
     .mockResolvedValueOnce({ ok: true });
 
-  const p = retry(send, { backoffMs: 1000 });
-  await jest.advanceTimersByTimeAsync(1001);
-  await expect(p).resolves.toEqual({ ok: true });
+  const pending = retry(send, { backoffMs: 1000 });
+  await jest.advanceTimersByTimeAsync(1001);   // moves the clock and drains microtasks
+  await expect(pending).resolves.toEqual({ ok: true });
   expect(send).toHaveBeenCalledTimes(2);
-  jest.useRealTimers();
 });
 
-// component: wait for the assertion, never for a duration
-await waitFor(() => expect(screen.getByText('Saved')).toBeInTheDocument());""",
+// a component test waits on the condition, never on a duration
+// await waitFor(() => expect(screen.getByText('Saved')).toBeInTheDocument());""",
       'lang': 'js',
     },
     {
       'name': 'Setup files, global config, and test environments',
-      'body': 'jest.config.js is the whole configuration surface: testMatch, transform, moduleNameMapper for aliases and CSS stubs, setupFilesAfterEnv for matchers and cleanup, testEnvironment for jsdom or node, and coverage thresholds. setupFiles run before the test framework is installed, setupFilesAfterEnv after it, which is why matcher extensions belong in the second. A project with both server and browser code uses projects so each gets the right environment and setup. Pin the config in the repo, not in a package.json field nobody reads.',
-      'code': r"""// jest.config.js
+      'body': r"""jest.config.js is the whole configuration surface. testMatch decides what is a test; transform maps a file extension to a compiler; moduleNameMapper resolves aliases and stubs out stylesheet imports; testEnvironment picks jsdom for browser code or node for server code; setupFiles runs before the test framework is installed and setupFilesAfterEnv after it, which is why matcher extensions such as jest-dom belong in the second; coverageThreshold sets floors per path; clearMocks and restoreMocks make isolation the default instead of a habit. A repository with both server and browser code uses projects, so each package gets the right environment and its own setup.
+
+A worked case is a monorepo where packages/web needs jsdom and jest-dom while packages/api needs node and a database helper: two project entries, one config file, and npx jest --selectProjects api runs one side. The config belongs in the repository, not in a package.json field that nobody opens.
+
+The mistake this prevents: a matcher registered in setupFiles throws "expect.extend is not a function", because the expect global does not exist yet at that point in startup. The file looks identical to the correct one, and the fix is moving one array entry.""",
+      'code': r"""// jest.config.js  (monorepo: one file, two projects)
 module.exports = {
-  testEnvironment: 'jsdom',
-  setupFilesAfterEnv: ['<rootDir>/test/setup.js'],
-  moduleNameMapper: { '^@/(.*)$': '<rootDir>/src/$1', '\\.(css|svg)$': '<rootDir>/test/styleMock.js' },
-  transform: { '^.+\\.[jt]sx?$': 'babel-jest' },
-  coverageThreshold: { global: { lines: 80, branches: 70 } },
-};""",
+  projects: [
+    {
+      displayName: 'web',
+      testEnvironment: 'jsdom',
+      testMatch: ['<rootDir>/packages/web/**/*.test.jsx'],
+      setupFilesAfterEnv: ['<rootDir>/packages/web/test/setup.js'],  // jest-dom lives here
+      moduleNameMapper: { '\\.(css|svg)$': '<rootDir>/test/styleMock.js' },
+    },
+    {
+      displayName: 'api',
+      testEnvironment: 'node',
+      testMatch: ['<rootDir>/packages/api/**/*.test.js'],
+      setupFiles: ['<rootDir>/packages/api/test/env.js'],            // env vars only
+      clearMocks: true,
+      coverageThreshold: { './packages/api/src/billing/': { branches: 90 } },
+    },
+  ],
+};
+
+// npx jest --selectProjects api
+// npx jest --selectProjects web --coverage""",
       'lang': 'js',
     },
     {
       'name': 'Coverage: what the numbers do and do not mean',
-      'body': 'Jest reports statements, branches, functions and lines, produced by Istanbul instrumentation. The four numbers answer different questions: a file at 100 percent lines with 40 percent branches has untested conditionals, which is where the bugs are. Coverage tells you what ran, never what was checked: a test that calls every function and asserts nothing reaches a high number. Use it to find files nobody exercised and to set a floor that stops the trend getting worse, and never as a target that rewards assertions-free tests.',
-      'code': r"""npx jest --coverage --collectCoverageFrom='src/**/*.{js,ts}'
-npx jest --coverage --coverageThreshold='{"global":{"branches":70}}'
+      'body': r"""Jest instruments the source with Istanbul and reports four numbers per file: statements, branches, functions and lines. They answer different questions, and the gap between them is the useful signal. A file at 100 percent lines and 40 percent branches has conditionals whose other side has never run, which is usually where the defect is. collectCoverageFrom decides which files appear at all, so a report that excludes a module is silent about it rather than reporting zero.
 
-// a file at 100% lines, 0% branches: the else path has never run
-if (order.total > 0) { charge(order); }   // no test for total === 0""",
+A worked case: a discount rule with three branches, a cap, a floor and a "not eligible" path. One test for the happy path gives 100 percent lines and 33 percent branches; adding the cap and the ineligible case takes branches to 100 and finds that the floor branch returns a negative total. Thresholds per directory, such as 90 percent branches on the pricing folder and nothing anywhere else, put the floor where the money is.
+
+The mistake this prevents: a single global target of 80 percent, which the team reaches by testing getters and formatters while the checkout path stays untested. Coverage measures what ran, never what was checked: a test that calls every function and asserts nothing reaches a high number, and the percentage goes up while the suite gets weaker.""",
+      'code': r"""// src/pricing.js
+function totalWithDiscount({ price, pct }) {
+  if (price <= 0) return 0;                    // covered by one happy-path test
+  const off = Math.round((price * pct) / 100);
+  return Math.max(0, price - off);             // the floor branch is never reached
+}
+
+// one test for price 500, pct 10 gives: lines 100%, branches 66%
+// npx jest --coverage --collectCoverageFrom='src/**/*.js'
+// npx jest --coverage --coverageThreshold='{"global":{"branches":70}}'
+// npx jest --coverage --coverageReporters=text-summary""",
       'lang': 'js',
     },
     {
       'name': 'Debugging failing tests and flaky suites',
-      'body': 'Read the first failure, not the summary: later failures are often cascade. Use --runInBand to remove worker parallelism and see whether the failure is order-dependent, and --detectOpenHandles to find a timer or socket keeping the process alive. A test that passes alone and fails in the suite is almost always shared state: a module-level variable, a mock not reset, a fake timer not restored, or a global fetch stub. A test that passes locally and fails in CI is usually timezone, locale, or Node version. Fix the cause; a retry in CI hides it.',
-      'code': r"""npx jest path/to/file.test.js --runInBand
-npx jest --detectOpenHandles
-npx jest --clearCache            # stale transform cache after a config change
+      'body': r"""Read the first failure, not the summary: later failures in the same file are usually cascade from a fixture the first failure left half-built. --runInBand removes worker parallelism, which answers whether a failure depends on order. --detectOpenHandles names the timer, socket or database connection keeping the process alive after the run. --clearCache throws away the transform cache, which is the fix when a config change appears to have no effect. --ci makes Jest fail on a new snapshot instead of writing one on the runner.
 
-// the most common flake: history accumulating across tests
-beforeEach(() => { jest.clearAllMocks(); jest.useRealTimers(); });""",
+A test that passes alone and fails in the suite is nearly always shared state: a module-level cache, a mock nobody reset, a fake clock nobody restored, or a global fetch stub. A test that passes locally and fails in CI is usually environment: timezone, locale, Node version, or a missing fixture file. A worked case is a pricing module that memoises its rate table at module scope; two tests that expect different rates run in the same file, the second gets the first one's table, and the failure moves when the order changes.
+
+The mistake this prevents: adding a retry to CI, which turns an intermittent failure into an intermittent pass and hides the bug until a customer finds it. Find the shared state, reset it in beforeEach, and run the file with a randomised order once to prove the fix.""",
+      'code': r"""// rates.js - a module-level cache is the classic shared-state flake
+let table = null;
+function rateFor(day) {
+  if (!table) table = { monday: 4.1, friday: 4.6 };
+  return table[day];
+}
+module.exports = { rateFor, resetCache: () => { table = null; } };
+
+// rates.test.js
+const { rateFor, resetCache } = require('./rates');
+beforeEach(() => { resetCache(); });     // without this, the first test's table leaks
+
+test('monday rate', () => { expect(rateFor('monday')).toBe(4.1); });
+test('friday rate', () => { expect(rateFor('friday')).toBe(4.6); });
+
+// npx jest rates.test.js --runInBand      is the failure order-dependent?
+// npx jest --detectOpenHandles            what keeps the process alive?
+// npx jest --clearCache                   a config change that appears to do nothing""",
       'lang': 'bash',
     },
     {
       'name': 'Jest in a real project: monorepo, CI, and sharding',
-      'body': 'A monorepo runs Jest per package or once at the root with projects, and either way the important property is that a package test does not import another package’s source. In CI, split the suite with --shard=1/4 across runners, keep --ci so snapshots are never written silently, and cache the transform cache between runs. Budget the runtime: a suite under two minutes gets run locally; a suite over ten gets skipped until a pull request is already open. Measure per file and fix the slowest, usually a test that renders a large tree per case.',
-      'code': r"""# CI matrix
-strategy: { matrix: { shard: [1, 2, 3, 4] } }
-run: npx jest --ci --shard=${{ matrix.shard }}/4 --coverage
+      'body': r"""Three settings decide whether a suite is usable at team scale. Sharding splits files across machines with --shard=2/4, so wall-clock time falls roughly linearly as long as the slowest file is not the bottleneck. --ci changes snapshot behaviour so a missing snapshot fails instead of being written, and it disables interactive prompts. --onlyChanged narrows a run to files a diff touches, which is a good local habit and a bad CI default, because a shallow clone has no history to diff against and the run quietly covers everything or nothing.
 
-# local speed check
-npx jest --listTests | wc -l
-npx jest --silent --reporters=jest-slow-test-reporter""",
+A worked case: a GitHub Actions matrix with four shards, a Jest cache directory restored between runs, maxWorkers set to the runner's CPU count, and a JUnit reporter writing one file per shard that the CI UI merges. The suite runs in four minutes instead of fourteen, and a red run names the file rather than the shard. A separate nightly job runs the full suite in band with a randomised order to catch order dependence.
+
+The mistake this prevents: caching node_modules but not the transform cache, so every CI run recompiles every file, and the suite is slow enough that people push with a local pass and let CI decide. A gate nobody waits for is not a gate.""",
+      'code': r"""# .github/workflows/test.yml (the parts that matter)
+strategy:
+  matrix: { shard: [1, 2, 3, 4] }
+steps:
+  - run: npm ci
+  - run: npx jest --ci --shard=${{ matrix.shard }}/4 --reporters=default --reporters=jest-junit
+    env: { JEST_JUNIT_OUTPUT_FILE: 'reports/junit-${{ matrix.shard }}.xml' }
+  - uses: actions/upload-artifact@v4
+    with: { name: 'junit-${{ matrix.shard }}', path: 'reports/' }
+
+# nightly: full suite, one worker, randomised order
+npx jest --runInBand --randomize
+
+# local habit, never a CI default (a shallow clone has no diff to read)
+npx jest --onlyChanged""",
       'lang': 'yaml',
+    },
+    {
+      'name': "ESM support: what changes when the project uses import",
+      'body': r"""Jest runs CommonJS by default, and a project that ships ES modules needs three things to line up. The test process must allow native ESM, which means running Node with --experimental-vm-modules; the package must declare "type": "module" so .js files are read as ESM (or, without that field, the config must list the extensions in extensionsToTreatAsEsm); and any transform you keep must understand ESM, which rules out the CommonJS Babel preset. With those in place a test file is written with import and top-level await, and each file still gets its own module registry.
+
+The behavioural change that matters is mocking. jest.mock is hoisted above the imports by a Babel transform that does not run under native ESM, so in an ESM test file it does nothing useful. The route is jest.unstable_mockModule('./api.js', () => ({ charge: jest.fn() })) followed by const { charge } = await import('./api.js'). The await is not decoration: the mock registry has to be populated before the module graph is evaluated, and a static import would be evaluated first. Import { jest } from '@jest/globals' as well, because the global jest object is not injected into an ESM module. The assertion surface is unchanged.
+
+The mistake this prevents: converting a project to ESM, keeping jest.mock at the top of the test, and watching the test hit the real network while the mock sits unused. Nothing throws; the call-count assertions simply fail, and the cause is a transform that is not running rather than a wrong path. The second mistake is forgetting the Node flag, which fails every suite with "Cannot use import statement outside a module".""",
+      'code': r"""// package.json:  { "type": "module" }
+// run: node --experimental-vm-modules node_modules/jest/bin/jest.js
+
+// jest.config.js
+export default { testEnvironment: 'node', transform: {} };
+
+// src/api.js
+export async function charge(payload) { throw new Error('real network call'); }
+
+// src/payments.js
+import { charge } from './api.js';
+export async function pay(order) { return charge({ amount: order.total, currency: 'INR' }); }
+
+// test/payments.test.js
+import { jest } from '@jest/globals';
+
+jest.unstable_mockModule('../src/api.js', () => ({ charge: jest.fn() }));
+const { charge } = await import('../src/api.js');
+const { pay } = await import('../src/payments.js');
+
+test('charges the order total once', async () => {
+  charge.mockResolvedValue({ id: 'pay_1', status: 'captured' });
+  await pay({ id: 'o-9', total: 125000 });
+  expect(charge).toHaveBeenCalledTimes(1);
+});
+
+// jest.mock('./api.js', ...) is silently inert here: no hoisting transform runs""",
+      'lang': "js",
+    },
+    {
+      'name': "Migration from Jasmine or Mocha",
+      'body': r"""describe, it, beforeEach and afterEach mean the same thing in all three runners, which is why the migration is mostly mechanical and mostly about the parts that are not shared. Chai assertions become Jest matchers: expect(x).to.equal(y) becomes toBe, to.deep.equal becomes toEqual, .to.have.length(3) becomes toHaveLength(3), .to.throw becomes toThrow. Sinon becomes jest.fn and jest.spyOn with mockReturnValue and mockResolvedValue, and sinon's restore becomes jest.restoreAllMocks. Jasmine's jasmine.createSpy becomes jest.fn, jasmine.any(Number) becomes expect.any(Number), jasmine.clock().tick(ms) becomes jest.advanceTimersByTime(ms), and a spy's and.returnValue becomes mockReturnValue.
+
+The two runners that need real attention are the ones with their own harness. Mocha's this.timeout(5000) does nothing inside an arrow function, because this is not the test context; in Jest the equivalent is a third argument to test, or jest.setTimeout in a setup file. Mocha's done callback still works but mixing it with async functions is how a test finishes before its assertion. Chai plugins and mocha hooks that read this.currentTest have no direct equivalent and need rewriting. jest-codemods automates the bulk of the mechanical part, and a search for chai, sinon and jasmine imports afterwards finds what it missed.
+
+The mistake this prevents: deleting the mocha config and leaving mocha installed with its globals, so a test file that imports describe from mocha and a helper from chai runs under Jest's globals for some files and not others, and the failures point at the runner rather than the test.""",
+      'code': r"""// before: Chai + Sinon
+// expect(total).to.equal(500);
+// expect(items).to.deep.equal([{ sku: 'TEA-01' }]);
+// const stub = sinon.stub(api, 'charge').resolves({ id: 'pay_1' });
+
+// after: Jest
+expect(total).toBe(500);
+expect(items).toEqual([{ sku: 'TEA-01' }]);
+const stub = jest.spyOn(api, 'charge').mockResolvedValue({ id: 'pay_1' });
+afterEach(() => { jest.restoreAllMocks(); });
+
+// Mocha: this.timeout(5000) is ignored inside an arrow function
+test('imports a large file', async () => {
+  // ...
+}, 5000);            // Jest: timeout as the third argument
+
+// npx jest-codemods src --force  <- converts the mechanical 80 percent""",
+      'lang': "js",
     },
   ],
   'worked': [
