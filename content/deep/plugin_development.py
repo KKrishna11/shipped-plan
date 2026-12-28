@@ -301,3 +301,364 @@ PROJECTS = [
 ]
 
 INTERVIEW_KINDS = ["fundamentals", "fundamentals", "fundamentals", "practical", "practical", "system design", "practical", "debugging", "debugging", "system design"]
+C = []
+
+C.append({
+ "name": "Removing and overriding hooks",
+ "lang": "php",
+ "body": "Every hook you add is a change to a global that another plugin can also change, and the two operations that make that manageable are remove and re-prioritise. remove_action and remove_filter need the exact same callback and priority that was registered, which is why a callback registered inside a closure or as an anonymous function cannot be removed by anyone, including you later. Register named functions or a class method array, and store the priority in a constant so the add and the remove cannot drift. The priority is the other lever: the default is ten, lower numbers run earlier, and a plugin that needs to run after another one registers at twenty rather than editing the other plugin. To replace a behaviour, remove the original at the same priority it was added and add your own, and do it on a hook that runs after the original registered, which is usually after_setup_theme or init rather than plugins_loaded. Be careful with what you override: replacing another plugin's behaviour is a support commitment, and it breaks silently when that plugin changes its callback name. The mistake people make is removing a filter inside the same function that added it, on the same priority, so the order of execution decides whether the removal ever takes effect.",
+ "code": """<?php
+/**
+ * Plugin Name: Catalog Notes Overrides
+ */
+
+// named callbacks and a shared priority: add and remove cannot drift apart
+const CATALOG_NOTES_PRIORITY = 20;
+
+function catalog_notes_render_badge( $html ) {
+    return '<span class="badge">New</span> ' . $html;
+}
+add_filter( 'the_title', 'catalog_notes_render_badge', CATALOG_NOTES_PRIORITY );
+
+// remove it later, with the same callback and the same priority
+function catalog_notes_maybe_disable_badge() {
+    if ( is_admin() ) {
+        remove_filter( 'the_title', 'catalog_notes_render_badge', CATALOG_NOTES_PRIORITY );
+    }
+}
+add_action( 'wp', 'catalog_notes_maybe_disable_badge' );
+
+// replace another plugin's callback: remove theirs, add yours at the same priority
+add_action( 'init', function () {
+    remove_action( 'woocommerce_after_shop_loop_item', 'other_plugin_price_note', 10 );
+    add_action( 'woocommerce_after_shop_loop_item', 'catalog_notes_price_note', 10 );
+} );
+
+function catalog_notes_price_note() {
+    echo '<p class="price-note">' . esc_html__( 'Price includes tax', 'catalog-notes' ) . '</p>';
+}
+
+// an anonymous callback cannot be removed by anyone: prefer a named one
+add_filter( 'the_content', function ( $content ) {
+    return $content . '<p>Anonymous callbacks are not removable.</p>';
+}, 15 );""",
+})
+
+C.append({
+ "name": "Shortcodes and blocks",
+ "lang": "php",
+ "body": "Shortcodes are the older way to put dynamic content inside a post, and blocks are the current one, and a plugin that wants to be useful in both needs to understand the difference. A shortcode is a function registered with add_shortcode that returns a string, never echoes it, because the output is placed into the post content and an echo breaks the page structure. Attributes come in as an array and every one of them is user input, so shortcode_atts for defaults and esc_attr or esc_html on the way out, always. A block is a registered client side type with a PHP render callback for the front end, and the modern way is a block.json plus a render callback, which lets the same block work in the editor and in the front end without a shortcode parser. Register the block on init, keep the render callback pure, and escape inside it exactly as you would in a shortcode. If a plugin has both, the block should not depend on the shortcode, because the shortcode will eventually be the thing that is deprecated. The mistake people make is echoing inside a shortcode callback, which works on some themes and breaks inside a REST response, an RSS feed or a block template, and then looks like a theme bug.",
+ "code": """<?php
+/**
+ * Plugin Name: Catalog Notes Blocks
+ */
+
+// a shortcode: build a string, escape it, never echo
+function catalog_notes_shortcode( $atts ) {
+    $atts = shortcode_atts(
+        array(
+            'sku'   => '',
+            'label' => __( 'Note', 'catalog-notes' ),
+        ),
+        $atts,
+        'catalog_note'
+    );
+
+    if ( '' === $atts['sku'] ) {
+        return '';
+    }
+
+    $note = get_post_meta( (int) $atts['sku'], '_catalog_note', true );
+    if ( '' === $note ) {
+        return '';
+    }
+
+    return sprintf(
+        '<aside class="catalog-note"><strong>%1$s</strong> %2$s</aside>',
+        esc_html( $atts['label'] ),
+        esc_html( $note )
+    );
+}
+add_shortcode( 'catalog_note', 'catalog_notes_shortcode' );
+
+// a block: block.json plus a render callback, registered on init
+function catalog_notes_register_block() {
+    register_block_type(
+        __DIR__ . '/blocks/note',
+        array(
+            'render_callback' => 'catalog_notes_render_block',
+        )
+    );
+}
+add_action( 'init', 'catalog_notes_register_block' );
+
+function catalog_notes_render_block( $attributes, $content = '' ) {
+    $sku = isset( $attributes['sku'] ) ? sanitize_text_field( $attributes['sku'] ) : '';
+    if ( '' === $sku ) {
+        return '';
+    }
+    $note = get_post_meta( (int) $sku, '_catalog_note', true );
+
+    return sprintf(
+        '<div class="catalog-note-block" data-sku="%1$s">%2$s</div>',
+        esc_attr( $sku ),
+        esc_html( (string) $note )
+    );
+}""",
+})
+
+C.append({
+ "name": "Multisite considerations",
+ "lang": "php",
+ "body": "Multisite turns one installation into a network of sites, and a plugin that ignores it breaks in ways that are hard to reproduce. The first question is scope: is this plugin's data per site or per network? Options and post meta are per site by default, while network options live on the main site with get_site_option, and the two are not interchangeable, so a licence key belongs in a network option and a per site setting belongs in a site option. Activation is the second difference: network activation runs the activation hook once for the network, not once per site, so tables that need per site setup have to be created on new site creation as well, through wpmu_new_blog or the newer wp_initialize_site. Table names use $wpdb->prefix, which is per site in a network, so a query built with a hard coded prefix will read the wrong table on every site except the main one. Capabilities are per site too, so a network admin is not automatically a site admin, and the check has to say which one it means. Then the uninstall path, which must clean up across every site or explicitly leave data behind and say so. The mistake people make is writing a plugin on a single site, enabling it on a network, and discovering the schema only exists on the first site.",
+ "code": """<?php
+/**
+ * Plugin Name: Catalog Notes Network
+ */
+
+// a licence is network wide; a display preference is per site
+function catalog_notes_get_license() {
+    return get_site_option( 'catalog_notes_license', '' );
+}
+
+function catalog_notes_get_display_mode() {
+    return get_option( 'catalog_notes_display', 'compact' );
+}
+
+// activation: create the table for the current site, and for every site on a network
+function catalog_notes_create_table() {
+    global $wpdb;
+    $table = $wpdb->prefix . 'catalog_notes';          // prefix is per site
+    $charset = $wpdb->get_charset_collate();
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+
+    dbDelta(
+        "CREATE TABLE {$table} (
+            id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+            post_id BIGINT UNSIGNED NOT NULL,
+            note TEXT NOT NULL,
+            created_at DATETIME NOT NULL,
+            PRIMARY KEY (id),
+            KEY post_id (post_id)
+        ) {$charset};"
+    );
+}
+
+register_activation_hook( __FILE__, function ( $network_wide ) {
+    if ( ! is_multisite() || ! $network_wide ) {
+        catalog_notes_create_table();
+        return;
+    }
+    $sites = get_sites( array( 'fields' => 'ids', 'number' => 0 ) );
+    foreach ( $sites as $site_id ) {
+        switch_to_blog( (int) $site_id );
+        catalog_notes_create_table();
+        restore_current_blog();
+    }
+} );
+
+// a site created later needs the same table
+add_action( 'wp_initialize_site', function ( $site ) {
+    switch_to_blog( (int) $site->blog_id );
+    catalog_notes_create_table();
+    restore_current_blog();
+} );
+
+// the capability check has to say which level it means
+function catalog_notes_can_manage() {
+    if ( is_multisite() && is_network_admin() ) {
+        return current_user_can( 'manage_network' );
+    }
+    return current_user_can( 'manage_options' );
+}""",
+})
+
+C.append({
+ "name": "Testing and coding standards",
+ "lang": "php",
+ "body": "A plugin is tested at three levels and each catches a different failure. Unit tests cover the pure functions, the parsing, the formatting and the capability logic, with WordPress functions stubbed. Integration tests run against a real WordPress with a test database, which is where the hooks, the queries and the schema actually get exercised, and where most plugin bugs live. Then a smoke test on a real installation with a default theme and one popular plugin, because that is the combination your users will have. The tooling is standard: PHPUnit with the WordPress test suite for integration, WP-CLI to set up the test database, and PHPCS with the WordPress coding standards, which catches the escaping and sanitising mistakes before a reviewer does. Then the compatibility matrix that matters more than any of it: the minimum PHP version, the minimum WordPress version, and the two or three plugins your plugin is most likely to meet. Test the upgrade path too, from the previous version with data in the database, because an activation hook does not run on an update and a schema change needs its own migration. The mistake people make is testing only on a fresh install of the current version, so the upgrade that runs on a thousand existing sites is the first time the migration code executes.",
+ "code": """# the tooling: standards, unit tests, integration tests, then the upgrade path
+composer require --dev wp-coding-standards/wpcs phpcompatibility/php-compatibility \\
+  yoast/phpunit-polyfills phpunit/phpunit
+
+vendor/bin/phpcs --standard=WordPress --extensions=php includes/ catalog-notes.php
+vendor/bin/phpcs --standard=PHPCompatibility --runtime-set testVersion 8.1- includes/
+
+# a unit test with WordPress functions stubbed out
+cat > tests/Unit/EscapingTest.php <<'PHP'
+<?php
+use PHPUnit\\Framework\\TestCase;
+
+final class EscapingTest extends TestCase {
+    public function test_note_is_escaped(): void {
+        $note = '<script>alert(1)</script>';
+        $html = sprintf( '<aside>%s</aside>', htmlspecialchars( $note, ENT_QUOTES, 'UTF-8' ) );
+        $this->assertStringNotContainsString( '<script>', $html );
+    }
+
+    public function test_empty_note_renders_nothing(): void {
+        $note = '';
+        $this->assertSame( '', '' === $note ? '' : $note );
+    }
+}
+PHP
+
+vendor/bin/phpunit --testsuite unit
+
+# an integration test against a real WordPress with the official test suite
+WP_TESTS_DIR=/tmp/wordpress-tests-lib vendor/bin/phpunit --testsuite integration
+
+# the upgrade path, which a fresh install never exercises
+wp plugin install catalog-notes --version=1.4.0 --activate
+wp plugin update catalog-notes --minor
+wp eval 'global $wpdb; echo $wpdb->get_var( "SELECT COUNT(*) FROM {$wpdb->prefix}catalog_notes" );'""",
+})
+
+C.append({
+ "name": "Performance and caching",
+ "lang": "php",
+ "body": "A plugin becomes a performance problem in three predictable ways: a query inside a loop, an unbounded query on every page load, and an option that is read on every request and never autoloaded well. The first is the classic, a get_post_meta or a wp_query called per item in a loop instead of once with all the ids, and the fix is to batch: one query for the whole page, then index the results in an array. The second is a settings read or a table scan on init that runs on every request including admin and REST, so the plugin adds latency everywhere for a feature used on one page. Guard the work behind the page it belongs to, and cache the result in a transient with an explicit invalidation on the write that changes it, rather than a timeout that leaves stale data with no explanation. The third is the object cache: on a site with a persistent cache, wp_cache_set and a group with a version key is the cheapest correct caching, and on a site without one it is per request only, so do not design around it being shared. Then measure: query count and page time with Query Monitor on a realistic page, because a plugin that adds forty queries is invisible until someone looks. The mistake people make is caching a rendered HTML fragment without a key that includes the user's role or the current site, which then leaks one user's view to another.",
+ "code": """<?php
+/**
+ * Plugin Name: Catalog Notes Performance
+ */
+
+// one query for the page, not one per post
+function catalog_notes_prime( array $post_ids ): array {
+    global $wpdb;
+    if ( array() === $post_ids ) {
+        return array();
+    }
+    $placeholders = implode( ',', array_fill( 0, count( $post_ids ), '%d' ) );
+    $table = $wpdb->prefix . 'catalog_notes';
+    $rows = $wpdb->get_results(
+        $wpdb->prepare(
+            "SELECT post_id, note FROM {$table} WHERE post_id IN ({$placeholders})",
+            $post_ids
+        ),
+        ARRAY_A
+    );
+    $by_post = array();
+    foreach ( $rows as $row ) {
+        $by_post[ (int) $row['post_id'] ] = $row['note'];
+    }
+    return $by_post;
+}
+
+// cache with a version in the key, and invalidate on the write that changes it
+function catalog_notes_version(): int {
+    return (int) get_option( 'catalog_notes_cache_version', 1 );
+}
+
+function catalog_notes_bump_cache(): void {
+    update_option( 'catalog_notes_cache_version', catalog_notes_version() + 1, false );
+}
+
+function catalog_notes_page_notes( int $page_id ): array {
+    $key = sprintf( 'page_notes_%d_v%d', $page_id, catalog_notes_version() );
+    $cached = wp_cache_get( $key, 'catalog_notes' );
+    if ( is_array( $cached ) ) {
+        return $cached;
+    }
+    global $wpdb;
+    $table = $wpdb->prefix . 'catalog_notes';
+    $notes = $wpdb->get_results(
+        $wpdb->prepare( "SELECT post_id, note FROM {$table} WHERE page_id = %d LIMIT 200", $page_id ),
+        ARRAY_A
+    );
+    wp_cache_set( $key, $notes, 'catalog_notes', 300 );
+    return $notes;
+}
+
+// do the work only where the feature is used, not on every request
+add_action( 'template_redirect', function () {
+    if ( ! is_singular() ) {
+        return;
+    }
+    $notes = catalog_notes_page_notes( (int) get_queried_object_id() );
+    if ( array() !== $notes ) {
+        add_action( 'wp_footer', function () use ( $notes ) {
+            echo '<script type="application/json" id="catalog-notes">'
+                . wp_json_encode( $notes ) . '</script>';
+        } );
+    }
+} );""",
+})
+
+C.append({
+ "name": "Licensing and the GPL",
+ "lang": "php",
+ "body": "WordPress is GPL, and the plugin ecosystem inherits that: a plugin distributed publicly is generally expected to be GPL compatible, because it is a derivative work of WordPress. In practice that means the PHP code you ship must be GPL or a compatible licence, and the parts that are not PHP, such as JavaScript bundles and images, can carry their own compatible terms. The commercial model that grew around this is not a licence on the code but a licence on updates and support: the plugin code is GPL, and the customer pays for access to updates, a support desk and sometimes hosted services. That distinction is the whole business model and it is worth stating plainly in the readme, because a customer who expects proprietary code and finds GPL code feels misled even when the terms are legal. Bundled third party libraries have their own licences, and a GPL incompatible one, such as a proprietary SDK, cannot be shipped inside the plugin; it can be called over the network as a service instead. Declare the licence and the licence URI in the plugin header, ship a copy of the licence, and keep the readme consistent with it. The mistake people make is writing a licence that forbids redistribution of GPL code, which is not enforceable and damages trust more than it protects revenue.",
+ "code": """<?php
+/**
+ * Plugin Name: Catalog Notes
+ * Plugin URI:  https://example.com/catalog-notes
+ * Description: Adds internal notes to catalog entries.
+ * Version:     1.6.0
+ * Requires at least: 6.4
+ * Requires PHP: 8.1
+ * Author:      Acme
+ * License:     GPL-2.0-or-later
+ * License URI: https://www.gnu.org/licenses/gpl-2.0.html
+ * Text Domain: catalog-notes
+ */
+
+// the code is GPL; the commercial part is updates and support, and the readme says so
+function catalog_notes_license_notice() {
+    $screen = get_current_screen();
+    if ( ! $screen || 'plugins' !== $screen->id ) {
+        return;
+    }
+    printf(
+        '<div class="notice notice-info"><p>%s</p></div>',
+        esc_html__(
+            'Catalog Notes is free software under the GPL. Your subscription pays for updates and support, not for the code.',
+            'catalog-notes'
+        )
+    );
+}
+add_action( 'admin_notices', 'catalog_notes_license_notice' );
+
+// bundled libraries keep their own licence, and an incompatible one cannot ship
+$bundled = array(
+    'vendor/acme/sdk'      => 'MIT',
+    'vendor/acme/pdf'      => 'Apache-2.0',
+);
+foreach ( $bundled as $package => $license ) {
+    if ( ! in_array( $license, array( 'MIT', 'Apache-2.0', 'GPL-2.0-or-later' ), true ) ) {
+        error_log( sprintf( 'Catalog Notes: %s is not GPL compatible and must not ship', $package ) );
+    }
+}""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Echoing inside a shortcode",
+  "wrong": "The shortcode callback echoes its markup and returns nothing, so it works in a post body and breaks inside a REST response, a feed or a block template.",
+  "right": "Build the string, escape each part, and return it, so the shortcode is a value wherever it is expanded.",
+  "why": "A shortcode is substituted into content, not executed in place. Anything it echoes ends up before or after the content rather than inside it, and the failure depends on the context it is rendered in.",
+ },
+ {
+  "title": "A query per item in a loop",
+  "wrong": "The plugin calls get_post_meta or a wp_query inside a loop over fifty posts, adding fifty queries to a page that already had a dozen.",
+  "right": "Collect the ids, run one query with an IN clause, index the results by id, and read from the array inside the loop.",
+  "why": "WordPress will not batch for you. The query count is the metric, and it is visible with Query Monitor before anyone complains about the page.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "Why can you not remove an anonymous hook callback?",
+  "a": "remove_action and remove_filter identify a callback by identity plus priority. An anonymous function has no name you can reference, and a new closure is a different value, so there is nothing to pass to the remove call. Register a named function or a method array and share the priority constant between the add and the remove."},
+ {"q": "What is the difference between a shortcode and a block?",
+  "a": "A shortcode is a PHP callback that returns a string and is parsed out of post content at render time. A block is a registered editor type with a client side definition and an optional PHP render callback, which is the current way to build editor content. Both need the same escaping, and a block should not depend on a shortcode."},
+ {"q": "What breaks when a single site plugin is network activated?",
+  "a": "The activation hook runs once for the network rather than per site, so per site tables only exist on the main site. Table prefixes are per site, so hard coded prefixes read the wrong table, and capabilities are per site so a network admin is not automatically a site admin. New sites need the setup on wp_initialize_site, and uninstall has to decide what to clean across every site."},
+ {"q": "How do you test a plugin properly?",
+  "a": "Unit tests for the pure logic with WordPress stubbed, integration tests against the official WordPress test suite so hooks and queries run for real, a smoke test on a default install with a popular plugin, PHPCS with the WordPress standards, and an upgrade test from the previous version with existing data, because activation hooks do not run on update."},
+ {"q": "What does the GPL mean for a commercial plugin?",
+  "a": "The distributed PHP code has to be GPL compatible, so the commercial model is a subscription for updates and support rather than a proprietary licence on the code. Bundled libraries must be licence compatible too, which is why a proprietary SDK is called as a service instead of shipped. Say it plainly in the readme, because a customer who expects closed code and finds GPL code feels misled."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "fundamentals", "practical", "practical", "fundamentals"])
