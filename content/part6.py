@@ -96,3 +96,13 @@ s("neural-networks-and-backpropagation",
   "Gradients accumulate, softmax belongs inside the loss, and a network that cannot overfit ten examples has a pipeline bug rather than an architecture problem.",
   "A two-layer network written in numpy with a hand-derived backward pass, gradient-checked against autograd.",
   "The failures are forgetting zero_grad, softmax before cross-entropy, judging by training loss, and tuning architecture before checking the data pipeline.")
+
+s("pytorch",
+  "Tensors and their shape, dtype and device, autograd and the graph, nn.Module and state_dict, Dataset and DataLoader, the training loop, eval() and no_grad, checkpointing, transfer learning, and profiling a step.",
+  "PyTorch is where the model stops being a diagram. Every production training run is a loop someone wrote, and the twenty lines of that loop decide whether the run is reproducible, resumable and fast.",
+  [("PyTorch, Learn the Basics", "https://pytorch.org/tutorials/beginner/basics/intro.html"),
+   ("PyTorch, autograd mechanics", "https://pytorch.org/docs/stable/notes/autograd.html"),
+   ("PyTorch, performance tuning guide", "https://pytorch.org/tutorials/recipes/recipes/tuning_guide.html")],
+  "Tensors track their own gradients and you write the loop yourself, so every step is inspectable. The framework is small; the discipline of the loop, the checkpoint and the inference mode is the skill.",
+  "A training harness with validation, best-checkpoint saving, early stopping and resume, plus a fine-tune of a pretrained backbone that has to beat a frozen baseline in measured numbers.",
+  "The failures are inference without eval() and no_grad, saving the whole model instead of the state_dict, keeping loss tensors that hold the graph, and tuning the model while the dataloader is the bottleneck.")
