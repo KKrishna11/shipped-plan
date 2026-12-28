@@ -201,6 +201,7 @@ function viewHome(data) {
       coverageLine(data.counts) +
       '<div class="hero-actions"><a class="btn" href="#/contents">See every skill</a>' +
         '<a class="btn ghost" href="#/tracks">Browse by track</a>' +
+        '<a class="btn ghost" href="#/interview">Interview bank</a>' +
         '<a class="btn ghost" href="#/portfolio">Your portfolio</a></div>' +
     "</section>" +
     resumeStrip() +
@@ -301,7 +302,7 @@ function viewContents(data) {
     '<p class="lede">Same order as your sheet, so you can open them side by side and check every column lines up.</p>' +
     '<p class="track-link"><a href="#/tracks">Or browse the nine tracks &rsaquo;</a></p>' +
     coverageLine(data.counts) +
-    '<p class="interview-line"><span class="itag">' + readCount() + ' of ' + data.counts.distinct + ' pages read</span>' +
+    '<p class="interview-line"><span class="itag">' + readCount() + ' of ' + data.counts.distinct + ' pages read</span> ' +
     "Tick a page as read on its own page and it shows here.</p>" +
     '<p class="interview-line"><span class="itag">' + interviewCount + ' carry interview questions</span>' +
     "Start with those if a placement season is close.</p>" +
@@ -724,6 +725,101 @@ function viewDeep(slug) {
 
 
 
+
+/* ---------- interview bank: every tagged question on the site ---------- */
+var IB_KIND_LABEL = { fundamentals: "fundamentals", practical: "practical", debugging: "debugging", "system design": "system design" };
+
+function interviewBankData() {
+  var out = [];
+  var kinds = {};
+  var deep = window.DEEP || {};
+  Object.keys(deep).forEach(function (slug) {
+    var p = deep[slug];
+    if (!p || !p.interview || !p.interview.length) return;
+    out.push({ slug: slug, title: p.title || slug, qs: p.interview });
+    p.interview.forEach(function (q) {
+      var k = q.kind || "fundamentals";
+      kinds[k] = (kinds[k] || 0) + 1;
+    });
+  });
+  out.sort(function (a, b) { return a.title.localeCompare(b.title); });
+  return { skills: out, kinds: kinds };
+}
+
+function viewInterview() {
+  var data = interviewBankData();
+  var total = data.skills.reduce(function (n, s) { return n + s.qs.length; }, 0);
+  var state = { kind: "all", q: "" };
+
+  var chipHtml = '<button type="button" class="chip on" data-k="all">All ' + total + "</button>" +
+    Object.keys(data.kinds).sort().map(function (k) {
+      return '<button type="button" class="chip" data-k="' + esc(k) + '">' + esc(IB_KIND_LABEL[k] || k) + " " + data.kinds[k] + "</button>";
+    }).join("");
+
+  var body = data.skills.map(function (s) {
+    var items = s.qs.map(function (q, i) {
+      var kind = q.kind || "fundamentals";
+      return '<li class="ib-q" data-kind="' + esc(kind) + '">' +
+        '<button class="ib-toggle" type="button">' +
+          '<span class="ib-text">' + esc(q.q) + "</span>" +
+          '<span class="ib-kind">' + esc(IB_KIND_LABEL[kind] || kind) + "</span>" +
+        "</button>" +
+        '<div class="ib-a" hidden><p>' + esc(q.a) + "</p>" +
+        '<a class="ib-link" href="#/skill/' + s.slug + '|interview">Open on the page &rsaquo;</a></div></li>';
+    }).join("");
+    return '<section class="ib-skill" data-title="' + esc(s.title.toLowerCase()) + '">' +
+      '<h2 class="ib-skill-title"><a href="#/skill/' + s.slug + '">' + esc(s.title) + "</a>" +
+      '<span class="ib-count">' + s.qs.length + "</span></h2>" +
+      '<ul class="ib-list">' + items + "</ul></section>";
+  }).join("");
+
+  main.innerHTML = '<div class="crumbs"><a href="#/">The path</a><span class="sep">/</span><span>Interview bank</span></div>' +
+    '<h1 class="plan-title">Every interview question on the site</h1>' +
+    '<p class="lede">' + total.toLocaleString() + " questions from across the site, each tagged by the kind of answer it wants. Nothing here is a trick question: the answer on each one is the answer a working engineer would give.</p>" +
+    '<div class="finder"><input id="ib-q" class="finder-q" type="search" placeholder="Search the questions" aria-label="Search interview questions" autocomplete="off">' +
+    '<div class="finder-chips">' + chipHtml + '<span id="ib-shown" class="finder-count"></span></div></div>' +
+    '<div id="ib-body">' + body + "</div>";
+
+  function apply() {
+    var term = state.q.trim().toLowerCase();
+    var shown = 0;
+    [].forEach.call(document.querySelectorAll(".ib-skill"), function (sec) {
+      var visible = 0;
+      [].forEach.call(sec.querySelectorAll(".ib-q"), function (li) {
+        var kind = li.getAttribute("data-kind");
+        var text = li.querySelector(".ib-text").textContent.toLowerCase();
+        var hit = (state.kind === "all" || kind === state.kind) && (!term || text.indexOf(term) > -1);
+        li.hidden = !hit;
+        if (hit) visible++;
+      });
+      sec.hidden = visible === 0;
+      shown += visible;
+    });
+    document.getElementById("ib-shown").textContent = shown.toLocaleString() + " of " + total.toLocaleString() + " questions";
+  }
+
+  var q = document.getElementById("ib-q");
+  q.addEventListener("input", function () { state.q = q.value; apply(); });
+  [].forEach.call(document.querySelectorAll(".chip[data-k]"), function (b) {
+    b.addEventListener("click", function () {
+      state.kind = b.getAttribute("data-k");
+      [].forEach.call(document.querySelectorAll(".chip[data-k]"), function (x) { x.classList.toggle("on", x === b); });
+      apply();
+    });
+  });
+  main.addEventListener("click", function (e) {
+    var t = e.target.closest ? e.target.closest(".ib-toggle") : null;
+    if (!t) return;
+    var ans = t.parentNode.querySelector(".ib-a");
+    if (!ans) return;
+    ans.hidden = !ans.hidden;
+    t.classList.toggle("open", !ans.hidden);
+  });
+  apply();
+  document.title = "Interview bank — Shipped";
+  (function () { var tm = document.querySelector(".topbar-meta"); if (tm) tm.textContent = total.toLocaleString() + " questions"; })();
+}
+
 /* ---------- tracks: the sheet's columns, grouped into nine areas ---------- */
 var TRACKS = [
   { name: "Foundations", note: "The languages and libraries everything else is written in.",
@@ -1046,6 +1142,7 @@ function route() {
     if (seg[0] === "portfolio") return viewPortfolio(data);
     if (seg[0] === "search") return viewSearch(data, decodeURIComponent(seg[1] || ""));
     if (seg[0] === "tracks") return viewTracks(data);
+    if (seg[0] === "interview") return viewInterview();
     return viewHome(data);
   }
   getData().then(paint).catch(function () {
