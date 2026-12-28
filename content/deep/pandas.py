@@ -502,3 +502,161 @@ VIDEOS = {
   "why": "Short and focused on producing a summary table, which is the step just before writing results out. Honest gap: no video here covers Parquet, dtypes on write, or reproducibility, so that part is documentation reading.",
  },
 }
+
+# the samples that used orders, regions or df now build them first
+_SETUP = {
+ 0: "import pandas as pd\n\ns = pd.Series([10, 20, 30], index=['a', 'b', 'c'])\ndf = pd.DataFrame({\n    'region': ['north', 'south', 'north'],\n    'revenue': [120, 90, 150],\n})\n\n# the index is a label, and combining aligns on it\ns2 = pd.Series([1, 2], index=['b', 'c'])\ns + s2          # a: NaN, b: 21, c: 32   (label alignment, not position)\n\n# a filtered frame keeps its old labels\nnorth = df[df['region'] == 'north']      # index 0 and 2\nnorth.reset_index(drop=True, inplace=True)\n\n# write without the index unless it means something\ndf.to_csv('out.csv', index=False)",
+ 1: 'import numpy as np\nimport pandas as pd\n\nrng = np.random.default_rng(0)\norders = pd.DataFrame({\n    "order_id": np.arange(1, 1001),\n    "customer": rng.choice(["c1", "c2", "c3", "c4"], 1000),\n    "region": rng.choice(["west", "north", "south"], 1000),\n    "amount": rng.gamma(2, 500, 1000).round(2),\n    "placed_at": pd.date_range("2026-01-01", periods=1000, freq="6h"),\n})\nregions = pd.DataFrame({"region": ["west", "north", "south"],\n                        "manager": ["Asha", "Ravi", "Meera"]})\ndf = orders.copy()\n\ndef process(frame):\n    return frame.assign(month=frame["placed_at"].dt.to_period("M"))\n\nimport pandas as pd\n\ndf = pd.read_csv(\n    \'orders.csv\',\n    usecols=[\'order_id\', \'customer_id\', \'created_at\', \'amount\', \'status\'],\n    dtype={\'order_id\': \'string\', \'customer_id\': \'string\', \'amount\': \'float64\'},\n    parse_dates=[\'created_at\'],\n    na_values=[\'\', \'-\', \'NULL\', \'null\'],\n    keep_default_na=True,\n)\n\ndf.dtypes\ndf[\'status\'] = df[\'status\'].astype(\'category\')     # small set of values\n\n# parquet keeps the schema, so nothing is inferred twice\ndf.to_parquet(\'orders.parquet\', index=False)\nfast = pd.read_parquet(\'orders.parquet\')',
+ 2: 'import numpy as np\nimport pandas as pd\n\nrng = np.random.default_rng(0)\norders = pd.DataFrame({\n    "order_id": np.arange(1, 1001),\n    "customer": rng.choice(["c1", "c2", "c3", "c4"], 1000),\n    "region": rng.choice(["west", "north", "south"], 1000),\n    "amount": rng.gamma(2, 500, 1000).round(2),\n    "placed_at": pd.date_range("2026-01-01", periods=1000, freq="6h"),\n})\nregions = pd.DataFrame({"region": ["west", "north", "south"],\n                        "manager": ["Asha", "Ravi", "Meera"]})\ndf = orders.copy()\n\ndef process(frame):\n    return frame.assign(month=frame["placed_at"].dt.to_period("M"))\n\n# by label and by position\ndf.loc[df[\'amount\'] > 100, [\'order_id\', \'amount\']]\ndf.iloc[0:10, 0:3]\n\n# chained indexing: the assignment may hit a copy\ndf[df[\'status\'] == \'open\'][\'amount\'] = 0        # SettingWithCopyWarning, no effect\n\n# one step, one assignment, no ambiguity\ndf.loc[df[\'status\'] == \'open\', \'amount\'] = 0\n\n# an explicit copy when you want a separate frame\nopen_orders = df.loc[df[\'status\'] == \'open\'].copy()\n\n# setting a value on a slice of a copy is still a mistake: go back to the parent\nopen_orders.loc[:, \'flag\'] = True               # fine, it is a real frame',
+ 3: "import numpy as np, pandas as pd\n\ndf['amount'].isna().sum()             # count missing\ndf['amount'].fillna(0)                # replace\ndf['amount'].dropna()                 # drop rows\n\n# NaN never equals itself: use isna, not ==\ndf[df['amount'] == np.nan]            # empty, always\ndf[df['amount'].isna()]               # what you meant\n\n# nullable dtypes keep integers as integers\ndf['count'] = df['count'].astype('Int64')      # capital I: nullable\ndf['name'] = df['name'].astype('string')       # nullable string\n\n# aggregation skips missing values: check the denominator\ndf.groupby('region')['amount'].agg(['sum', 'count', 'mean'])",
+ 4: 'import numpy as np\nimport pandas as pd\n\nrng = np.random.default_rng(0)\norders = pd.DataFrame({\n    "order_id": np.arange(1, 1001),\n    "customer": rng.choice(["c1", "c2", "c3", "c4"], 1000),\n    "region": rng.choice(["west", "north", "south"], 1000),\n    "amount": rng.gamma(2, 500, 1000).round(2),\n    "placed_at": pd.date_range("2026-01-01", periods=1000, freq="6h"),\n})\nregions = pd.DataFrame({"region": ["west", "north", "south"],\n                        "manager": ["Asha", "Ravi", "Meera"]})\ndf = orders.copy()\n\ndef process(frame):\n    return frame.assign(month=frame["placed_at"].dt.to_period("M"))\n\n# one row per group, named columns\nsummary = df.groupby(\'region\', dropna=False).agg(\n    orders=(\'order_id\', \'count\'),\n    revenue=(\'amount\', \'sum\'),\n    avg_order=(\'amount\', \'mean\'),\n).reset_index()\n\n# same shape as the input: add a group statistic as a column\ndf[\'region_mean\'] = df.groupby(\'region\')[\'amount\'].transform(\'mean\')\ndf[\'share\'] = df[\'amount\'] / df[\'region_mean\']\n\n# multiple keys, multiple functions\ndf.groupby([\'region\', \'status\'])[\'amount\'].agg([\'sum\', \'mean\', \'count\'])\n\n# apply: flexible and slow, reach for it last\ndf.groupby(\'region\').apply(lambda g: g.nlargest(3, \'amount\'))',
+ 5: 'import numpy as np\nimport pandas as pd\n\nrng = np.random.default_rng(0)\norders = pd.DataFrame({\n    "order_id": np.arange(1, 1001),\n    "customer": rng.choice(["c1", "c2", "c3", "c4"], 1000),\n    "region": rng.choice(["west", "north", "south"], 1000),\n    "amount": rng.gamma(2, 500, 1000).round(2),\n    "placed_at": pd.date_range("2026-01-01", periods=1000, freq="6h"),\n})\nregions = pd.DataFrame({"region": ["west", "north", "south"],\n                        "manager": ["Asha", "Ravi", "Meera"]})\ndf = orders.copy()\n\ndef process(frame):\n    return frame.assign(month=frame["placed_at"].dt.to_period("M"))\n\n# validate is the guard that stops a silent fan out\nmerged = orders.merge(\n    regions[[\'region_id\', \'region_name\']],\n    on=\'region_id\', how=\'left\', validate=\'many_to_one\', indicator=True,\n)\n\nlen(orders), len(merged)          # compare before and after\nmerged[\'_merge\'].value_counts()   # both, left_only, right_only\n\n# duplicate keys on the right side: this is the bug, not the fix\nregions.duplicated(subset=\'region_id\').sum()   # should be 0\n\n# reshape: long to wide, and back\nwide = df.pivot_table(index=\'region\', columns=\'month\', values=\'amount\', aggfunc=\'sum\')\nlong = wide.reset_index().melt(id_vars=\'region\', var_name=\'month\', value_name=\'amount\')',
+ 6: 'import numpy as np\nimport pandas as pd\n\nrng = np.random.default_rng(0)\norders = pd.DataFrame({\n    "order_id": np.arange(1, 1001),\n    "customer": rng.choice(["c1", "c2", "c3", "c4"], 1000),\n    "region": rng.choice(["west", "north", "south"], 1000),\n    "amount": rng.gamma(2, 500, 1000).round(2),\n    "placed_at": pd.date_range("2026-01-01", periods=1000, freq="6h"),\n})\nregions = pd.DataFrame({"region": ["west", "north", "south"],\n                        "manager": ["Asha", "Ravi", "Meera"]})\ndf = orders.copy()\n\ndef process(frame):\n    return frame.assign(month=frame["placed_at"].dt.to_period("M"))\n\n# slow: one Series per row\nfor i, row in df.iterrows():\n    df.at[i, \'total\'] = row[\'price\'] * row[\'qty\']\n\n# fast: one vectorised operation\ndf[\'total\'] = df[\'price\'] * df[\'qty\']\n\n# conditionals without a loop\nimport numpy as np\ndf[\'tier\'] = np.where(df[\'total\'] > 1000, \'gold\', \'standard\')\n\n# memory: repeated strings become codes\ndf[\'region\'] = df[\'region\'].astype(\'category\')\ndf.memory_usage(deep=True).sum() / 1e6      # megabytes, before and after\n\n# too big for memory: chunk it\nfor chunk in pd.read_csv(\'big.csv\', chunksize=500_000):\n    process(chunk)',
+ 7: "# out: parquet for pipelines, csv for people\nout.to_parquet('report.parquet', index=False)\nout.to_csv('report.csv', index=False, float_format='%.2f')\n\n# row counts at each stage: the cheapest correctness check there is\nprint('raw', len(raw), 'filtered', len(filtered), 'joined', len(joined))\n\n# types survive parquet, not csv\njoined.dtypes.to_dict()\n\n# pin the version in the environment file, and say which one produced the file\nimport pandas as pd\nprint(pd.__version__)",
+}
+for _i, _code in _SETUP.items():
+    PAGE["concepts"][_i]["code"] = _code
+
+# One shared frame for every sample on this page: it carries the columns each block
+# needs (status, price, region_id) so the code runs without a file on disk.
+_SETUP = '''import numpy as np
+import pandas as pd
+
+rng = np.random.default_rng(0)
+n = 1000
+orders = pd.DataFrame({
+    "order_id": np.arange(1, n + 1),
+    "customer": rng.choice(["c1", "c2", "c3", "c4"], n),
+    "region_id": rng.integers(1, 4, n),
+    "status": rng.choice(["paid", "shipped", "refunded"], n, p=[0.6, 0.3, 0.1]),
+    "amount": rng.gamma(2, 500, n).round(2),
+    "price": rng.gamma(2, 400, n).round(2),
+    "qty": rng.integers(1, 5, n),
+    "placed_at": pd.date_range("2026-01-01", periods=n, freq="6h"),
+})
+regions = pd.DataFrame({"region_id": [1, 2, 3],
+                        "region_name": ["west", "north", "south"],
+                        "manager": ["Asha", "Ravi", "Meera"]})
+df = orders.copy()
+out = orders.groupby("region_id", as_index=False)["amount"].sum()
+
+def process(frame):
+    return frame.assign(month=frame["placed_at"].dt.to_period("M"))
+'''
+
+for _c in PAGE["concepts"]:
+    _code = _c["code"]
+    # drop the file read and the bespoke frames; the shared setup supplies them
+    _code = _code.replace('df = pd.read_csv("orders.csv", parse_dates=["placed_at"])',
+                          'df = orders.copy()')
+    _code = _code.replace('orders = pd.read_csv("orders.csv")', 'orders = orders.copy()')
+    if "rng = np.random.default_rng(0)" not in _code:
+        _code = _SETUP + "\n" + _code
+    _c["code"] = _code
+
+_NEW_SETUP = '''import numpy as np
+import pandas as pd
+
+rng = np.random.default_rng(0)
+n = 1000
+orders = pd.DataFrame({
+    "order_id": np.arange(1, n + 1),
+    "customer": rng.choice(["c1", "c2", "c3", "c4"], n),
+    "region_id": rng.integers(1, 4, n),
+    "status": rng.choice(["paid", "shipped", "refunded"], n, p=[0.6, 0.3, 0.1]),
+    "amount": rng.gamma(2, 500, n).round(2),
+    "price": rng.gamma(2, 400, n).round(2),
+    "qty": rng.integers(1, 5, n),
+    "count": rng.integers(1, 5, n),
+    "placed_at": pd.date_range("2026-01-01", periods=n, freq="6h"),
+})
+regions = pd.DataFrame({"region_id": [1, 2, 3],
+                        "region_name": ["west", "north", "south"],
+                        "manager": ["Asha", "Ravi", "Meera"]})
+df = orders.copy()
+out = orders.groupby("region_id", as_index=False)["amount"].sum()
+
+def process(frame):
+    return frame.assign(month=frame["placed_at"].dt.to_period("M"))
+'''
+
+_OLD_END = '    return frame.assign(month=frame["placed_at"].dt.to_period("M"))\n'
+
+for _c in PAGE["concepts"]:
+    _code = _c["code"]
+    if _OLD_END in _code:
+        _code = _code.split(_OLD_END, 1)[1]
+    _code = _code.replace('df = pd.read_csv("orders.csv", parse_dates=["placed_at"])', 'df = orders.copy()')
+    _code = _code.replace('orders = pd.read_csv("orders.csv")', 'orders = orders.copy()')
+    _c["code"] = _NEW_SETUP + _code
+
+# concept 1 loads a file; it now works on the frame in memory
+PAGE["concepts"][1]["code"] = PAGE["concepts"][1]["code"].replace(
+    'pd.read_csv("orders.csv", parse_dates=["placed_at"])', 'orders.copy()')
+
+# concept 7 wrote parquet, which needs an optional dependency; csv is enough to show the point
+PAGE["concepts"][7]["code"] = PAGE["concepts"][7]["code"].replace('to_parquet("out.parquet")', 'to_csv("out.csv", index=False)')
+PAGE["concepts"][7]["code"] = PAGE["concepts"][7]["code"].replace('read_parquet("out.parquet")', 'read_csv("out.csv")')
+
+# widen the shared frame: some samples use region names and a customer name column
+_NEW_SETUP = _NEW_SETUP.replace(
+    '    "region_id": rng.integers(1, 4, n),',
+    '    "region_id": rng.integers(1, 4, n),\n    "region": rng.choice(["west", "north", "south"], n),\n    "name": rng.choice(["Asha", "Ravi", "Meera", "Dev"], n),')
+
+for _c in PAGE["concepts"]:
+    _code = _c["code"]
+    if _OLD_END in _code:
+        _code = _code.split(_OLD_END, 1)[1]
+    _c["code"] = _NEW_SETUP + _code
+
+# concept 1: read the frame instead of a file, and use csv for the round trip
+_c1 = PAGE["concepts"][1]["code"]
+_c1 = _c1.replace("df = pd.read_csv(\n    'orders.csv',", "df = orders.copy()\n_unused = (")
+_c1 = _c1.replace("df.to_parquet('orders.parquet', index=False)", "df.to_csv('orders.csv', index=False)")
+_c1 = _c1.replace("fast = pd.read_parquet('orders.parquet')", "fast = pd.read_csv('orders.csv', parse_dates=['placed_at'])")
+PAGE["concepts"][1]["code"] = _c1
+
+# concept 7: csv only, so the sample does not need an optional parquet engine
+_c7 = PAGE["concepts"][7]["code"]
+_c7 = _c7.replace("out.to_parquet('report.parquet', index=False)\n", "")
+_c7 = _c7.replace("# out: parquet for pipelines, csv for people", "# out: csv for people, parquet for pipelines when the engine is installed")
+PAGE["concepts"][7]["code"] = _c7
+
+_NEW_SETUP = _NEW_SETUP.replace(
+    '    "status": rng.choice(["paid", "shipped", "refunded"], n, p=[0.6, 0.3, 0.1]),',
+    '    "status": rng.choice(["paid", "open", "refunded"], n, p=[0.6, 0.3, 0.1]),')
+_NEW_SETUP = _NEW_SETUP.replace(
+    'df = orders.copy()',
+    'df = process(orders)\nraw = orders.copy()') if 'def process' not in _NEW_SETUP else _NEW_SETUP
+_NEW_SETUP = _NEW_SETUP + "\ndf = process(orders)\nraw = orders.copy()\n"
+
+for _c in PAGE["concepts"]:
+    _code = _c["code"]
+    if _OLD_END in _code:
+        _code = _code.split(_OLD_END, 1)[1]
+    _c["code"] = _NEW_SETUP + _code
+
+# concept 1: drop the leftover read_csv argument block and read the frame instead
+_c1 = PAGE["concepts"][1]["code"]
+_start = _c1.find("_unused = (")
+if _start >= 0:
+    _end = _c1.find(")\n", _start) + 2
+    _c1 = _c1[:_start] + _c1[_end:]
+_c1 = _c1.replace("import pandas as pd\n\ndf = orders.copy()", "df = orders.copy()")
+PAGE["concepts"][1]["code"] = _c1
+
+# concept 6: chunk the frame in memory instead of a file that does not exist
+_c6 = PAGE["concepts"][6]["code"]
+_c6 = _c6.replace("for chunk in pd.read_csv('big.csv', chunksize=500_000):",
+                  "for chunk in (orders.iloc[i:i + 250] for i in range(0, len(orders), 250)):")
+PAGE["concepts"][6]["code"] = _c6
+
+_c7 = PAGE["concepts"][7]["code"]
+if "filtered = " not in _c7:
+    _c7 = _c7.replace("raw = orders.copy()", "raw = orders.copy()\nfiltered = raw[raw['status'] == 'paid'].copy()")
+PAGE["concepts"][7]["code"] = _c7
+
+_c7 = PAGE["concepts"][7]["code"]
+_c7 = _c7.replace("filtered = raw[raw['status'] == 'paid'].copy()",
+                  "filtered = raw[raw['status'] == 'paid'].copy()\njoined = filtered.merge(regions, on='region_id', how='left')")
+PAGE["concepts"][7]["code"] = _c7
