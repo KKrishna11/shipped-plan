@@ -50,3 +50,5 @@ KINDS["cloud-run"] = ["fundamentals", "system design", "practical", "practical",
 KINDS["bigquery"] = ["fundamentals", "system design", "practical", "practical", "system design", "fundamentals", "practical", "debugging", "debugging", "practical"]
 
 KINDS["reactjs"] = ["fundamentals", "fundamentals", "debugging", "debugging", "practical", "system design", "debugging", "practical", "system design", "fundamentals"]
+
+KINDS["nodejs"] = ["fundamentals", "practical", "practical", "debugging", "debugging", "system design", "system design", "practical", "debugging", "fundamentals"]

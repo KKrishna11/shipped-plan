@@ -864,3 +864,40 @@ DIAGRAMS["reactjs"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["nodejs"] = {"concept": {
+  "One thread, one event loop, and what blocks it": {
+    "svg": chain([
+      {"t": "Request arrives", "s": "one callback on the loop", "f": "fails here: a synchronous body parse of a 50MB JSON payload, so the loop stalls before your code even runs"},
+      {"t": "Your handler runs", "s": "JavaScript on the single thread", "f": "fails here: CPU work inline, so every other request waits for the whole computation"},
+      {"t": "I/O is handed off", "s": "libuv and the OS do the waiting", "f": "fails here: an outbound call with no timeout, holding a socket until the process runs out"},
+      {"t": "Callback queued", "s": "the result comes back later", "f": "fails here: a floating promise, so the failure never reaches the response"},
+      {"t": "Loop continues", "s": "next callback, same thread", "f": "fails here: an unhandled rejection that kills the process with no useful log"},
+    ]),
+    "caption": "One trip round the loop, and the five ways it stalls.",
+    "steps": steps(
+      ("Request arrives", "enters the loop as a callback", "a request object", "a large body parsed synchronously stalls everything before your handler: cap the body size and stream large uploads"),
+      ("Your handler runs", "is the only JavaScript running", "a response or a promise", "CPU work inline blocks all other requests: move it to a worker thread with bounded concurrency"),
+      ("I/O is handed off", "waits outside the loop", "a callback when it finishes", "no timeout means a hung dependency holds sockets until file descriptors run out: always pass a timeout signal"),
+      ("Callback queued", "returns to the loop", "a continuation", "a floating promise rejects into nowhere and the response says ok: await it and catch"),
+      ("Loop continues", "serves the next callback", "the next request", "an unhandled rejection terminating the process is correct, but only if it is logged with a request id first"),
+    ),
+  },
+  "Streams and buffers: the upload that kills the process": {
+    "svg": chain([
+      {"t": "Client starts upload", "s": "bytes arrive in chunks", "f": "fails here: express.json() with a 50MB limit, so the whole body is buffered before anything else"},
+      {"t": "Chunks are piped", "s": "memory stays constant", "f": "fails here: collecting chunks into an array and concatenating at the end, which is a buffer with extra steps"},
+      {"t": "Size is enforced", "s": "a byte counter with a cap", "f": "fails here: no cap, so one client can fill the disk or the memory"},
+      {"t": "Written to storage", "s": "disk or object storage stream", "f": "fails here: reading the temp file back into memory to upload it"},
+      {"t": "Cleanup", "s": "temp file removed on success and failure", "f": "fails here: cleanup only on success, so failed uploads accumulate on disk"},
+    ]),
+    "caption": "An upload, and the five places it costs memory or disk.",
+    "steps": steps(
+      ("Client starts upload", "sends the body", "a readable stream", "parsing uploads as JSON buffers the whole body: use a raw stream for uploads and a small JSON limit everywhere else"),
+      ("Chunks are piped", "move bytes without holding them", "constant memory per request", "collecting chunks into an array is a buffer with extra steps: pipe to a destination instead"),
+      ("Size is enforced", "bounds what one client can do", "a rejected request above the cap", "no cap means one client can fill the disk: count bytes as they arrive and destroy the request"),
+      ("Written to storage", "persists the bytes", "a file or an object key", "reading the file back to upload it doubles the cost: pipe disk to storage"),
+      ("Cleanup", "removes the temporary artefact", "no leftover files", "cleanup only on the success path leaves failed uploads on disk until the volume fills"),
+    ),
+  },
+}}
