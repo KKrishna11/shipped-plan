@@ -332,6 +332,215 @@ class UT7 {
 }""",
       'lang': 'java',
     },
+  {"name": "Parameterised tests: one rule, many cases",
+   "body": r"""A rule with boundaries turns into five tests that differ in one number, and the five copies drift: someone fixes the expectation in three of them. A parameterised test keeps one body and a table of cases, so every case runs the same assertion and the report names which row failed. The discipline is in the table. Name each case so the failure reads as a sentence, keep the columns to inputs and the expected value, and put the boundary rows next to each other so a reader can see the edges without scrolling. When a case needs a different arrangement, it is not a parameter, it is a second test, and merging it into the table hides the difference that made it worth testing.""",
+   "code": r'''import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class TermDiscountTest {
+
+    private final TermDiscount discount = new TermDiscount();
+
+    @ParameterizedTest(name = "{0} months at {1}% base -> {2}%")
+    @CsvSource({
+        "0,   0,  0",
+        "11, 10, 10",
+        "12, 10, 15",
+        "24, 10, 20",
+    })
+    void appliesTheDiscountForTheTerm(int months, int basePercent, int expectedPercent) {
+        assertThat(discount.rateFor(months, basePercent)).isEqualTo(expectedPercent);
+    }
+}''',
+   "lang": "java"},
+  {"name": "Property-based testing: the cases you would not think to write",
+   "body": r"""An example test says this input gives this output. A property test says something that must hold for every input, and lets the framework generate the inputs and shrink a failure to the smallest case that breaks it. That is how you find the empty string, the negative amount, the date in February and the unicode name that your table of six examples never contained. Properties that pay: an invariant (the total is never negative), a round trip (encode then decode gives the original), and an oracle (the fast path agrees with the slow reference). You still keep the example tests, because they document the business rules. The property tests are the net underneath them.""",
+   "code": r'''import net.jqwik.api.ForAll;
+import net.jqwik.api.Property;
+import net.jqwik.api.constraints.IntRange;
+import static org.assertj.core.api.Assertions.assertThat;
+
+class InvoiceTotalProperties {
+
+    private final Invoice invoice = new Invoice();
+
+    @Property
+    void totalIsNeverNegative(
+            @ForAll @IntRange(min = 0, max = 1_000_000) int paise,
+            @ForAll @IntRange(min = 0, max = 100) int discountPercent) {
+        assertThat(invoice.total(paise, discountPercent)).isGreaterThanOrEqualTo(0);
+    }
+
+    @Property
+    void aDiscountNeverIncreasesTheTotal(
+            @ForAll @IntRange(min = 0, max = 1_000_000) int paise,
+            @ForAll @IntRange(min = 0, max = 100) int discountPercent) {
+        assertThat(invoice.total(paise, discountPercent)).isLessThanOrEqualTo(paise);
+    }
+}''',
+   "lang": "java"},
+  {"name": "State or interaction: what the assertion should look at",
+   "body": r"""A test can check what changed or what was called. Checking the outcome is the default, because it survives a refactor: if the refund moved the ledger, the test does not care whether the code used two calls or one. Checking the interaction is right when the call itself is the contract, which means a payment capture, an email sent, a message published, or a call that must happen exactly once. The mistake is verifying every collaborator on every test, which turns the test into a transcript of the current implementation and breaks on the next tidy-up. A useful rule: verify interactions at the boundary you cannot observe afterwards, and assert state everywhere else.""",
+   "code": r'''import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+class RefundTest {
+
+    @Test
+    void theRefundMovesTheBalance() {                    // state: the outcome is the contract
+        InMemoryLedger ledger = new InMemoryLedger();
+        new Refunds(ledger).refund("ord_1", 2500);
+
+        assertThat(ledger.balance("ord_1")).isEqualTo(-2500);
+        assertThat(ledger.entries()).hasSize(1);
+    }
+
+    @Test
+    void theGatewayIsCapturedOnceWithTheAmount() {      // interaction: the call is the contract
+        PaymentGateway gateway = Mockito.mock(PaymentGateway.class);
+        when(gateway.capture("ord_1", 2500)).thenReturn(true);
+
+        new Refunds(new InMemoryLedger(), gateway).refund("ord_1", 2500);
+
+        verify(gateway, Mockito.times(1)).capture("ord_1", 2500);
+    }
+}''',
+   "lang": "java"},
+  {"name": "Testing code that finishes on another thread",
+   "body": r"""Asynchronous code breaks the two habits a normal test relies on: the assertion runs before the work finishes, and the failure arrives as a timeout rather than a message. The fixes are specific. Await the thing you can await, so the test blocks on a result rather than sleeping. When there is no future to await, poll with a deadline and a short interval, and fail with the state you found rather than a bare timeout. Never use a fixed sleep, because it is both slower and less reliable than the poll. And make the concurrency deterministic where you can: inject the executor so the test can run it on the calling thread, which turns a race into an ordinary call.""",
+   "code": r'''import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Test;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+
+class JobRunnerTest {
+
+    @Test
+    void theJobFinishesAndReportsItsResult() throws Exception {
+        CompletableFuture<Result> future = new JobRunner().start("job_1");
+
+        Result result = future.get(2, TimeUnit.SECONDS);   // await, never sleep
+
+        assertThat(result.status()).isEqualTo("done");
+    }
+
+    @Test
+    void theJobIsIndexedWithinTheBudget() {
+        JobRunner runner = new JobRunner();
+        runner.start("job_2");
+
+        await().atMost(Duration.ofSeconds(5))
+               .pollInterval(Duration.ofMillis(50))
+               .untilAsserted(() -> assertThat(runner.isIndexed("job_2")).isTrue());
+    }
+}''',
+   "lang": "java"},
+  {"name": "Database tests: a real engine, a transaction, and the same migrations",
+   "body": r"""A repository tested against an in-memory fake proves that the fake works. The test that earns its keep runs the real engine, applies the same migrations the deploy applies, and asserts on what the code can read back. Testcontainers gives you a throwaway instance per test run, so the engine version is pinned in code and nobody needs a local database. Two habits keep it fast and honest: wrap each test in a transaction that rolls back, so tests do not depend on order, and seed through the repository rather than with raw inserts, so the fixture cannot encode a state the code can never produce. The failure you are looking for is a schema drift or a constraint the fake never enforced.""",
+   "code": r'''import java.sql.Connection;
+import java.sql.DriverManager;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import static org.assertj.core.api.Assertions.assertThat;
+
+@Testcontainers
+class OrderRepositoryTest {
+
+    @Container
+    static final PostgreSQLContainer<?> DB = new PostgreSQLContainer<>("postgres:16-alpine");
+
+    @Test
+    void savesAndReadsBackAnOrder() throws Exception {
+        try (Connection conn = DriverManager.getConnection(
+                DB.getJdbcUrl(), DB.getUsername(), DB.getPassword())) {
+            Migrations.apply(conn);                  // the same SQL the deploy runs
+            OrderRepository repo = new OrderRepository(conn);
+
+            repo.save(new Order("ord_1", 2500));
+
+            assertThat(repo.find("ord_1")).isPresent()
+                    .get().extracting(Order::totalPaise).isEqualTo(2500);
+        }
+    }
+}''',
+   "lang": "java"},
+  {"name": "Stubbing HTTP without drift",
+   "body": r"""A stubbed response is a copy of an API, and copies drift. The stub says the field is called amount, the API renames it, the test stays green and production breaks, which is the worst kind of green. Three habits reduce the drift. Put the stubbed body in a file that a schema check validates, so a missing required field fails the build. Keep one contract test against the real sandbox that runs on a schedule rather than on every commit, so the copy is compared to the original somewhere. And assert on the parsed result rather than the raw JSON, so the test states what the client needs instead of freezing the wire format.""",
+   "code": r'''import com.github.tomakehurst.wiremock.WireMockServer;
+import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
+import static com.github.tomakehurst.wiremock.client.WireMock.get;
+import static com.github.tomakehurst.wiremock.client.WireMock.urlEqualTo;
+import static org.assertj.core.api.Assertions.assertThat;
+import org.junit.jupiter.api.Test;
+
+class RatesClientTest {
+
+    @Test
+    void readsTheRateFromTheResponseBody() {
+        WireMockServer server = new WireMockServer(0);
+        server.start();
+        try {
+            server.stubFor(get(urlEqualTo("/rates/USD")).willReturn(aResponse()
+                    .withHeader("Content-Type", "application/json")
+                    .withBody("{\"base\":\"USD\",\"inr\":83.12}")));
+
+            RatesClient client = new RatesClient("http://localhost:" + server.port());
+
+            assertThat(client.rate("USD").inr()).isEqualTo(83.12);
+        } finally {
+            server.stop();
+        }
+    }
+}''',
+   "lang": "java"},
+  {"name": "Characterisation tests: making legacy code safe to change",
+   "body": r"""Legacy code has no tests and no obvious seam, so the first change is a guess. The way in is a characterisation test: you do not decide what the code should do, you record what it does now, and the test fails if your refactor changes it. Run the class against a realistic fixture, capture the output, and commit the captured output as the expectation. Then refactor, and read the diff when a capture changes, because a change is either a bug you introduced or a behaviour you meant to alter. The capture is not a specification and should not be treated as one; it is a safety net that lets you move, and the tests you write afterwards are the specification.""",
+   "code": r'''import java.time.Month;
+import org.junit.jupiter.api.Test;
+import org.approvaltests.Approvals;
+
+class LegacyStatementTest {
+
+    @Test
+    void theStatementForATypicalMonth() {
+        LegacyStatement statement = new LegacyStatement(InMemoryAccounts.standardFixture());
+
+        String rendered = statement.render("acc_1", Month.of(2026, 11));
+
+        // the first run writes the received file; every later run compares against it
+        Approvals.verify(rendered);
+    }
+}''',
+   "lang": "java"},
+  {"name": "Suite speed: the local loop, the slow set and the shards",
+   "body": r"""A suite that takes twenty-five minutes stops being run, and a test nobody runs is documentation with a cost. The work is to separate the fast path from the slow set rather than to make every test fast: tag the tests that need a container, a browser or a network, exclude them from the local loop, and run them in CI on every push. Then parallelise, which only works if the tests are isolated, so unique database names, unique ports and no shared files. If CI is still slow, shard by test class across runners and keep the report merged, because a suite that fails in a shard is still one build.""",
+   "code": r'''import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class ReportGenerationTest {
+
+    @Test
+    @Tag("slow")                     // excluded from the local loop, included in CI
+    void generatesAYearOfStatements() {
+        Report report = new ReportGenerator().forYear(2026);
+
+        assertTrue(report.pages() > 0);
+    }
+}
+
+// and in the build, the fast path excludes the tag while CI includes it:
+// tasks.test { useJUnitPlatform { excludeTags("slow") } }
+// tasks.register<Test>("integrationTest") { useJUnitPlatform { includeTags("slow") } }''',
+   "lang": "java"},
   ],
   'worked': [
     {
@@ -512,6 +721,22 @@ class UT7 {
       'q': 'When is a test double harmful?',
       'a': 'It is harmful when it replaces behavior the test needs confidence in, mirrors implementation details, or makes the test pass despite an incompatible real collaborator. Double only what should be controlled, and cover the real boundary elsewhere. A flaky test is worse than a missing one, because it trains the team to rerun rather than to read, and that habit spreads to failures that are real.',
     },
+  {"q": "You have the same rule to check at eight boundaries. How do you write that?",
+   "a": r"""As one parameterised test with a table of cases, so every row runs the same assertion and the failure names the row that broke. The table holds the inputs and the expected value, the boundary rows sit next to each other, and each case has a readable name. If a case needs a different arrangement it becomes its own test, because folding it into the table hides the difference that made it worth writing."""},
+  {"q": "What does a property test give you that example tests do not?",
+   "a": r"""Coverage of inputs I would not think to write, plus shrinking: it reports the smallest input that breaks the property, which is usually the explanation. I use it for invariants (a total is never negative), round trips (encode then decode) and oracles (the fast path agrees with a slow reference). It does not replace example tests, which are how the business rules are documented."""},
+  {"q": "When is it right to assert that a collaborator was called?",
+   "a": r"""When the call is the observable contract and there is nothing else to look at afterwards: a payment capture, an email sent, a message published, or a call that must happen exactly once. Everywhere else I assert on state, because verifying every collaborator turns the test into a transcript of the current implementation and breaks on the next refactor that changes nothing."""},
+  {"q": "How do you test code that finishes on another thread?",
+   "a": r"""Await something real: the future, the latch, the queue. Where there is nothing to await, poll with a deadline and a short interval so a failure reports the state it found instead of a bare timeout. Never sleep, because it is slower and less reliable than the poll. Where the design allows it, inject the executor and run it on the calling thread in tests, which removes the race rather than hiding it."""},
+  {"q": "How do you test a repository against a real database in CI?",
+   "a": r"""A container per test run with the engine version pinned in code, the same migrations the deploy applies, and a transaction that rolls back so tests do not depend on order. Seed through the repository, not with raw inserts, so the fixture cannot encode a state the code cannot produce. That is what catches schema drift and the constraint an in-memory fake never enforced."""},
+  {"q": "How do you stop a stubbed HTTP response from drifting away from the real API?",
+   "a": r"""Three things: keep the stubbed body in a file that a schema check validates, so a missing field fails the build; keep one contract test against the real sandbox on a schedule, so the copy is compared to the original somewhere; and assert on the parsed result rather than the raw JSON, so the test states what the client needs rather than freezing the wire format."""},
+  {"q": "A legacy class has no tests and you have to change it. Where do you start?",
+   "a": r"""A characterisation test: record what the code does now against a realistic fixture, commit the captured output, and treat a change in the capture as either a bug I introduced or a behaviour I meant to alter. It is a net rather than a specification, so I do not try to make it pretty. Once the change is in and the capture is explained, the tests I add after that are the specification."""},
+  {"q": "Your test suite takes twenty-five minutes and people have stopped running it. What do you do?",
+   "a": r"""Separate the fast path from the slow set by tag: containers, browsers and network calls leave the local loop and run in CI on every push. Then parallelise, which needs isolation first: unique databases, unique ports, no shared files. If CI is still slow, shard by test class across runners and merge the report. The measure is the time from push to a trustworthy red or green."""},
   ],
   'practice': [
     {
@@ -740,18 +965,7 @@ PROJECTS = [
   },
 ]
 
-INTERVIEW_KINDS = [
-  'fundamentals',
-  'fundamentals',
-  'practical',
-  'debugging',
-  'system design',
-  'practical',
-  'reliability',
-  'practical',
-  'debugging',
-  'system design',
-]
+INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'practical', 'debugging', 'system design', 'practical', 'reliability', 'practical', 'debugging', 'system design', 'practical', 'fundamentals', 'system design', 'debugging', 'practical', 'practical', 'practical', 'practical']
 
 DIAGRAMS = {
   "concept": {
