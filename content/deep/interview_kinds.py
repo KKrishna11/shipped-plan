@@ -29,3 +29,6 @@ KINDS["multimodal-llms"] = ["fundamentals", "system design", "system design", "d
 
 KINDS["model-selection-and-inference-optimization"] = ["system design", "system design", "fundamentals", "system design", "debugging",
                                                            "debugging", "system design", "system design", "fundamentals", "debugging"]
+
+KINDS["supervised-and-unsupervised-learning"] = ["fundamentals", "fundamentals", "debugging", "fundamentals", "system design",
+                                                     "debugging", "fundamentals", "fundamentals", "debugging", "system design"]
