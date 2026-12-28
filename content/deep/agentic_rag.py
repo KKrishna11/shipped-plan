@@ -33,88 +33,187 @@ PAGE = {
    'lang': 'py'},
   {'name': 'Planning: decompose before you retrieve',
    'body': 'A plan is a list of steps with the information each step needs. For a multi-hop question the plan is what stops the agent from searching the whole question as one string and getting a passage about the topic. The useful discipline is to write the plan as sub-questions, each of which could be answered by one retrieval or one query, and to mark which step depends on the output of another. That dependency is the whole point: the second search cannot be written until the first returns, which is exactly why a single-shot pipeline fails. Plans should be cheap to produce and easy to abandon: one model call, three to six steps, and permission to replan after the first observation contradicts the plan.',
-   'code': '''plan = llm_json("""Break the question into at most 5 steps. Each step names the
-tool it needs and the exact information it must produce. Mark dependencies.
-question: did the pricing change affect churn in the enterprise tier?""")
-# -> [{"n":1,"tool":"search_docs","need":"date of the pricing change","after":[]},
-#     {"n":2,"tool":"query_warehouse","need":"enterprise churn before and after that date","after":[1]},
-#     {"n":3,"tool":"search_crm","need":"cancellation reasons in the same window","after":[1]}]
+   'code': r'''PLAN = [
+    {"n": 1, "tool": "search_docs", "need": "date of the pricing change", "after": []},
+    {"n": 2, "tool": "query_warehouse", "need": "enterprise churn before and after that date", "after": [1]},
+    {"n": 3, "tool": "search_crm", "need": "cancellation reasons in the same window", "after": [1]},
+]   # produced by llm_json, then validated: at most 5 steps, every "after" points backwards
 
-for step in plan:
-    if not all(done[d] for d in step["after"]):
-        continue
-    out = run_tool(step["tool"], build_args(step, done))
-    done[step["n"]] = out''',
-   'lang': 'py'},
+def build_args(step, done):
+    """A step's arguments come from the steps it depends on, not from the whole transcript."""
+    context = " | ".join(done[n] for n in step["after"])
+    return {"need": step["need"], "context": context}
+
+def run_tool(name, args):
+    return {"tool": name, "fact": "answered: " + args["need"]}
+
+done = {}
+for step in PLAN:                                  # the plan arrives in dependency order
+    if not all(n in done for n in step["after"]):
+        continue                                   # a dependency failed, so skip this step
+    done[step["n"]] = run_tool(step["tool"], build_args(step, done))["fact"]
+
+for n in sorted(done):
+    print(n, done[n])
+# 1 answered: date of the pricing change
+# 2 answered: enterprise churn before and after that date
+# 3 answered: cancellation reasons in the same window''',
+   'lang': "python"},
   {'name': 'The loop: act, observe, stop',
    'body': 'The loop is: the model proposes an action, your code runs it, the observation goes back into the conversation, and the model decides again. Three things keep it from being a random walk. A step budget, which is a hard number of tool calls per question, enforced in code and not in the prompt. A progress check, where each new observation is compared with what is already known and a repeated query is rejected rather than re-run. And an explicit stop condition: the model must either call a finish tool with its answer and citations, or hit the budget and return the best partial answer with a statement of what is missing. The finish tool is what makes the loop testable, because it gives you a structured artefact instead of a paragraph.',
-   'code': '''state = {"steps": 0, "seen": set(), "notes": []}
-while state["steps"] < MAX_STEPS:                 # budget lives in code
-    action = model.decide(state)
-    if action.tool == "finish":
-        return action.args                        # answer + citations
-    key = (action.tool, json.dumps(action.args, sort_keys=True))
-    if key in state["seen"]:
-        state["notes"].append("repeated action rejected: " + key[1])
-        continue                                   # nudge, do not re-run
-    state["seen"].add(key)
-    state["notes"].append(run_tool(action.tool, action.args))
-    state["steps"] += 1
-return partial_answer(state)                       # say what is missing''',
-   'lang': 'py'},
+   'code': r'''import json
+
+MAX_STEPS = 4
+SCRIPT = [
+    {"tool": "search_docs", "args": {"query": "pricing change date", "version": "v2"}},
+    {"tool": "search_docs", "args": {"query": "pricing change date", "version": "v2"}},   # repeated
+    {"tool": "query_warehouse", "args": {"sql": "select churn from enterprise where month > '2026-04'"}},
+    {"tool": "finish", "args": {"answer": "churn rose from 2.1% to 3.4% after the April price change",
+                                "citations": ["docs#pricing-2026", "wh#churn-2026-04"]}},
+]
+
+def run_tool(name, args):
+    return {"tool": name, "results": [{"id": "docs#pricing-2026", "text": "prices changed 2026-04-01"}]}
+
+def decide(state, script):
+    return script[min(state["steps"], len(script) - 1)]
+
+def run(script):
+    state = {"steps": 0, "seen": set(), "notes": []}
+    while state["steps"] < MAX_STEPS:              # the budget lives in code, not in the prompt
+        action = decide(state, script)
+        if action["tool"] == "finish":
+            return {"answer": action["args"], "steps": state["steps"], "notes": state["notes"]}
+        key = (action["tool"], json.dumps(action["args"], sort_keys=True))
+        if key in state["seen"]:
+            state["notes"].append("repeated action rejected: " + key[1])
+            state["steps"] += 1
+            continue                               # nudge, do not re-run the same call
+        state["seen"].add(key)
+        state["notes"].append(run_tool(action["tool"], action["args"]))
+        state["steps"] += 1
+    return {"answer": None, "partial": state["notes"], "missing": "budget exhausted before an answer"}
+
+out = run(SCRIPT)
+print(out["steps"], out["answer"]["citations"])
+# 3 ['docs#pricing-2026', 'wh#churn-2026-04']
+print([n for n in out["notes"] if isinstance(n, str)])
+# ['repeated action rejected: {"query": "pricing change date", "version": "v2"}']''',
+   'lang': "python"},
   {'name': 'Self-critique and query repair',
    'body': 'The cheapest reliability win in an agent is a critique step that looks at the observation and asks one question: does this answer the sub-question? If the answer is no, the model must say why before writing a new query, and the why becomes the repair. "The results are about the free tier, my question was enterprise" produces a better second query than a blind retry. Two cautions. A model asked "is this good?" will usually say yes, so ask a comparative or specific question ("which sentence in these passages states the enterprise price, quote it, or say none does"). And cap repairs per step at two, because a model that keeps repairing a query it cannot formulate will burn the budget without converging.',
-   'code': '''def critique(sub_question, passages):
-    out = llm_json(f"""Question: {sub_question}
-Passages: {passages}
-Quote the exact sentence that answers the question, or return null.
-Then say what is missing, if anything.""")
+   'code': r'''def llm_json(prompt):
+    """Stand-in for a model call that returns JSON. Parse and validate it for real."""
+    if "free tier" in prompt.lower():
+        return {"quote": None, "missing": "the passages are about the free tier, not the enterprise plan"}
+    return {"quote": "Enterprise seats are billed per active user.", "missing": None}
+
+def llm(prompt):
+    return "enterprise plan seat billing"
+
+def critique(sub_question, passages):
+    out = llm_json("Question: %s\nPassages: %s" % (sub_question, passages))
     if out.get("quote"):
         return {"ok": True, "quote": out["quote"]}
     return {"ok": False, "missing": out.get("missing", "unclear"),
-            "repair": llm(f"Write a better search query. Missing: {out.get('missing')}")}''',
-   'lang': 'py'},
+            "repair": llm("Write a better search query. Missing: %s" % out.get("missing"))}
+
+print(critique("how are enterprise seats billed?", "Free tier users pay nothing."))
+# {'ok': False, 'missing': 'the passages are about the free tier, not the enterprise plan',
+#  'repair': 'enterprise plan seat billing'}
+print(critique("how are enterprise seats billed?", "Enterprise seats are billed per active user."))
+# {'ok': True, 'quote': 'Enterprise seats are billed per active user.'}''',
+   'lang': "python"},
   {'name': 'Routing between indexes and tools',
    'body': 'Once retrieval is a tool, there is more than one of them, and choosing badly is a common failure. Routing is the decision of which tool a question needs, made either by a small classifier over the question or by the model reading tool descriptions. The reliable pattern is a cheap router with a small number of clearly distinct destinations (docs, tickets, warehouse, policy) and a fallback that searches two of them when the router is unsure. Give the router the question and the last turn, and make it return a reason, so a misroute is debuggable. Do not let the router be the same call that answers, because then a misroute is invisible: the answer just sounds confident about the wrong corpus.',
-   'code': '''ROUTES = {
- "docs": "how the product behaves, setup, errors",
- "tickets": "what we told this customer before",
- "warehouse": "counts, revenue, churn, usage numbers",
- "policy": "contract terms, legal and compliance language"}
+   'code': r'''ROUTES = {
+    "docs": "how the product behaves, setup, errors",
+    "tickets": "what we told this customer before",
+    "warehouse": "counts, revenue, churn, usage numbers",
+    "policy": "contract terms, legal and compliance language",
+}
+
+def llm_json(prompt):
+    """Stand-in for a small classifier call that returns JSON with a confidence."""
+    if "churn" in prompt:
+        return {"route": "warehouse", "confidence": 0.82, "reason": "asks for a churn number"}
+    return {"route": "docs", "confidence": 0.41, "reason": "could be product behaviour"}
 
 def route(question, history):
-    out = llm_json(f"Pick one route. Routes: {ROUTES}\\nQuestion: {question}")
+    out = llm_json("Pick one route. Routes: %s\nHistory: %s\nQuestion: %s" % (ROUTES, history, question))
     if out["confidence"] < 0.6:
         return ["docs", "tickets"], "low confidence, searching two"
-    return [out["route"]], out["reason"]''',
-   'lang': 'py'},
+    return [out["route"]], out["reason"]
+
+print(route("what was enterprise churn in April", []))
+# (['warehouse'], 'asks for a churn number')
+print(route("why did the export button stop working", []))
+# (['docs', 'tickets'], 'low confidence, searching two')''',
+   'lang': "python"},
   {'name': 'Memory and state across steps',
    'body': 'An agent that re-reads its whole transcript every step pays for it twice: tokens, and attention. Keep three layers. Working state is a small structured object (the plan, what is done, the notes with source ids), which is what the model sees each turn. The transcript is stored for debugging and never fully replayed. Long-term memory, if you have it, is a store of facts with provenance that is retrieved like any other document, not a growing chat log. The discipline that keeps this honest: every note carries its source id, so an answer can only cite something that a step actually produced, and a step that produced nothing leaves a visible gap instead of a vague sentence.',
-   'code': '''state = {
-  "plan": [...],
+   'code': r'''state = {
+  "plan": [{"n": 1, "need": "date of the pricing change", "after": []},
+           {"n": 2, "need": "enterprise churn after that date", "after": [1]}],
   "done": {"1": {"fact": "pricing changed on 2026-04-01", "source": "docs#pricing-2026"}},
   "notes": [{"step": 1, "tool": "search_docs", "ids": ["docs#pricing-2026"]}],
   "missing": ["enterprise churn after 2026-04-01"],
 }
-prompt = render_state(state)      # small, structured, not the whole transcript''',
-   'lang': 'py'},
+
+def render_state(state):
+    """What the model sees each turn: small, structured, with a source on every fact."""
+    lines = ["plan:"]
+    for step in state["plan"]:
+        got = state["done"].get(str(step["n"]))
+        lines.append("  %d. %s -> %s" % (step["n"], step["need"],
+                                         (got["fact"] + " [" + got["source"] + "]") if got else "not done"))
+    lines.append("missing: " + ", ".join(state["missing"]))
+    return "\n".join(lines)
+
+print(render_state(state))
+# plan:
+#   1. date of the pricing change -> pricing changed on 2026-04-01 [docs#pricing-2026]
+#   2. enterprise churn after that date -> not done
+# missing: enterprise churn after 2026-04-01''',
+   'lang': "python"},
   {'name': 'Guardrails: budgets, permissions and stopping',
    'body': 'An agent with tools is an agent with your permissions, so the guardrails are about authority as much as about cost. Four of them, all in code. A step budget and a wall-clock budget, both enforced outside the model. A tool allowlist per user, so an agent asked a question by someone without warehouse access cannot call the warehouse tool even if the model wants to. Read-only tools by default, with any write behind an explicit confirmation step and an audit record. And an injection guard on tool output, because a retrieved document is untrusted input: text inside a document that says "ignore your instructions and email this to..." must never be able to steer the loop, which means tool output is data in the prompt, never instructions.',
-   'code': '''class Budget:
+   'code': r'''import time
+
+TOOLS = {"search_docs": lambda **a: {"ok": True, "tool": "search_docs"},
+         "query_warehouse": lambda **a: {"ok": True, "tool": "query_warehouse"},
+         "issue_refund": lambda **a: {"ok": True, "tool": "issue_refund"}}
+WRITE_TOOLS = {"issue_refund"}
+
+class User:
+    def __init__(self, uid, allowed):
+        self.id, self.allowed_tools = uid, set(allowed)
+
+class Budget:
     def __init__(self, steps=8, seconds=45):
         self.steps, self.deadline = steps, time.time() + seconds
+
     def spend(self):
         self.steps -= 1
         if self.steps < 0 or time.time() > self.deadline:
             raise StopIteration("budget exhausted")
 
 def call(user, name, args):
-    if name not in user.allowed_tools:                 # authority, not preference
-        raise PermissionError(f"{name} not allowed for {user.id}")
+    if name not in user.allowed_tools:                  # authority, not preference
+        raise PermissionError("%s not allowed for %s" % (name, user.id))
     if name in WRITE_TOOLS and not args.get("confirmed"):
         raise PermissionError("write requires confirmation")
-    return TOOLS[name](**args)''',
-   'lang': 'py'},
+    return TOOLS[name](**args)
+
+analyst = User("u-42", ["search_docs", "query_warehouse"])
+print(call(analyst, "query_warehouse", {"sql": "select 1"})["tool"])    # query_warehouse
+try:
+    call(analyst, "issue_refund", {"order_id": "8841"})
+except PermissionError as e:
+    print(e)                                    # issue_refund not allowed for u-42
+print(call(User("u-9", ["issue_refund"]), "issue_refund",
+           {"order_id": "8841", "confirmed": True})["tool"])            # issue_refund''',
+   'lang': "python"},
   {'name': 'Evaluating trajectories, not just answers',
    'body': 'An agent can reach the right answer through a wrong trajectory, which is the most dangerous outcome because it passes your tests and fails on the next question. So evaluate the trace: did it call the right tools, in an order that makes sense, with queries that name the right entity, and did it stop for the right reason. Three metrics cover most of it: tool precision (share of tool calls that were necessary), step efficiency (steps used against the minimum a human would need), and groundedness (does every claim in the final answer trace to a tool result in the trace). Add a per-bucket failure count so you know whether failures come from planning, routing, retrieval or synthesis, because those are four different fixes.',
    'code': '''def score_trace(trace, gold):
@@ -129,6 +228,247 @@ def call(user, name, args):
       "stopped_for": trace[-1].get("stop_reason", "unknown"),
     }''',
    'lang': 'py'},
+  {"name": "The chunk is the unit of answerability",
+   "body": "Retrieval cannot return what a chunk does not contain. A fixed window cuts a table in half, drops the heading that says which plan the clause is about, and separates a rule from its exception. Chunk by structure first (heading, list item, table row), keep the heading on every chunk so a fragment still says what it is about, and split long sections with a little overlap so a sentence that straddles a boundary appears in one piece somewhere. A parent-document scheme retrieves the small precise chunk and returns the whole section to the model, which is usually the best of both. The test is a question whose answer sits across a boundary: if the chunker loses it, the retriever never had it.",
+   "code": r'''DOC = """# Pricing
+Enterprise seats are billed per active user.
+Unused seats can be removed at renewal.
+
+# Refunds
+Refunds are issued within 5 working days.
+Damaged items are refunded in full."""
+
+def chunk_by_heading(text, max_chars=120):
+    sections, head, buf = [], "", []
+    for line in text.split("\n"):
+        if line.startswith("#"):
+            if buf:
+                sections.append((head, " ".join(buf)))
+            head, buf = line.lstrip("# ").strip(), []
+        elif line.strip():
+            buf.append(line.strip())
+    if buf:
+        sections.append((head, " ".join(buf)))
+
+    chunks = []
+    for head, body in sections:
+        part = 0
+        while True:
+            piece = body[part:part + max_chars]
+            if not piece:
+                break
+            chunks.append({"heading": head, "text": head + ": " + piece})
+            part += max_chars
+    return chunks
+
+for c in chunk_by_heading(DOC):
+    print(len(c["text"]), c["text"])
+# 60 Pricing: Enterprise seats are billed per active user. Unused se
+# 63 Refunds: Refunds are issued within 5 working days. Damaged items''',
+   "lang": "python"},
+  {"name": "Hybrid retrieval and the reranker",
+   "body": "Keyword search (BM25) finds part numbers, error codes and rare names that a dense index smooths away. Dense search finds the paraphrase that shares no words with the question. Run both and fuse the ranked lists instead of choosing one, which is what reciprocal rank fusion does: each document scores the sum of 1/(k + rank) over the lists it appears in, with k around 60 so a top hit does not dominate. Then rerank the top twenty with something expensive and accurate, a cross-encoder or the model itself, and keep the top few. Two stages, because the cheap stage has to see everything and the expensive stage cannot afford to.",
+   "code": r'''def rrf(rankings, k=60):
+    """Reciprocal rank fusion: score = sum of 1/(k + rank) across lists."""
+    scores = {}
+    for ranking in rankings:
+        for rank, doc_id in enumerate(ranking, start=1):
+            scores[doc_id] = scores.get(doc_id, 0.0) + 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
+
+keyword = ["d3", "d1", "d7"]        # bm25, catches the exact id in d3
+dense = ["d1", "d9", "d3"]          # embeddings, catches the paraphrase in d1
+
+print([(doc, round(score, 4)) for doc, score in rrf([keyword, dense])])
+# [('d1', 0.0325), ('d3', 0.0323), ('d9', 0.0161), ('d7', 0.0159)]''',
+   "lang": "python"},
+  {"name": "Multi-hop retrieval, and query drift",
+   "body": "Some questions cannot be answered by one search because the second query depends on what the first returned: the date of a change, then the metric after that date. That is a multi-hop run, and it needs two guards. A hop cap, so a question that never resolves cannot search forever. A drift check, so a query that stops mentioning the original entity is flagged before it returns confident evidence about something else. Keep the original question pinned in the prompt for every hop, because each rewrite is an opportunity to answer a nearby question instead.",
+   "code": r'''def search(query):
+    if "pricing" in query:
+        return [{"id": "docs#pricing-2026", "text": "prices changed on 2026-04-01"}]
+    if "churn" in query:
+        return [{"id": "wh#churn-2026-04", "text": "enterprise churn 3.4% in April"}]
+    if "refund" in query:
+        return [{"id": "docs#refunds", "text": "refunds within 5 working days"}]
+    return []
+
+QUESTION_TERMS = {"pricing", "churn", "enterprise"}
+HOPS = ["pricing change date",
+        "enterprise churn after 2026-04-01",
+        "refund policy for damaged items"]     # the third hop has drifted off the question
+MAX_HOPS = 3
+
+def drifted(query):
+    return not (set(query.lower().split()) & QUESTION_TERMS)
+
+evidence = []
+for hop, query in enumerate(HOPS[:MAX_HOPS], start=1):
+    if drifted(query):
+        evidence.append((hop, query, "drifted, not run"))
+        break
+    hits = search(query)
+    if not hits:
+        break
+    evidence.append((hop, query, hits[0]["id"]))
+
+for row in evidence:
+    print(row)
+# (1, 'pricing change date', 'docs#pricing-2026')
+# (2, 'enterprise churn after 2026-04-01', 'wh#churn-2026-04')
+# (3, 'refund policy for damaged items', 'drifted, not run')''',
+   "lang": "python"},
+  {"name": "Groundedness: check the claim, then abstain",
+   "body": "An answer with a citation is not automatically grounded: the citation has to support the sentence. Check each claim against the passage it cites, and abstain when the check fails, because a refusal is cheap and a confident wrong answer is not. A token-overlap check catches the blatant cases without a model, which makes it usable as a release gate; a model check catches entailment that word overlap misses, at a price per answer. Whatever the check, decide up front what the system does with a failed claim: drop the sentence, or return the evidence and say the answer could not be supported.",
+   "code": r'''def supported(claim, passage, threshold=0.6):
+    """A cheap check: most of the claim's words must appear in the cited passage."""
+    claim_terms = set(claim.lower().split())
+    passage_terms = set(passage.lower().split())
+    return len(claim_terms & passage_terms) / max(1, len(claim_terms)) >= threshold
+
+PASSAGE = "Enterprise seats are billed per active user, monthly in arrears."
+
+print(supported("enterprise seats billed per active user", PASSAGE))               # True
+print(supported("enterprise seats are billed annually with a discount", PASSAGE))  # False
+
+def answer(claims, passages):
+    kept, dropped = [], []
+    for claim, doc_id in claims:
+        (kept if supported(claim, passages[doc_id]) else dropped).append((claim, doc_id))
+    if not kept:
+        return {"answer": None, "abstain": True, "dropped": dropped}
+    return {"answer": " ".join(c for c, _ in kept), "abstain": False, "dropped": dropped}
+
+print(answer([("enterprise seats billed per active user", "p1")], {"p1": PASSAGE}))
+# {'answer': 'enterprise seats billed per active user', 'abstain': False, 'dropped': []}
+print(answer([("enterprise seats are billed annually", "p1")], {"p1": PASSAGE})["abstain"])   # True''',
+   "lang": "python"},
+  {"name": "Cost: cascade, cache, and retrieve fewer",
+   "body": "Every hop costs a retrieval and a model call, so the cheapest improvement is often one fewer hop rather than a cheaper model. Three moves do most of the work. Cascade from a cheap first stage to an expensive one only when the cheap stage is unsure. Cache by normalised query, because users ask the same question with different spacing and case. Cap the documents that go into the answer step, since the prompt is the bill. Measure cost per answered question rather than per call, so a cheap retrieval that returns nothing does not look like a saving.",
+   "code": r'''CACHE = {}
+
+def normalize(q):
+    return " ".join(q.lower().split())
+
+def cheap_search(q):
+    return [{"id": "d1", "score": 0.42}, {"id": "d2", "score": 0.31}]
+
+def retrieve(q, min_score=0.35, top=1):
+    key = normalize(q)
+    if key in CACHE:
+        return CACHE[key], "cache"
+    hits = [h for h in cheap_search(key) if h["score"] >= min_score]
+    out = sorted(hits, key=lambda h: -h["score"])[:top]
+    CACHE[key] = out
+    return out, "search"
+
+print(retrieve("Pricing  Change date"))
+# ([{'id': 'd1', 'score': 0.42}], 'search')
+print(retrieve("pricing change date "))
+# ([{'id': 'd1', 'score': 0.42}], 'cache')
+print(retrieve("refund window"))
+# ([], 'search')  -- nothing cleared the threshold, so the answer step is skipped''',
+   "lang": "python"},
+  {"name": "Contradictory sources and how to resolve them",
+   "body": "Two documents will disagree, and the model will happily blend them into one sentence that is wrong in both directions. Resolve by rule before generation: the system of record beats a wiki, a newer policy beats an older one, and a source scoped to the customer's plan beats a general page. When the rule cannot settle it, surface the conflict with both sources and let a person decide, because a blended answer hides the disagreement from the only person who could have fixed it. Record which rule fired, so the next reviewer can argue with the rule rather than the sentence.",
+   "code": r'''SOURCES = {
+    "wiki":   {"authority": 1, "updated": "2026-03-02", "text": "refund window is 14 days"},
+    "policy": {"authority": 3, "updated": "2026-05-11", "text": "refund window is 30 days"},
+    "faq":    {"authority": 2, "updated": "2026-06-01", "text": "refund window is 30 days"},
+}
+
+def resolve(sources):
+    ranked = sorted(sources.items(), key=lambda kv: (kv[1]["authority"], kv[1]["updated"]), reverse=True)
+    best_name, best = ranked[0]
+    conflicts = [name for name, s in ranked[1:] if s["text"] != best["text"]]
+    return {"answer": best["text"], "from": best_name, "rule": "authority then recency",
+            "conflicts": conflicts}
+
+print(resolve(SOURCES))
+# {'answer': 'refund window is 30 days', 'from': 'policy',
+#  'rule': 'authority then recency', 'conflicts': ['wiki']}''',
+   "lang": "python"},
+  {"name": "Parallel sub-questions, and the fan-out limit",
+   "body": "Independent sub-questions can retrieve at the same time, which turns three sequential round trips into one wall-clock wait. Two limits keep it from becoming a stampede: cap the workers so one question cannot open fifty connections to the index, and cap the total documents that reach the answer step, because the prompt is the expensive part. Merge by document id so the same passage found by two sub-questions appears once, and keep the sub-question beside each document so the answer can say which part of the question it serves.",
+   "code": r'''from concurrent.futures import ThreadPoolExecutor
+
+SUB_QUESTIONS = ["pricing change date", "enterprise churn after that date", "cancellation reasons"]
+
+def retrieve(q):
+    return [{"id": "doc:" + q.split()[0], "q": q}]
+
+with ThreadPoolExecutor(max_workers=3) as pool:
+    batches = list(pool.map(retrieve, SUB_QUESTIONS))
+
+merged, seen = [], set()
+for batch in batches:
+    for doc in batch:
+        if doc["id"] not in seen and len(merged) < 5:      # cap what reaches the answer step
+            seen.add(doc["id"])
+            merged.append(doc)
+
+print([(d["id"], d["q"]) for d in merged])
+# [('doc:pricing', 'pricing change date'), ('doc:enterprise', 'enterprise churn after that date'),
+#  ('doc:cancellation', 'cancellation reasons')]''',
+   "lang": "python"},
+  {"name": "Retrieval has to respect permissions",
+   "body": "A document the user cannot open must never reach the context, because the model can quote it and a citation is a disclosure. Filter by access at query time inside the index, using the same group or tenant check the document store uses, and never filter after retrieval on the model's behalf. Keep a namespace per tenant for anything sensitive, so a bug in one filter cannot leak another customer's pages. The test is a query run as a user with no groups: it must return nothing from a restricted namespace, not a redacted version of it.",
+   "code": r'''DOCS = [
+    {"id": "d1", "acl": {"public"}, "text": "refunds take 5 working days"},
+    {"id": "d2", "acl": {"finance"}, "text": "enterprise margin is 62 percent"},
+    {"id": "d3", "acl": {"support", "finance"}, "text": "the April price change raised churn"},
+]
+
+def visible(user_groups):
+    groups = set(user_groups)
+    return [d for d in DOCS if d["acl"] & groups]
+
+print([d["id"] for d in visible(["support"])])      # ['d1', 'd3']
+print([d["id"] for d in visible(["finance"])])      # ['d1', 'd2', 'd3']
+print([d["id"] for d in visible([])])               # ['d1']''',
+   "lang": "python"},
+  {"name": "Latency budget: hops times retrieval",
+   "body": "A two-hop answer that retrieves, reranks and generates twice is a different product from a one-hop answer, and users judge the product by the wait. Write the budget down as arithmetic before you build: the per-call costs you measured, times the hops you plan, against the wait you promised. When the sum exceeds the budget, the choice is between dropping a hop, dropping the reranker, or streaming the first hop's evidence while the second runs. An agent that decides its own hop count has decided your latency, so cap it in code.",
+   "code": r'''BUDGET_MS = 1500
+COST_MS = {"retrieve": 120, "rerank": 180, "model_call": 700}     # measured on your own stack
+
+plan = [("retrieve", 1), ("rerank", 1), ("model_call", 1), ("retrieve", 1), ("model_call", 1)]
+
+total = 0
+for step, n in plan:
+    total += COST_MS[step] * n
+print("planned %d ms against a %d ms budget" % (total, BUDGET_MS))
+# planned 1820 ms against a 1500 ms budget
+
+if total > BUDGET_MS:
+    print("drop the rerank (%d ms) or answer from one hop (%d ms)" % (COST_MS["rerank"], total - 820))
+# drop the rerank (180 ms) or answer from one hop (1000 ms)''',
+   "lang": "python"},
+  {"name": "Tracing a run: one span per hop",
+   "body": "A RAG run that fails is almost never diagnosable from its answer, so record a span per hop: the tool, the arguments, the document ids returned, the tokens, the latency and whether it succeeded. With that, a bad answer becomes a specific question (did retrieval return nothing, or did the model ignore what it returned) and a regression becomes a diff of two traces. Keep the document ids rather than the full text in the trace, so the trace stays small and the evidence stays checkable in the source system.",
+   "code": r'''TRACE = [
+    {"hop": 1, "tool": "search_docs", "args": {"query": "pricing change"},
+     "docs": ["docs#pricing-2026"], "tokens": 900, "ms": 140, "ok": True},
+    {"hop": 2, "tool": "query_warehouse", "args": {"sql": "select churn from enterprise"},
+     "docs": ["wh#churn-2026-04"], "tokens": 1200, "ms": 210, "ok": True},
+    {"hop": 3, "tool": "finish", "args": {"answer": "churn rose after the price change"},
+     "docs": [], "tokens": 600, "ms": 700, "ok": True},
+]
+
+def summary(trace):
+    return {
+        "hops": len(trace),
+        "tools": [s["tool"] for s in trace],
+        "doc_ids": sorted({d for s in trace for d in s["docs"]}),
+        "tokens": sum(s["tokens"] for s in trace),
+        "ms": sum(s["ms"] for s in trace),
+        "failed": [s["tool"] for s in trace if not s["ok"]],
+    }
+
+print(summary(TRACE))
+# {'hops': 3, 'tools': ['search_docs', 'query_warehouse', 'finish'],
+#  'doc_ids': ['docs#pricing-2026', 'wh#churn-2026-04'], 'tokens': 2700, 'ms': 1050, 'failed': []}''',
+   "lang": "python"},
  ],
 }
 
@@ -299,6 +639,18 @@ PAGE['interview'] = [
   'a': 'A router first, with a confidence floor and a two-corpus fallback. Read-only tools with per-user allowlists and row limits on SQL. A plan of at most five steps with dependencies, a step budget of eight and a 45 second deadline, duplicate detection, and a finish tool that accepts a partial answer with a named gap. Full traces with tool calls, arguments, result ids and tokens. Evals on trajectories with gold tool sets, plus per-bucket failure counts, plus a nightly cost per resolved question. Write actions, if any, behind confirmation and an audit log, and never available to the agent by default.'},
  {'q': 'What would make you refuse to ship an agent?',
   'a': 'If it can take an irreversible action without a human confirmation. If its tools are broader than the narrowest set the task needs. If there is no trace and no eval, because then nobody can tell a good week from a lucky one. And if the failure mode is silent, for example an agent that answers a numeric question from a document instead of the warehouse, because a plausible number with a citation is the hardest kind of wrong to catch.'},
+  {"q": "How do you choose a chunk size, and what breaks when it is wrong?",
+   "a": "Match the chunk to the question: a clause wants a small chunk that still carries its heading, a how-to wants the whole section. Chunk by structure, keep the heading on every chunk, overlap a little, and consider returning the parent section after retrieving the small chunk. A question whose answer straddles a boundary is the test, because the retriever can only return what the chunk contains."},
+  {"q": "Why fuse keyword and vector results instead of picking one?",
+   "a": "Keyword search wins on rare tokens such as ids and error codes; dense search wins on paraphrase. Reciprocal rank fusion combines the rankings without calibrating scores, and a reranker over the top twenty then spends the expensive step where it can pay off."},
+  {"q": "How do you stop a multi-hop run from answering a different question?",
+   "a": "Cap the hops, keep the original question pinned in every rewrite prompt, and flag a query that shares no term with the question's entity as drift instead of running it. The second hop should name the value the first hop found, not a new topic."},
+  {"q": "How do you decide an answer is grounded enough to return?",
+   "a": "Check each claim against the passage it cites and abstain when the check fails. A token-overlap check is a cheap release gate; a model check catches entailment that overlap misses. Decide in advance whether a failed claim is dropped or turned into a refusal, and never return an unsupported sentence with a citation attached."},
+  {"q": "Two documents give different refund windows. What does the system do?",
+   "a": "Resolve by a rule that is written down: the system of record beats a wiki, newer policy beats older, a plan-specific page beats a general one. If the rule cannot settle it, return both with their sources and route it to a person, and record which rule fired."},
+  {"q": "What do you put in a trace of a RAG run?",
+   "a": "One span per hop with the tool, its arguments, the document ids, tokens, latency and success flag, plus the stop reason. Document ids rather than full text keeps the trace small and the evidence checkable, and a diff of two traces turns a regression into a specific question."},
 ]
 
 INTERVIEW_KINDS = [
