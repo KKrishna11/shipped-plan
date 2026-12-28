@@ -43,17 +43,7 @@ PAGE = {'title': 'Vector Databases',
          'aside': 'Benchmark on your real query distribution and filters. Published speed claims '
                   'rarely match your corpus, hardware, or access pattern.'},
  'concepts': [{'name': 'Vectors, dimensions, and embedding versions',
-               'body': 'An embedding is a numeric vector generated from text, image, or another '
-                       'input by an embedding model. Its dimension and distribution depend on that '
-                       'model and its configuration. A database stores and compares the vectors; '
-                       'it does not know whether the input was parsed correctly or the model '
-                       'captured the feature your search needs. Store an embedding-model '
-                       'identifier and preprocessing version with the collection or record. Do not '
-                       'mix vectors from incompatible models in one search space. When changing '
-                       'model, chunking, normalization, or dimensions, plan a full or staged '
-                       're-embedding and evaluate before switching readers. Keep the source text '
-                       'and stable source ID outside or alongside the derived vector so you can '
-                       'rebuild the index.',
+               'body': 'An embedding is a numeric vector generated from text, image, or another input by an embedding model. Its dimension and distribution depend on that model and its configuration. A database stores and compares the vectors; it does not know whether the input was parsed correctly or the model captured the feature your search needs. Store an embedding-model identifier and preprocessing version with the collection or record. Do not mix vectors from incompatible models in one search space. When changing model, chunking, normalization, or dimensions, plan a full or staged re-embedding and evaluate before switching readers. Keep the source text and stable source ID outside or alongside the derived vector so you can rebuild the index. Failure mode: a new embedding model writes a different vector dimension or semantic space into an old collection. Inserts may fail, or partial migrations may return nonsensical rankings. Version the model and preprocessing together, write into a separate collection, and switch readers only after compatibility and retrieval tests pass.',
                'code': 'record = {\n'
                        '    "id": chunk_id,\n'
                        '    "vector": embedding_model.embed(chunk.text),\n'
@@ -66,17 +56,7 @@ PAGE = {'title': 'Vector Databases',
                        '}',
                'lang': 'python'},
               {'name': 'Distance metrics and normalization',
-               'body': 'A vector search ranks candidates using a metric such as cosine similarity, '
-                       'inner product, or Euclidean distance. These metrics do not always produce '
-                       'the same ordering. Cosine compares direction after normalizing by vector '
-                       'magnitude; inner product depends on magnitude unless the vectors are '
-                       'normalized; Euclidean measures geometric distance. Confirm what your '
-                       'embedding model expects and what the database index actually computes. A '
-                       'score threshold copied from another metric or model is not meaningful '
-                       'without calibration. Test known positive and negative pairs and inspect '
-                       'score distributions. Store whether vectors were normalized, and avoid '
-                       'comparing results from different spaces as if one score scale were '
-                       'universal.',
+               'body': 'A vector search ranks candidates using a metric such as cosine similarity, inner product, or Euclidean distance. These metrics do not always produce the same ordering. Cosine compares direction after normalizing by vector magnitude; inner product depends on magnitude unless the vectors are normalized; Euclidean measures geometric distance. Confirm what your embedding model expects and what the database index actually computes. A score threshold copied from another metric or model is not meaningful without calibration. Test known positive and negative pairs and inspect score distributions. Store whether vectors were normalized, and avoid comparing results from different spaces as if one score scale were universal. Failure mode: a cosine threshold is copied to an inner-product index, changing which results pass the cutoff without an obvious error. Confirm normalization and metric semantics for the selected backend, then calibrate thresholds on labeled positive and negative pairs from the real query distribution.',
                'code': '# Example with NumPy, assuming same-dimensional vectors.\n'
                        'import numpy as np\n'
                        '\n'
@@ -88,17 +68,7 @@ PAGE = {'title': 'Vector Databases',
                        '# Validate metric and normalization against the index configuration.',
                'lang': 'python'},
               {'name': 'Exact search versus approximate indexes',
-               'body': 'Exact search evaluates the chosen metric against every vector and returns '
-                       'the true nearest neighbors for that metric, at a cost that grows with the '
-                       'corpus. Approximate nearest-neighbor indexes trade some recall for less '
-                       'query work. Graph-based methods navigate links among vectors; '
-                       'inverted-file methods first select clusters or lists, then scan a subset. '
-                       'Quantization compresses representations and can reduce memory while '
-                       'changing ranking precision. These are families of techniques with '
-                       'implementation-specific parameters, not guarantees about one product. '
-                       'Choose from measured recall, query latency, build time, memory use, and '
-                       'update behavior. Keep an exact or high-recall baseline on a sample so you '
-                       'can quantify what the approximation loses.',
+               'body': 'Exact search evaluates the chosen metric against every vector and returns the true nearest neighbors for that metric, at a cost that grows with the corpus. Approximate nearest-neighbor indexes trade some recall for less query work. Graph-based methods navigate links among vectors; inverted-file methods first select clusters or lists, then scan a subset. Quantization compresses representations and can reduce memory while changing ranking precision. These are families of techniques with implementation-specific parameters, not guarantees about one product. Choose from measured recall, query latency, build time, memory use, and update behavior. Keep an exact or high-recall baseline on a sample so you can quantify what the approximation loses. Failure mode: an approximate index returns ten candidates and the application assumes they are the exact nearest neighbors. A missing match can come from search approximation rather than absent data. Keep an exact baseline for a representative sample and measure recall at the same k and filters before accepting the speed tradeoff.',
                'code': '# Exact baseline over a small sample.\n'
                        'def exact_top_k(query, vectors, k):\n'
                        '    scored = [(metric(query, v), item_id) for item_id, v in vectors]\n'
@@ -109,15 +79,7 @@ PAGE = {'title': 'Vector Databases',
                        'len(exact_ids))',
                'lang': 'python'},
               {'name': 'Index parameters and workload tradeoffs',
-               'body': 'An index exposes parameters that trade memory, build cost, and query work '
-                       'for recall and latency. For a graph index, construction and search breadth '
-                       'can affect quality and speed. For an IVF-style index, the number of coarse '
-                       'partitions and probes matters. Names and exact parameter meanings vary '
-                       'across implementations. Measure p50 and p95 latency, recall at the result '
-                       'depth your application uses, memory, index build time, and update cost on '
-                       'the same workload. Tune one parameter at a time and keep the baseline. If '
-                       'you cannot explain what a parameter changes, do not copy a value from a '
-                       'benchmark blog into production.',
+               'body': 'An index exposes parameters that trade memory, build cost, and query work for recall and latency. For a graph index, construction and search breadth can affect quality and speed. For an IVF-style index, the number of coarse partitions and probes matters. Names and exact parameter meanings vary across implementations. Measure p50 and p95 latency, recall at the result depth your application uses, memory, index build time, and update cost on the same workload. Tune one parameter at a time and keep the baseline. If you cannot explain what a parameter changes, do not copy a value from a benchmark blog into production. Failure mode: parameters are tuned on unfiltered queries and average latency, while production uses selective tenant filters and cares about p95. Evaluate the same filters, concurrency, update rate, and result depth as production, then change one documented parameter at a time and keep a rollback configuration.',
                'code': '# Example experiment table; fill from repeatable measurements.\n'
                        'results = []\n'
                        'for config in candidate_index_configs:\n'
@@ -130,16 +92,7 @@ PAGE = {'title': 'Vector Databases',
                        '    })',
                'lang': 'python'},
               {'name': 'Metadata filters and access control',
-               'body': 'Metadata filters narrow search to records with properties such as tenant, '
-                       'source type, revision, or access label. They can improve relevance and are '
-                       'essential when different users may see different documents. Filter support '
-                       'and execution order vary by database and index. Some filters are evaluated '
-                       'during candidate search, while others may reduce results after an '
-                       'approximate candidate set is formed, which can lower the number of '
-                       'returned matches. Test filter selectivity and recall for the actual index '
-                       'configuration. Never rely on a model or UI to hide unauthorized results '
-                       'after they have entered prompt context. Include user scope in the query '
-                       'and check permissions again when returning citations or source links.',
+               'body': 'Metadata filters narrow search to records with properties such as tenant, source type, revision, or access label. They can improve relevance and are essential when different users may see different documents. Filter support and execution order vary by database and index. Some filters are evaluated during candidate search, while others may reduce results after an approximate candidate set is formed, which can lower the number of returned matches. Test filter selectivity and recall for the actual index configuration. Never rely on a model or UI to hide unauthorized results after they have entered prompt context. Include user scope in the query and check permissions again when returning citations or source links. Failure mode: the search returns candidates across tenants and the application filters them only after putting them into the model prompt. That can disclose private content even if the final answer hides it. Apply access scope within retrieval where supported, inspect backend filter semantics, and re-check permissions before returning citations.',
                'code': 'allowed = permissions.source_ids_for(user.id)\n'
                        'hits = vector_store.search(\n'
                        '    query_vector,\n'
@@ -149,31 +102,14 @@ PAGE = {'title': 'Vector Databases',
                        'assert all(user.can_read(hit.metadata["source_id"]) for hit in hits)',
                'lang': 'python'},
               {'name': 'Hybrid search and result fusion',
-               'body': 'Vector similarity can match paraphrases, while keyword search is often '
-                       'better for exact names, codes, and rare terms. Hybrid retrieval runs both '
-                       'paths and merges the candidates. A rank-fusion method combines orderings '
-                       'without pretending the scores share a scale; a learned reranker can '
-                       'compare each candidate with the query more directly but adds compute and '
-                       'latency. Deduplicate overlapping chunks and preserve each retrieval path’s '
-                       'score for debugging. Start with a clear baseline and add hybrid search '
-                       'only when evaluation shows a gap. Compare recall on exact identifiers and '
-                       'semantic paraphrases, then track the cost of extra queries and ranking '
-                       'steps.',
+               'body': 'Vector similarity can match paraphrases, while keyword search is often better for exact names, codes, and rare terms. Hybrid retrieval runs both paths and merges the candidates. A rank-fusion method combines orderings without pretending the scores share a scale; a learned reranker can compare each candidate with the query more directly but adds compute and latency. Deduplicate overlapping chunks and preserve each retrieval path’s score for debugging. Start with a clear baseline and add hybrid search only when evaluation shows a gap. Compare recall on exact identifiers and semantic paraphrases, then track the cost of extra queries and ranking steps. Failure mode: raw cosine scores and keyword scores are added as though their scales were comparable. The merged ranking may bury exact codes or over-rank semantically close but wrong records. Keep the retrieval paths visible, use a rank-based or calibrated fusion method, and measure exact-identifier and paraphrase queries separately.',
                'code': 'lexical = text_index.search(query, limit=20)\n'
                        'semantic = vector_index.search(embed(query), limit=20)\n'
                        'combined = reciprocal_rank_fusion([lexical, semantic])\n'
                        'selected = dedupe_by_source_and_chunk(combined)[:8]',
                'lang': 'python'},
               {'name': 'Updates, deletes, and index freshness',
-               'body': 'A vector index is derived data, so source changes must flow through an '
-                       'ingestion process. Use stable IDs so an update replaces the intended '
-                       'record rather than adding a duplicate. When a source is deleted or access '
-                       'changes, remove or filter every derived vector and cached result. Track '
-                       'ingestion status, content hash, revision, and index version. A successful '
-                       'write to a queue is not proof that search sees the update; measure '
-                       'indexing lag and verify with a known query. For large re-embeddings, build '
-                       'a new versioned collection, evaluate it, then switch an alias or reader '
-                       'configuration. Keep a rollback path and a rebuildable source of truth.',
+               'body': 'A vector index is derived data, so source changes must flow through an ingestion process. Use stable IDs so an update replaces the intended record rather than adding a duplicate. When a source is deleted or access changes, remove or filter every derived vector and cached result. Track ingestion status, content hash, revision, and index version. A successful write to a queue is not proof that search sees the update; measure indexing lag and verify with a known query. For large re-embeddings, build a new versioned collection, evaluate it, then switch an alias or reader configuration. Keep a rollback path and a rebuildable source of truth. Failure mode: the source file is deleted, but its chunks remain in the vector index or result cache. Search can surface content the user can no longer access. Propagate stable source ids and revisions through every derived store, invalidate caches on ACL changes, and verify with a known query that revoked text is absent.',
                'code': 'def upsert_source(source):\n'
                        '    chunks = parse_and_split(source)\n'
                        '    vector_store.delete(filter={"source_id": source.id})\n'
@@ -185,17 +121,7 @@ PAGE = {'title': 'Vector Databases',
                        'len(chunks)',
                'lang': 'python'},
               {'name': 'Capacity, operations, and evaluation',
-               'body': 'Operating a vector database means planning for storage, memory, replicas, '
-                       'backups, index builds, version upgrades, access, and recovery. Benchmark '
-                       'data shape and query filters matter as much as vector count. Record '
-                       'collection size, embedding dimension, index type and parameters, ingestion '
-                       'lag, query latency, recall, and error rates. Evaluate with expected '
-                       'neighbors and downstream answer needs, not only the database’s own score. '
-                       'Include source freshness and ACL tests. Back up the source documents and '
-                       'metadata as well as the vector index; derived vectors can be rebuilt, but '
-                       'the index may be faster to restore. For a modest corpus, compare a '
-                       'specialized service against an existing database’s vector extension or a '
-                       'local library.',
+               'body': 'Operating a vector database means planning for storage, memory, replicas, backups, index builds, version upgrades, access, and recovery. Benchmark data shape and query filters matter as much as vector count. Record collection size, embedding dimension, index type and parameters, ingestion lag, query latency, recall, and error rates. Evaluate with expected neighbors and downstream answer needs, not only the database’s own score. Include source freshness and ACL tests. Back up the source documents and metadata as well as the vector index; derived vectors can be rebuilt, but the index may be faster to restore. For a modest corpus, compare a specialized service against an existing database’s vector extension or a local library. Failure mode: a backup contains vectors but not model version, source revision, or filter metadata, so restored results cannot be trusted. Back up the rebuild inputs and configuration, measure restore and rebuild time, and alert on ingestion lag, recall drift, query latency, and storage growth rather than vector count alone.',
                'code': 'health = {\n'
                        '    "collection_version": index.version,\n'
                        '    "vector_count": index.count(),\n'
@@ -326,7 +252,7 @@ PAGE = {'title': 'Vector Databases',
                                 'is False',
                         'lang': 'python'}],
              'final': 'Revocation propagated through source storage, derived indexes, caches, and '
-                      'citations.'}],
+                      'citations.'}, {'title': 'Measure filtered recall before adding index complexity', 'problem': 'A team needs ten document chunks a user may read. Its approximate vector index returns fewer results after a tenant filter, but the team has not established whether the cause is the filter, the index, or missing data.', 'steps': [{'text': 'Build a small, labeled query set with expected neighbors, tenant ids, and both broad and selective filters.', 'code': 'cases = load_queries()\nassert all(c.expected_ids and c.tenant_id for c in cases)', 'lang': 'python'}, {'text': 'Run exact search and approximate search with the same embedding version, metric, k, and filter. Keep the exact result as the comparison baseline.', 'code': 'exact = exact_search(q, k=10, filter=scope)\nann = index.search(q, k=10, filter=scope)', 'lang': 'python'}, {'text': 'Compute filtered recall and p95 latency by filter selectivity. Confirm that missing expected records exist in the collection and are current.', 'code': 'recall = len(set(ann.ids) & set(exact.ids)) / max(1, len(exact.ids))\nrecord(q.id, recall=recall, latency_ms=ann.latency_ms)', 'lang': 'python'}, {'text': 'Choose the simplest configuration meeting the recall and latency targets. If recall fails, test candidate depth or a documented filter-aware index setting before changing metrics.', 'code': 'if recall < target_recall:\n    evaluate_next_documented_config()\nelse:\n    keep_current_index()', 'lang': 'python'}], 'final': 'The team can distinguish approximate-search loss from missing or unauthorized records and selects an index from measured filtered workload results.'}],
  'mistakes': [{'title': 'Assuming an approximate index returns exact neighbors',
                'wrong': 'hits = index.search(query, k=10)\n'
                         '# Treat all 10 as the true nearest matches.',

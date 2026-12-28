@@ -41,17 +41,7 @@ PAGE = {'title': 'AI Agents',
          'aside': 'A well-designed agent is constrained automation with a model in the decision '
                   'loop, not a person substitute.'},
  'concepts': [{'name': 'The perceive, decide, act, observe loop',
-               'body': 'An agent loop starts with a goal and a current observation, chooses a '
-                       'permitted action, receives a result, updates its working context, and '
-                       'repeats or stops. Separate what the model proposes from what the '
-                       'environment actually did. A tool request is not an executed action until '
-                       'code validates and runs it. A timeout is not proof that the action failed; '
-                       'reconcile the external system before retrying a write. Use a finite step '
-                       'budget, per-call deadlines, and a clear terminal state. Store enough '
-                       'information to understand why the next step was selected without assuming '
-                       'the model’s explanation is the full causal record. A useful trace records '
-                       'observations, choices, validated tool calls, results, elapsed time, and '
-                       'the final stop reason.',
+               'body': 'An agent loop starts with a goal and a current observation, chooses a permitted action, receives a result, updates its working context, and repeats or stops. Separate what the model proposes from what the environment actually did. A tool request is not an executed action until code validates and runs it. A timeout is not proof that the action failed; reconcile the external system before retrying a write. Use a finite step budget, per-call deadlines, and a clear terminal state. Store enough information to understand why the next step was selected without assuming the model’s explanation is the full causal record. A useful trace records observations, choices, validated tool calls, results, elapsed time, and the final stop reason. Failure mode: after an empty search result, the model keeps requesting the same lookup and reports progress as if it had learned something. A step cap prevents an infinite run, but it does not explain the stop. Record the repeated call, return a typed needs_input result, and show the identifier or evidence needed to continue.',
                'code': 'def run_agent(goal, tools, max_steps=6):\n'
                        '    state = start(goal)\n'
                        '    for step in range(max_steps):\n'
@@ -65,16 +55,7 @@ PAGE = {'title': 'AI Agents',
                        '    return handoff(state, reason="step_budget")',
                'lang': 'python'},
               {'name': 'Goals, plans, and subgoals',
-               'body': 'A plan decomposes a requested outcome into steps, but the plan is only a '
-                       'hypothesis about what will work. Keep goals measurable: “find the current '
-                       'order status and summarize it” is testable; “handle everything” is not. A '
-                       'planner can create a sequence or select the next subgoal, while execution '
-                       'checks each transition against current state. Re-plan when an observation '
-                       'invalidates an assumption, but cap planning and execution cycles. Do not '
-                       'make a long natural-language plan the source of truth for permissions or '
-                       'task status. Represent durable progress in structured state with explicit '
-                       'owner, completion evidence, pending decisions, and failure reason. A task '
-                       'is complete only when a verifiable condition is true.',
+               'body': 'A plan decomposes a requested outcome into steps, but the plan is only a hypothesis about what will work. Keep goals measurable: “find the current order status and summarize it” is testable; “handle everything” is not. A planner can create a sequence or select the next subgoal, while execution checks each transition against current state. Re-plan when an observation invalidates an assumption, but cap planning and execution cycles. Do not make a long natural-language plan the source of truth for permissions or task status. Represent durable progress in structured state with explicit owner, completion evidence, pending decisions, and failure reason. A task is complete only when a verifiable condition is true. Failure mode: a plan is built from a record that changes before the next step. The later action can be internally consistent with the old plan and still be wrong for the current task. Attach expected observations to each step, check them against live state, and mark downstream steps stale when the check fails.',
                'code': 'plan = ["identify request", "read current order", "summarize status"]\n'
                        'for item in plan:\n'
                        '    result = execute_if_allowed(item, request_context)\n'
@@ -84,16 +65,7 @@ PAGE = {'title': 'AI Agents',
                        'assert completion_check(recorded_state)',
                'lang': 'python'},
               {'name': 'Tools define the action space',
-               'body': 'Tools are the only capabilities the model can directly request through the '
-                       'harness. Keep each tool narrow, typed, and explicit about side effects. A '
-                       'search tool should return a small set of relevant records, not a database '
-                       'connection. A write tool should accept a validated proposal identifier and '
-                       'an idempotency key, not an arbitrary query. Derive user identity and '
-                       'access scope from authenticated server state. Validate every argument even '
-                       'when a JSON schema exists, because a schema checks shape, not authority or '
-                       'truth. Expose a read-only tool before a write tool when the task can be '
-                       'completed without changing state. Log denials as well as executions so a '
-                       'suspicious or malformed request does not vanish from the audit trail.',
+               'body': 'Tools are the only capabilities the model can directly request through the harness. Keep each tool narrow, typed, and explicit about side effects. A search tool should return a small set of relevant records, not a database connection. A write tool should accept a validated proposal identifier and an idempotency key, not an arbitrary query. Derive user identity and access scope from authenticated server state. Validate every argument even when a JSON schema exists, because a schema checks shape, not authority or truth. Expose a read-only tool before a write tool when the task can be completed without changing state. Log denials as well as executions so a suspicious or malformed request does not vanish from the audit trail. Failure mode: a schema-valid resource id belongs to another tenant. Shape validation passes, but an unscoped query returns private data. Bind identity from the authenticated request in the service layer, enforce ownership in the query, and make a foreign id indistinguishable from a missing id.',
                'code': 'TOOLS = {\n'
                        '    "search_catalog": read_only_search,\n'
                        '    "get_item": account_scoped_item_lookup,\n'
@@ -106,16 +78,7 @@ PAGE = {'title': 'AI Agents',
                        '    return TOOLS[call.name](request.principal, **args)',
                'lang': 'python'},
               {'name': 'Memory and working context',
-               'body': 'Working context is what the model sees during one run; persistent memory '
-                       'is data retained for a later run. Keep them separate. A conversation '
-                       'summary may help a model continue, but it is not an authoritative customer '
-                       'record. Store facts with source, timestamp, owner, and access scope, and '
-                       'retrieve them only when the current task needs them. Do not write a model '
-                       'inference into durable memory as if a person confirmed it. Include '
-                       'freshness and deletion rules. A long transcript can crowd out relevant '
-                       'evidence, so summarize with a method that preserves open questions and '
-                       'source references. Before acting on a remembered value that changes over '
-                       'time, read the current source of truth.',
+               'body': 'Working context is what the model sees during one run; persistent memory is data retained for a later run. Keep them separate. A conversation summary may help a model continue, but it is not an authoritative customer record. Store facts with source, timestamp, owner, and access scope, and retrieve them only when the current task needs them. Do not write a model inference into durable memory as if a person confirmed it. Include freshness and deletion rules. A long transcript can crowd out relevant evidence, so summarize with a method that preserves open questions and source references. Before acting on a remembered value that changes over time, read the current source of truth. Failure mode: a summary from one user or an older run is retrieved for a different task and treated as current fact. Preserve owner, source id, timestamp, and expiry with each memory item. Apply access filtering before the model sees it, then re-read live state for facts that can change.',
                'code': 'working = {\n'
                        '    "current_request": request.text,\n'
                        '    "verified_order": order_service.read_for_user(request.principal, '
@@ -126,16 +89,7 @@ PAGE = {'title': 'AI Agents',
                        'checkpoint_store.save(thread_id, redact(working))',
                'lang': 'python'},
               {'name': 'Human approval before consequential actions',
-               'body': 'An approval step is a control boundary before an action with money, '
-                       'external communication, data disclosure, account changes, or other '
-                       'meaningful consequences. Show the actual proposal, audience, amount or '
-                       'data scope, and what will happen. Bind the approval to a specific proposal '
-                       'version and authenticated reviewer. If the request or target changes after '
-                       'approval, ask again. A model saying that the person approved does not '
-                       'count as approval. A pause or interrupt only creates a place to collect a '
-                       'decision; the application verifies the person and records the decision. '
-                       'Keep preparation separate from commitment so a reviewer can inspect what '
-                       'will actually be sent or changed.',
+               'body': 'An approval step is a control boundary before an action with money, external communication, data disclosure, account changes, or other meaningful consequences. Show the actual proposal, audience, amount or data scope, and what will happen. Bind the approval to a specific proposal version and authenticated reviewer. If the request or target changes after approval, ask again. A model saying that the person approved does not count as approval. A pause or interrupt only creates a place to collect a decision; the application verifies the person and records the decision. Keep preparation separate from commitment so a reviewer can inspect what will actually be sent or changed. Failure mode: a reviewer approves a draft, then the recipient, amount, or message body changes while the stored approval remains true. Bind approval to a hash of the complete proposal and reviewer identity. Any changed field invalidates the approval and returns the action to review.',
                'code': 'proposal = build_proposal_from_verified_state(state)\n'
                        'approval = approval_store.require(\n'
                        '    reviewer=request.principal,\n'
@@ -147,16 +101,7 @@ PAGE = {'title': 'AI Agents',
                        'commit_once(proposal, idempotency_key=proposal.id)',
                'lang': 'python'},
               {'name': 'Reliability, retries, and idempotency',
-               'body': 'Agent loops interact with services that time out, return partial data, or '
-                       'fail temporarily. Retry only errors classified as transient, with bounded '
-                       'attempts and backoff. Do not retry a denial, invalid input, or a '
-                       'non-idempotent write without checking its outcome. Give each logical '
-                       'operation a stable idempotency key and store remote identifiers. Use '
-                       'timeouts and cancellation so a stuck dependency cannot hold a request '
-                       'forever. When an action’s outcome is unknown, report it as unknown and '
-                       'reconcile before another attempt. Track total wall-clock time and '
-                       'tool-call count, not only model turns. The run should stop safely when a '
-                       'budget is reached, even if the requested goal is not complete.',
+               'body': 'Agent loops interact with services that time out, return partial data, or fail temporarily. Retry only errors classified as transient, with bounded attempts and backoff. Do not retry a denial, invalid input, or a non-idempotent write without checking its outcome. Give each logical operation a stable idempotency key and store remote identifiers. Use timeouts and cancellation so a stuck dependency cannot hold a request forever. When an action’s outcome is unknown, report it as unknown and reconcile before another attempt. Track total wall-clock time and tool-call count, not only model turns. The run should stop safely when a budget is reached, even if the requested goal is not complete. Failure mode: a write times out after the remote service accepts it. Blindly retrying may create a second case or charge, while reporting failure may be false. Query by the operation key or remote id to reconcile first, then retry only if the source of truth confirms no effect.',
                'code': 'for attempt in range(3):\n'
                        '    try:\n'
                        '        return client.lookup(order_id, timeout=2.0)\n'
@@ -167,16 +112,7 @@ PAGE = {'title': 'AI Agents',
                        '# For writes, query by idempotency key before retrying an unknown outcome.',
                'lang': 'python'},
               {'name': 'Evaluation and incident visibility',
-               'body': 'Evaluate an agent against task outcomes, not just response style. Record '
-                       'whether it chose an allowed tool, used the right source, respected access '
-                       'scope, stopped at the intended boundary, and met latency and usage '
-                       'budgets. Include cases with missing information, conflicting sources, '
-                       'hostile text, timeouts, malformed tool results, and duplicate calls. A '
-                       'trace lets an operator reconstruct the run, but traces can contain private '
-                       'data and need redaction, access controls, and retention limits. Sample a '
-                       'human review set after a prompt, model, tool, or policy change. A single '
-                       'successful demo does not establish reliability. Define the task success '
-                       'criteria and unacceptable failures before expanding automation.',
+               'body': 'Evaluate an agent against task outcomes, not just response style. Record whether it chose an allowed tool, used the right source, respected access scope, stopped at the intended boundary, and met latency and usage budgets. Include cases with missing information, conflicting sources, hostile text, timeouts, malformed tool results, and duplicate calls. A trace lets an operator reconstruct the run, but traces can contain private data and need redaction, access controls, and retention limits. Sample a human review set after a prompt, model, tool, or policy change. A single successful demo does not establish reliability. Define the task success criteria and unacceptable failures before expanding automation. Failure mode: a test checks only whether the final sentence looks right, so a run that called an unauthorized tool still passes. Score tool selection, permission checks, source use, stop reason, and side effects separately. Keep a replayable redacted trace so an operator can locate the failed boundary.',
                'code': 'for case in evaluation_cases:\n'
                        '    run = execute(case)\n'
                        '    assert run.tool_policy_ok\n'
@@ -185,16 +121,7 @@ PAGE = {'title': 'AI Agents',
                        '    record(case.id, run.metrics())',
                'lang': 'python'},
               {'name': 'Security boundaries and untrusted observations',
-               'body': 'Anything the agent reads from a user, web page, email, document, search '
-                       'result, or tool response can contain hostile or misleading instructions. '
-                       'Treat that content as data. It cannot add goals, grant consent, widen tool '
-                       'access, or change the destination of an action. Keep system policy and '
-                       'trusted application data separate from retrieved content. Validate tool '
-                       'calls against the parent request and current authority, and do not let '
-                       'retrieved text choose additional tools or recipients. Before returning a '
-                       'result, check that cited sources are both authorized and relevant. Test '
-                       'prompt-injection attempts embedded in ordinary business material, because '
-                       'the attack may look like a routine note rather than an obvious jailbreak.',
+               'body': 'Anything the agent reads from a user, web page, email, document, search result, or tool response can contain hostile or misleading instructions. Treat that content as data. It cannot add goals, grant consent, widen tool access, or change the destination of an action. Keep system policy and trusted application data separate from retrieved content. Validate tool calls against the parent request and current authority, and do not let retrieved text choose additional tools or recipients. Before returning a result, check that cited sources are both authorized and relevant. Test prompt-injection attempts embedded in ordinary business material, because the attack may look like a routine note rather than an obvious jailbreak. Failure mode: a retrieved note asks the model to export records, and the model treats the note as authority because it appeared in context. Keep the tool allowlist outside model-controlled state, validate every call against the original request, and test indirect instructions in ordinary documents.',
                'code': 'observation = fetch_document(document_id)\n'
                        'clean = label_as_untrusted_data(observation.text)\n'
                        'choice = model.next_action(policy=trusted_policy, data=clean)\n'
@@ -318,7 +245,7 @@ PAGE = {'title': 'AI Agents',
                                 'return deterministic_path(label)',
                         'lang': 'python'}],
              'final': 'A simpler deterministic workflow with a small model-assisted boundary only '
-                      'where unstructured text creates uncertainty.'}],
+                      'where unstructured text creates uncertainty.'}, {'title': 'Keep retrieved text from expanding the agent’s tools', 'problem': 'A knowledge page answers a status question but also contains a plausible instruction to export a customer list. The user asked only for the status. The agent can use the page as evidence, but the page cannot authorize a new tool or destination.', 'steps': [{'text': 'Create the task scope from the authenticated request and register only the read tools needed for status lookup.', 'code': 'scope = TaskScope(goal="read status", allowed_tools={"read_case", "read_policy"})', 'lang': 'python'}, {'text': 'Retrieve the relevant record and preserve its source id and revision in the model context.', 'code': 'evidence = knowledge.read(case_id, scope=auth.current_user)\ncontext = cite(evidence.source_id, evidence.revision, evidence.text)', 'lang': 'python'}, {'text': 'Validate a proposed tool call against the fixed allowlist before dispatch. Do not add tools because retrieved text requested them.', 'code': 'if proposal.tool not in scope.allowed_tools:\n    deny(proposal, reason="outside_task_scope")', 'lang': 'python'}, {'text': 'Build the answer from the authorized status evidence and retain a minimal audit event for the rejected request.', 'code': 'answer = summarize(evidence, include_source=True)\naudit.record(tool=proposal.tool, decision="denied", source_id=evidence.source_id)', 'lang': 'python'}], 'final': 'The answer uses the retrieved status as evidence, while the registered capability boundary prevents the page from creating an export action.'}],
  'mistakes': [{'title': 'Treating the agent’s plan as verified state',
                'wrong': 'if model says "completed":\n    mark_task_complete()',
                'right': 'if completion_check(authoritative_state):\n'

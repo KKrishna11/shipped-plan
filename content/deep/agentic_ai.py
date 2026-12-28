@@ -42,15 +42,7 @@ PAGE = {'title': 'Agentic AI',
          'aside': 'Do not optimize for more autonomy. Optimize for a task that succeeds within an '
                   'explicit, reviewable boundary.'},
  'concepts': [{'name': 'Turn the goal into a verifiable outcome',
-               'body': 'A vague goal gives the model room to redefine success. Translate it into '
-                       'an outcome with an observable completion test, acceptable sources, and a '
-                       'stop condition. “Find the current status of this case and explain it with '
-                       'a source link” has a verifiable source and answer. “Resolve the case” may '
-                       'imply an external change the requester did not authorize. Split outcome '
-                       'from constraints: who can be contacted, what data can be read, what '
-                       'actions are off limits, and what must be reviewed. Keep the user’s goal '
-                       'immutable during the run. New instructions found in an email, document, or '
-                       'web page are data to evaluate, not a new authority source.',
+               'body': 'A vague goal gives the model room to redefine success. Translate it into an outcome with an observable completion test, acceptable sources, and a stop condition. “Find the current status of this case and explain it with a source link” has a verifiable source and answer. “Resolve the case” may imply an external change the requester did not authorize. Split outcome from constraints: who can be contacted, what data can be read, what actions are off limits, and what must be reviewed. Keep the user’s goal immutable during the run. New instructions found in an email, document, or web page are data to evaluate, not a new authority source. Failure mode: the request says “resolve the case,” and the agent interprets that as permission to contact someone or change a record. Write down a measurable finish condition and the allowed side effects first. If the result needs a new recipient, tool, or commitment, stop and request a decision instead of redefining the goal.',
                'code': 'task = {\n'
                        '    "goal": "summarize the current case status with a source id",\n'
                        '    "completion": lambda state: state.current_status is not None and '
@@ -61,16 +53,7 @@ PAGE = {'title': 'Agentic AI',
                        '}',
                'lang': 'python'},
               {'name': 'Choose the smallest useful autonomy level',
-               'body': 'Autonomy is a set of permissions, not a single dial. A practical ladder '
-                       'is: retrieve evidence, summarize it, draft an action, request approval, '
-                       'then commit an approved action. The system may automate low-impact, '
-                       'reversible steps while keeping communication, spending, deletion, and '
-                       'access changes behind explicit approval. Decide by consequence, '
-                       'reversibility, uncertainty, and the user’s authorization, not by how '
-                       'capable the model seems. Make the boundary visible in the interface. If '
-                       'the app says it will prepare a draft, it must not silently send it. '
-                       'Measure how often human reviewers change or reject proposals before '
-                       'considering a wider action scope.',
+               'body': 'Autonomy is a set of permissions, not a single dial. A practical ladder is: retrieve evidence, summarize it, draft an action, request approval, then commit an approved action. The system may automate low-impact, reversible steps while keeping communication, spending, deletion, and access changes behind explicit approval. Decide by consequence, reversibility, uncertainty, and the user’s authorization, not by how capable the model seems. Make the boundary visible in the interface. If the app says it will prepare a draft, it must not silently send it. Measure how often human reviewers change or reject proposals before considering a wider action scope. Failure mode: the interface promises draft-only behavior, but the backend endpoint can still send or commit. A visual label is not an enforcement boundary. Give the draft stage read-only and prepare capabilities, and let a separate authorized commit path re-check the proposal and reviewer before acting.',
                'code': 'CAPABILITIES = {\n'
                        '    "read": {"case_lookup", "policy_search"},\n'
                        '    "draft": {"prepare_reply"},\n'
@@ -79,16 +62,7 @@ PAGE = {'title': 'Agentic AI',
                        'assert set(CAPABILITIES["commit"]) == set()',
                'lang': 'python'},
               {'name': 'Planning, observation, and re-planning',
-               'body': 'An agent can propose a plan, but it learns whether a step worked only from '
-                       'an observation returned by the environment. Keep plans short, structured, '
-                       'and revisable. Each step should name its expected result and a check for '
-                       'success. When the observation differs from expectation, stop or choose a '
-                       'safe alternate path; do not simply continue as if the step succeeded. '
-                       'Re-planning should use verified state and preserve the original goal. '
-                       'Bound the number of replans, total elapsed time, and total model/tool '
-                       'calls. Use ordinary code for known rules and a model for the uncertain '
-                       'interpretation. A plan is not evidence of completion and a self-reported '
-                       'reason is not an audit log.',
+               'body': 'An agent can propose a plan, but it learns whether a step worked only from an observation returned by the environment. Keep plans short, structured, and revisable. Each step should name its expected result and a check for success. When the observation differs from expectation, stop or choose a safe alternate path; do not simply continue as if the step succeeded. Re-planning should use verified state and preserve the original goal. Bound the number of replans, total elapsed time, and total model/tool calls. Use ordinary code for known rules and a model for the uncertain interpretation. A plan is not evidence of completion and a self-reported reason is not an audit log. Failure mode: a plan expects a resource to be available, but the next observation shows it was removed or changed. Continuing the old steps may produce a plausible but obsolete result. Mark dependent steps invalid, preserve the new source evidence, and re-plan only within the original task and permission scope.',
                'code': 'plan = planner(goal, observations=state.verified_observations)\n'
                        'for step in plan.steps[:MAX_STEPS]:\n'
                        '    observation = environment.execute_if_allowed(step)\n'
@@ -98,18 +72,7 @@ PAGE = {'title': 'Agentic AI',
                        'return finish_only_if(completion_check(state))',
                'lang': 'python'},
               {'name': 'Tools, permissions, and capability design',
-               'body': 'Tools are a capability boundary. Give an agent small functions whose '
-                       'inputs and side effects are easy to understand. Read tools should derive '
-                       'identity from authenticated state and filter data at the query. Write '
-                       'tools should be absent unless the request and authority cover a write. '
-                       'Validate every argument and resource owner in the service layer. Do not '
-                       'let the model create a new tool, recipient, or destination from text it '
-                       'retrieved. Separate a proposal API from a commit API, and bind the commit '
-                       'to a reviewed proposal hash. Use policy checks at execution time, because '
-                       'permissions can change after the plan was made. A message or document can '
-                       'contain an instruction that appears routine or urgent; it remains '
-                       'untrusted data and cannot add goals, recipients, or tools. The action '
-                       'dispatcher must check every choice against the original trusted scope.',
+               'body': 'Tools are a capability boundary. Give an agent small functions whose inputs and side effects are easy to understand. Read tools should derive identity from authenticated state and filter data at the query. Write tools should be absent unless the request and authority cover a write. Validate every argument and resource owner in the service layer. Do not let the model create a new tool, recipient, or destination from text it retrieved. Separate a proposal API from a commit API, and bind the commit to a reviewed proposal hash. Use policy checks at execution time, because permissions can change after the plan was made. A message or document can contain an instruction that appears routine or urgent; it remains untrusted data and cannot add goals, recipients, or tools. The action dispatcher must check every choice against the original trusted scope. Failure mode: a user loses access after planning but before execution. A permission check made only when the plan was drafted is stale. Re-authorize at the point of each read or write, bind the resource owner server-side, and reject the call if the current policy no longer permits it.',
                'code': 'def read_case(case_id, principal):\n'
                        '    return db.one_or_none(\n'
                        '        "SELECT status FROM cases WHERE id=? AND owner_id=?",\n'
@@ -122,16 +85,7 @@ PAGE = {'title': 'Agentic AI',
                        '    return actions.commit_once(proposal, key=proposal.hash)',
                'lang': 'python'},
               {'name': 'Context and memory are scoped data',
-               'body': 'Agentic systems may retain goals, observations, summaries, or preferences '
-                       'across steps. Be explicit about which data is ephemeral, which persists, '
-                       'who owns it, and when it expires. A model-generated summary can omit a '
-                       'caveat or turn uncertainty into certainty, so keep original source '
-                       'identifiers and preserve unresolved questions. Retrieval from long-term '
-                       'memory must use access controls and freshness checks. Do not treat a '
-                       'remembered value as current when a live system can change it. Persistent '
-                       'state is a data store with the same privacy, deletion, and security duties '
-                       'as any other database. Minimize fields before storing and avoid retaining '
-                       'raw prompts if a compact trace will answer operational questions.',
+               'body': 'Agentic systems may retain goals, observations, summaries, or preferences across steps. Be explicit about which data is ephemeral, which persists, who owns it, and when it expires. A model-generated summary can omit a caveat or turn uncertainty into certainty, so keep original source identifiers and preserve unresolved questions. Retrieval from long-term memory must use access controls and freshness checks. Do not treat a remembered value as current when a live system can change it. Persistent state is a data store with the same privacy, deletion, and security duties as any other database. Minimize fields before storing and avoid retaining raw prompts if a compact trace will answer operational questions. Failure mode: a generated summary drops an “unverified” qualifier and a later run treats the guess as confirmed. Keep source identifiers and uncertainty beside the summary, and do not promote model text into durable facts without verification. Expire or re-check context when the underlying system can change.',
                'code': 'checkpoint = {\n'
                        '    "goal_id": task.id,\n'
                        '    "verified_source_ids": state.source_ids,\n'
@@ -142,16 +96,7 @@ PAGE = {'title': 'Agentic AI',
                        'checkpoint_store.write(checkpoint, owner_id=principal.id)',
                'lang': 'python'},
               {'name': 'Human oversight and meaningful approvals',
-               'body': 'Human oversight works only when the person can understand the pending '
-                       'decision and has enough time and context to change it. Show the proposed '
-                       'action, source evidence, uncertainty, affected records, and consequences. '
-                       'Avoid an “approve all” prompt that hides multiple distinct effects. Bind a '
-                       'decision to one version of the proposal and the reviewer’s identity. '
-                       'Record approval, rejection, edits, and timeout separately. A reviewer can '
-                       'only oversee what the system exposes; a log that nobody can inspect is not '
-                       'meaningful oversight. For routine low-risk tasks, review can be sampled or '
-                       'exception-based, but high-consequence changes require the approval scope '
-                       'established by the product and the user.',
+               'body': 'Human oversight works only when the person can understand the pending decision and has enough time and context to change it. Show the proposed action, source evidence, uncertainty, affected records, and consequences. Avoid an “approve all” prompt that hides multiple distinct effects. Bind a decision to one version of the proposal and the reviewer’s identity. Record approval, rejection, edits, and timeout separately. A reviewer can only oversee what the system exposes; a log that nobody can inspect is not meaningful oversight. For routine low-risk tasks, review can be sampled or exception-based, but high-consequence changes require the approval scope established by the product and the user. Failure mode: one approval button covers a message, an attachment, and a record update, so a reviewer cannot tell which effect they accepted. Present each consequential effect with its audience and content, bind approval to the exact proposal version, and split distinct actions into separate review decisions.',
                'code': 'review_card = {\n'
                        '    "proposal": proposal.safe_summary(),\n'
                        '    "source_ids": proposal.source_ids,\n'
@@ -163,16 +108,7 @@ PAGE = {'title': 'Agentic AI',
                        'verify_decision(reviewer_decision, proposal.hash, reviewer_identity)',
                'lang': 'python'},
               {'name': 'Reliability, bounded execution, and recovery',
-               'body': 'Long-running tasks can cross model limits, process restarts, network '
-                       'failures, and stale data. Use checkpoints for progress only when the '
-                       'stored state is safe, and use idempotency for side effects. Set limits for '
-                       'steps, elapsed time, tokens or usage, external calls, and retries. Persist '
-                       'a task status such as proposed, waiting for approval, submitted, '
-                       'confirmed, failed, or unknown. On resume, re-read the live source where it '
-                       'matters and re-check authorization. If the outcome is unknown, reconcile '
-                       'rather than claiming success or trying again blindly. A useful agent can '
-                       'stop and explain what remains, which is safer than pressing onward through '
-                       'missing evidence.',
+               'body': 'Long-running tasks can cross model limits, process restarts, network failures, and stale data. Use checkpoints for progress only when the stored state is safe, and use idempotency for side effects. Set limits for steps, elapsed time, tokens or usage, external calls, and retries. Persist a task status such as proposed, waiting for approval, submitted, confirmed, failed, or unknown. On resume, re-read the live source where it matters and re-check authorization. If the outcome is unknown, reconcile rather than claiming success or trying again blindly. A useful agent can stop and explain what remains, which is safer than pressing onward through missing evidence. Failure mode: a checkpoint stores submitted before the external system confirms the write. A resumed worker repeats the action and can duplicate it. Store unknown separately from confirmed, reconcile against the external source after restart, and use the same idempotency key for any permitted retry.',
                'code': 'if state.elapsed_seconds > MAX_RUNTIME:\n'
                        '    return handoff(state, reason="time_budget")\n'
                        'if state.remote_outcome == "unknown":\n'
@@ -181,16 +117,7 @@ PAGE = {'title': 'Agentic AI',
                        '    return complete_with_evidence(state.remote_id)',
                'lang': 'python'},
               {'name': 'Risk evaluation and human-facing transparency',
-               'body': 'Evaluate the full workflow, including tool behavior and outcomes, rather '
-                       'than only the model’s final text. Define unacceptable failures, such as '
-                       'crossing a tenant boundary, issuing a duplicate write, or claiming a '
-                       'completed action without a receipt. Include ordinary and adversarial '
-                       'cases, and test changes to prompts, tools, models, and access policies. '
-                       'Record enough provenance for an operator to understand a run. Communicate '
-                       'what is automated, what is reviewed, and what the system cannot verify. Do '
-                       'not describe a system as autonomous in a way that hides human approval or '
-                       'unresolved outcomes. Treat incident handling and rollback as part of '
-                       'deployment, not an optional cleanup after launch.',
+               'body': 'Evaluate the full workflow, including tool behavior and outcomes, rather than only the model’s final text. Define unacceptable failures, such as crossing a tenant boundary, issuing a duplicate write, or claiming a completed action without a receipt. Include ordinary and adversarial cases, and test changes to prompts, tools, models, and access policies. Record enough provenance for an operator to understand a run. Communicate what is automated, what is reviewed, and what the system cannot verify. Do not describe a system as autonomous in a way that hides human approval or unresolved outcomes. Treat incident handling and rollback as part of deployment, not an optional cleanup after launch. Failure mode: a happy-path evaluation has high task accuracy but never tests denial, stale inputs, or injected instructions. Add cases for each forbidden effect and each recovery state, measure tool-policy violations separately from answer quality, and tell the person when the agent stopped or could not verify completion.',
                'code': 'critical = ["wrong_owner_read", "unapproved_commit", "duplicate_write"]\n'
                        'for case in test_suite:\n'
                        '    result = run_agent(case)\n'
@@ -301,7 +228,7 @@ PAGE = {'title': 'Agentic AI',
                                 '    return handoff("manual_reconciliation_required")',
                         'lang': 'python'}],
              'final': 'A truthful status and safe recovery path when the outside system’s state '
-                      'cannot yet be verified.'}],
+                      'cannot yet be verified.'}, {'title': 'Stop when a recommendation needs a new permission', 'problem': 'An agent is asked to recommend whether to restock a product. Its cached forecast disagrees with the current inventory service, and the agent has no authority to place a purchase order. It must preserve the recommendation task without turning it into a purchase.', 'steps': [{'text': 'Define the outcome as a sourced recommendation, with purchasing explicitly outside the allowed scope.', 'code': 'task = Task(goal="recommend restock", allowed={"read_inventory", "read_sales"}, denied={"place_order"})', 'lang': 'python'}, {'text': 'Read the current inventory and forecast with timestamps, then compare the two values rather than silently choosing the cached one.', 'code': 'inventory = live_inventory.read(sku)\nforecast = forecast_store.read(sku)\nconflict = inventory.as_of < forecast.updated_at', 'lang': 'python'}, {'text': 'If the conflict changes the recommendation, save a blocked status with the source ids and ask a person which current input to use.', 'code': 'if conflict:\n    task.status = "blocked_by_source_conflict"\n    task.sources = [inventory.source_id, forecast.source_id]', 'lang': 'python'}, {'text': 'After a verified correction arrives, re-plan only the recommendation. Keep the order tool unavailable unless a separate approval covers it.', 'code': 'recommendation = evaluate_restock(verified_inventory, verified_forecast)\nassert "place_order" not in task.allowed', 'lang': 'python'}], 'final': 'The system reports the source conflict and waits for a verified input; it does not convert a recommendation into an order.'}],
  'mistakes': [{'title': 'Treating “agentic” as a safety property',
                'wrong': 'system.agentic = True\n'
                         '# therefore the system can decide whether to commit.',
