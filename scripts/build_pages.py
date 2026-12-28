@@ -42,6 +42,10 @@ def content_for(name):
     }
 
 DEEP_SLUGS = {"systemdesign": "system-design"}
+# deep pages whose file name differs from the sheet entry slug: the sheet slug is
+# the one the site links, and the file-name slug keeps working as an alias
+DEEP_ALIASES = {"transformers-and-attention-mechanism": "transformer-architecture"}
+COMPANION_ALIAS = {"transformers-and-attention-mechanism": "transformer-architecture"}
 
 def load_deep():
     d = os.path.join(ROOT, "content", "deep")
@@ -55,6 +59,9 @@ def load_deep():
         mod = __import__(f[:-3])
         slug = DEEP_SLUGS.get(f[:-3], f[:-3].replace("_", "-"))
         pages[slug] = mod.PAGE
+    for alias, src in DEEP_ALIASES.items():
+        if src in pages:
+            pages[alias] = pages[src]
     return pages
 
 def main():
@@ -91,11 +98,12 @@ def main():
         import diagrams as DIAGRAMS_MOD
         import projects as PROJECTS_MOD
         for dslug, page in deep.items():
-            page["company"] = COMPANY_MOD.COMPANY.get(dslug, [])
-            page["videos"] = VIDEOS_MOD.VIDEOS.get(dslug, {})
-            page["diagrams"] = DIAGRAMS_MOD.DIAGRAMS.get(dslug, {})
-            page["projects"] = PROJECTS_MOD.PROJECTS.get(dslug, [])
-            kinds = KINDS_MOD.KINDS.get(dslug, [])
+            ckey = dslug if COMPANY_MOD.COMPANY.get(dslug) else COMPANION_ALIAS.get(dslug, dslug)
+            page["company"] = COMPANY_MOD.COMPANY.get(ckey, [])
+            page["videos"] = VIDEOS_MOD.VIDEOS.get(ckey, {})
+            page["diagrams"] = DIAGRAMS_MOD.DIAGRAMS.get(ckey, {})
+            page["projects"] = PROJECTS_MOD.PROJECTS.get(ckey, [])
+            kinds = KINDS_MOD.KINDS.get(ckey, [])
             for qi, q in enumerate(page.get("interview", [])):
                 q["kind"] = kinds[qi] if qi < len(kinds) else "fundamentals"
     except Exception as e:  # noqa: BLE001
