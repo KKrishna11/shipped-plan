@@ -801,3 +801,190 @@ VIDEOS = {
   "why": "Eleven minutes on metrics, dimensions, dashboards and alarms, which is the vocabulary you need before a bill or an incident makes sense. It does not cover cost, so pair it with the budgets commands on this page.",
  },
 }
+
+# the seven standard interview concepts the page does not cover
+PAGE["concepts"] += [
+ {"name": "Messaging: SQS, SNS and EventBridge",
+  "body": "Three services, three shapes, and choosing wrongly is a redesign. SQS is a queue: one message, one consumer, polled, with a visibility timeout that hides a message while it is being processed and a dead letter queue for the ones that keep failing. Standard queues are at least once and unordered; FIFO queues give ordering per message group and deduplication, at a lower throughput. SNS is a topic: one publish, many subscribers, push delivery to queues, Lambdas, HTTP endpoints or phones. EventBridge is a bus with rules: publishers put events with a source and detail type, rules match on the event content and route to targets, and the schema registry documents what the events look like. The judgement is about coupling. A queue couples one producer to one consumer group and is the right choice for work. A topic fans out and is the right choice for notification. A bus is for routing between services by content, and it is the right choice when the producer should not know who cares. The classic pattern is a topic fanning into queues, so each consumer has its own buffer and its own retry policy.",
+  "code": r'''import json
+import boto3
+
+sqs = boto3.client("sqs", region_name="ap-south-1")
+sns = boto3.client("sns", region_name="ap-south-1")
+events = boto3.client("events", region_name="ap-south-1")
+
+# a queue with a dead letter queue and a redrive policy
+dlq = sqs.create_queue(QueueName="orders-dlq")["QueueUrl"]
+q = sqs.create_queue(QueueName="orders", Attributes={
+    "VisibilityTimeout": "60",
+    "RedrivePolicy": json.dumps({"deadLetterTargetArn": sqs.get_queue_attributes(
+        QueueUrl=dlq, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"],
+        "maxReceiveCount": "5"})})["QueueUrl"]
+
+# fan-out: one publish, every subscriber gets its own copy
+topic = sns.create_topic(Name="orders-placed")["TopicArn"]
+sns.subscribe(TopicArn=topic, Protocol="sqs", Endpoint=sqs.get_queue_attributes(
+    QueueUrl=q, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"])
+
+# content-based routing on a bus, so the producer never names its consumers
+events.put_rule(Name="orders-high-value", EventBusName="default",
+                EventPattern=json.dumps({"source": ["acme.orders"],
+                                         "detail-type": ["order.placed"],
+                                         "detail": {"total_minor": [{"numeric": [">", 100000]}]}}),
+                Targets=[{"Id": "review", "Arn": q}])
+
+sns.publish(TopicArn=topic, Message=json.dumps({"order_id": "ord_01J8X4", "total_minor": 129900}))''',
+  "lang": "python"},
+ {"name": "The Well-Architected framework",
+  "body": "The framework is six questions asked about a workload: operational excellence, security, reliability, performance efficiency, cost optimisation and sustainability. Each has pillars, each pillar has design principles and best practices, and the useful part is not the document but the review: a team walks its own workload against the questions, records the risks it accepts, and comes back in six months. The output that matters is a short list of high-risk items with an owner, not a score. Two habits make a review worth the afternoon. Bring the architecture diagram and the last three incidents, because the incidents show which pillar is actually weak. And separate the trade-offs explicitly, since almost every improvement moves cost: multi-region raises reliability and spend, caching raises performance and complexity, a managed service lowers operational load and raises the per-unit price. A team that can say which trade-off it chose and why is doing the review properly, and a team that scores itself green on all six has done a checklist.",
+  "code": r'''# a review that produces risks and owners, not a score
+REVIEW = [
+    {"pillar": "reliability", "question": "What happens when the primary AZ fails?",
+     "finding": "single-AZ RDS, 40 minute restore from snapshot", "risk": "high",
+     "owner": "platform", "action": "multi-AZ instance, RTO 5 min", "due": "2027-01-31"},
+    {"pillar": "cost", "question": "What is the cost per request?",
+     "finding": "one NAT gateway per AZ, 60 percent of network spend", "risk": "medium",
+     "owner": "platform", "action": "VPC endpoints for S3 and DynamoDB", "due": "2027-02-15"},
+    {"pillar": "security", "question": "Who can read the customer bucket?",
+     "finding": "three roles have s3:* on the account", "risk": "high",
+     "owner": "security", "action": "scope to prefix and actions", "due": "2027-01-15"},
+]
+
+def summary(review):
+    high = [r for r in review if r["risk"] == "high"]
+    print(f"{len(review)} findings, {len(high)} high, {len({r['owner'] for r in review})} owners")
+    for r in high:
+        print(f"  {r['pillar']:12} {r['finding'][:60]:62} -> {r['action']} ({r['owner']})")
+
+summary(REVIEW)''',
+  "lang": "python"},
+ {"name": "CI/CD pipelines",
+  "body": "A pipeline on AWS is a sequence of steps with an artifact between each one: build and test, produce an immutable artifact, deploy to an environment, verify, promote. The specific services matter less than the properties. Credentials come from a role the pipeline assumes, never from a long-lived key in a variable, which is what OIDC federation from GitHub Actions or a CodePipeline service role gives you. The artifact is versioned and immutable, so the thing that reached production can be identified later. The deploy is a strategy, not a copy: rolling with health checks, blue-green with a shift and a rollback, or canary with alarms that trigger the rollback automatically. Environments are separate accounts or at least separate stacks, and production is behind an approval that a person actually reads. The verification step is the one teams skip: a smoke test against the deployed URL and an alarm watch for five minutes, which turns a bad deploy into a two minute incident instead of a two hour one.",
+  "code": r'''# GitHub Actions to AWS with OIDC: no stored keys, one role per environment
+name: deploy
+on: { push: { branches: [main] } }
+permissions: { id-token: write, contents: read }
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: production            # approvals live here
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::111122223333:role/gh-deploy
+          aws-region: ap-south-1
+      - run: |
+          aws s3 cp dist/ s3://acme-artifacts/${{ github.sha }}/ --recursive
+      - name: deploy with a canary and automatic rollback
+        run: |
+          aws deploy create-deployment \
+            --application-name orders --deployment-group-name prod \
+            --revision revisionType=S3,s3Location={bucket=acme-artifacts,key=${{ github.sha }}/app.zip,bundleType=zip} \
+            --deployment-config-name CodeDeployDefault.ECSLinear10PercentEvery1Minutes
+      - name: verify before promoting
+        run: |
+          for i in $(seq 1 30); do curl -fsS https://api.example.com/healthz && break || sleep 10; done
+          aws cloudwatch wait alarm-state-exists --alarm-names orders-5xx''',
+  "lang": "yaml"},
+ {"name": "Route 53 and CloudFront",
+  "body": "Route 53 is DNS with health checks and routing policies: simple, weighted for a canary, latency-based to send a user to the nearest region, failover with a health check on the primary, and geolocation for data residency. Use an alias record for an AWS target rather than a CNAME, because an alias is answered from the zone itself, costs nothing to query and follows the target if its address changes. CloudFront is the cache in front: a distribution has origins, and behaviours that match a path pattern and decide the cache policy, the TTLs, the allowed methods, and whether to forward headers, cookies and query strings. The mistake that costs the most is forwarding everything, because a cache key that includes every header caches nothing and every request goes to the origin. Set the cache key to what actually varies the response, use origin request policies for what the origin needs but the cache should ignore, and invalidate deliberately, since an invalidation is a request to refetch and not a fix for a bad TTL.",
+  "code": r'''import boto3
+
+r53 = boto3.client("route53", region_name="us-east-1")
+cf = boto3.client("cloudfront", region_name="us-east-1")
+
+# latency routing across two regions, with an alias to the load balancer in each
+r53.change_resource_record_sets(HostedZoneId=ZONE_ID, ChangeBatch={"Changes": [{
+    "Action": "UPSERT",
+    "ResourceRecordSet": {"Name": "api.example.com", "Type": "A",
+        "SetIdentifier": "ap-south-1", "Region": "ap-south-1",
+        "AliasTarget": {"HostedZoneId": "ZP97RAFLXTNZK", "DNSName": "dualstack.orders-1.elb.amazonaws.com",
+                        "EvaluateTargetHealth": True}}}]})
+
+# a cache policy that keys on the query string that matters, not on every header
+policy = cf.create_cache_policy(CachePolicyConfig={
+    "Name": "api-v1", "DefaultTTL": 60, "MaxTTL": 300, "MinTTL": 0,
+    "ParametersInCacheKeyAndForwardedToOrigin": {
+        "EnableAcceptEncodingGzip": True,
+        "HeadersConfig": {"HeaderBehavior": "none"},              # headers do not vary the cache
+        "CookiesConfig": {"CookieBehavior": "none"},
+        "QueryStringsConfig": {"QueryStringBehavior": "whitelist",
+                               "QueryStrings": {"Quantity": 1, "Items": ["currency"]}}}})["CachePolicy"]
+
+print(policy["Id"], "cache policy created")''',
+  "lang": "python"},
+ {"name": "The shared responsibility model",
+  "body": "AWS secures the cloud; you secure what you put in it. The line moves with the service type, and knowing where it sits for each service is the whole point. On EC2 you own the guest operating system, its patches, its firewall rules and everything above. On RDS you own the schema, the users, the network access and the encryption choice, while AWS patches the engine and the host. On Lambda you own the code, its permissions and its dependencies, and AWS owns the runtime and the host entirely. On S3 you own the bucket policy, the object ACLs and the data, and AWS owns the storage fleet. The failures that make the news are almost always on your side of the line: a public bucket, an over-permissive role, an unpatched instance, a key in a repository. Two practical consequences. Compliance artifacts are shared too, so AWS provides the certifications for the infrastructure and you provide the evidence for your own controls. And the model is why a managed service is not automatically secure: it moves the work, it does not remove it.",
+  "code": r'''# where the line sits, written down per service so nobody assumes
+RESPONSIBILITY = {
+    "ec2":  {"aws": ["hypervisor", "host", "network", "physical"],
+             "you": ["guest OS patches", "security groups", "app", "data"]},
+    "rds":  {"aws": ["host", "engine patches", "backups infrastructure"],
+             "you": ["schema", "db users", "security groups", "encryption choice", "data"]},
+    "lambda": {"aws": ["runtime", "host", "scaling"],
+               "you": ["code", "dependencies", "execution role", "env config", "data"]},
+    "s3":   {"aws": ["storage fleet", "durability"],
+             "you": ["bucket policy", "block public access", "encryption choice", "data"]},
+}
+
+def audit(service: str, controls: dict) -> list[str]:
+    """Which of your side of the line has no evidence attached yet."""
+    mine = RESPONSIBILITY[service]["you"]
+    return [c for c in mine if not controls.get(c)]
+
+print("gaps on rds:", audit("rds", {"schema": True, "db users": True, "security groups": False,
+                                    "encryption choice": True, "data": True}))''',
+  "lang": "python"},
+ {"name": "Multi-account strategy",
+  "body": "One account for everything is the configuration that makes an incident unbounded: one set of limits, one blast radius, one bill nobody can attribute. The usual structure is an organisation with accounts per environment and per workload, grouped into organisational units so a policy can be applied to a group rather than to each account. Three pieces do the work. Service control policies set the ceiling on what any principal in an account can do, including the root user, which is how you forbid a region, block public buckets or require encryption across a whole unit. Central logging collects CloudTrail, VPC flow logs and Config findings into a dedicated account that no workload can write to or delete from, so the evidence survives the incident. And cross-account roles with a trust policy replace shared users: a person or a pipeline assumes a role in the target account, and the access is logged where it happened. A landing zone or Control Tower sets this up; the part that needs judgement is the account boundaries, which should follow ownership and data sensitivity rather than the org chart of the month.",
+  "code": r'''# an SCP that holds across an OU, including the root user
+import json
+
+DENY = {
+    "Version": "2012-10-17",
+    "Statement": [
+        {"Sid": "NoPublicBuckets", "Effect": "Deny",
+         "Action": ["s3:PutBucketPublicAccessBlock", "s3:PutBucketAcl"],
+         "Resource": "*",
+         "Condition": {"StringEquals": {"s3:x-amz-acl": ["public-read", "public-read-write"]}}},
+        {"Sid": "NoLeavingTheRegion", "Effect": "Deny", "Action": "*", "Resource": "*",
+         "Condition": {"StringNotEquals": {"aws:RequestedRegion": ["ap-south-1", "us-east-1"]}}},
+        {"Sid": "NoDisablingAudit", "Effect": "Deny",
+         "Action": ["cloudtrail:StopLogging", "cloudtrail:DeleteTrail", "config:DeleteConfigurationRecorder"],
+         "Resource": "*"},
+    ],
+}
+
+org = boto3.client("organizations", region_name="us-east-1")
+policy = org.create_policy(Name="baseline", Type="SERVICE_CONTROL_POLICY",
+                           Content=json.dumps(DENY))["Policy"]["PolicyId"]
+org.attach_policy(PolicyId=policy, TargetId="ou-abc1-workloads")''',
+  "lang": "python"},
+ {"name": "Monitoring and tracing (X-Ray)",
+  "body": "CloudWatch tells you that a service is slow; X-Ray tells you which hop made it slow. A trace is a request with a trace id, made of segments, one per service, each with subsegments for the calls it made: a database query, an HTTP call, an SNS publish. The id travels in a header, so the trace follows the request across Lambda, API Gateway, ECS and the SDK calls in between, and the service map draws the dependencies with latency and error rates on each edge. Sampling decides the cost: you cannot trace every request at volume, so the default samples a percentage and always keeps the interesting ones, errors and slow requests. Instrument the edges you own, propagate the header, and add annotations for the business keys you will want to filter on, such as customer tier or endpoint, since annotations are indexed and metadata is not. OpenTelemetry is the portable version of the same model, and the choice between it and the native agent is about lock-in rather than capability.",
+  "code": r'''from aws_xray_sdk.core import xray_recorder, patch_all
+
+patch_all()          # wraps boto3, requests and the common frameworks
+
+@xray_recorder.capture("charge_card")
+def charge_card(order_id: str, amount_minor: int) -> dict:
+    sub = xray_recorder.current_subsegment()
+    sub.put_annotation("order_id", order_id)          # indexed: usable in filters
+    sub.put_metadata("amount", {"minor": amount_minor, "currency": "INR"})  # not indexed
+
+    with xray_recorder.capture("stripe.authorize"):
+        result = gateway.authorize(order_id, amount_minor)   # the HTTP call is its own subsegment
+
+    sub.put_annotation("authorized", result["ok"])
+    return result
+
+def handler(event, context):
+    with xray_recorder.capture("checkout"):
+        return charge_card(event["order_id"], event["total_minor"])
+
+# the trace header is what makes one request one trace across services
+# X-Amzn-Trace-Id: Root=1-5759e988-bd862e3fe1be46a994272793;Sampled=1''',
+  "lang": "python"},
+]
