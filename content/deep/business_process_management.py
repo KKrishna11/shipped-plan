@@ -14,109 +14,302 @@ PAGE = {
     'aside': 'The failure mode is a modelling exercise that produces a beautiful diagram nobody uses. A model earns its keep when it is tied to numbers: cycle time, arrival rate, rework rate, cost per case.',
   },
   'concepts': [
-    {
-      'name': 'Process discovery and the as-is map',
-      'body': 'Discovery has three sources and you want all three. What people say they do, which gives you the intent and the exceptions they know about. What the systems record, which gives you the paths and the timings. What the documents say, which gives you the rules the process is supposed to follow. The gaps between the three are where the improvement lives. Map the as-is at the level of detail that answers your question: a five-step map for a management conversation, a twenty-step map with systems and handoffs for an automation decision. Do not model the to-be before you have seen the as-is; that is how processes get designed for a company that does not exist.',
-      'code': r"""# as-is map, one line per step, with system and wait time
-step,        actor,      system,     work_min, wait_hours
-receive,     broker,     email,      5,        0
-register,    ops,        policy db,  12,       6.5
-assess,      assessor,   claims app, 45,       18.0
-approve,     manager,    claims app, 6,        22.4
-pay,         finance,    ledger,     8,        30.1""",
-      'lang': 'text',
-    },
-    {
-      'name': 'BPMN 2.0: pools, lanes, gateways, and events',
-      'body': 'A pool is an organisation; lanes inside it are roles. Tasks are work, gateways are decisions (exclusive for one path, parallel for all, inclusive for some), and events mark starts, ends, timers, messages and errors. Boundary events attach to a task to handle the case where it takes too long or fails. The notation has a small core and a large periphery: stick to the core. A model a business person can read beats a model that is formally complete. Use collaboration diagrams when two organisations are involved, and never mix a message flow inside a pool with a sequence flow.',
-      'code': r"""<bpmn:process id="Claims" isExecutable="true">
-  <bpmn:startEvent id="start"/>
-  <bpmn:sequenceFlow sourceRef="start" targetRef="assess"/>
-  <bpmn:userTask id="assess" name="Assess damage"/>
-  <bpmn:boundaryEvent id="late" attachedToRef="assess">
-    <bpmn:timerEventDefinition><bpmn:timeDuration>P2D</bpmn:timeDuration></bpmn:timerEventDefinition>
-  </bpmn:boundaryEvent>
-  <bpmn:exclusiveGateway id="amount"/>
-  <bpmn:sequenceFlow sourceRef="amount" targetRef="senior">
-    <bpmn:conditionExpression>${claim.amount &gt; 5000}</bpmn:conditionExpression>
-  </bpmn:sequenceFlow>
-</bpmn:process>""",
-      'lang': 'xml',
-    },
-    {
-      'name': 'Process mining and event logs',
-      'body': 'Process mining reconstructs what happened from event logs. Each row is one event: a case id, an activity, a timestamp, and optionally a resource. From that you get the real paths (a process map, not the designed one), the timings (waiting versus working), the variants (how many distinct paths exist, and how rare the rare ones are), and conformance (where reality departs from the model). The quality of the analysis is entirely the quality of the log: one case id that is reused across systems, one timestamp recorded in local time, and the whole picture is wrong. Clean the log before you believe the map.',
-      'code': r"""SELECT case_id, activity, ts, resource
-FROM   events
-WHERE  ts >= '2026-01-01'
-ORDER  BY case_id, ts;
+  {'name': 'Process discovery and the as-is map',
+   'body': "Discovery is the part of BPM that decides whether the rest is worth doing, and it is an interview exercise before it is a modelling one. Start from a real case rather than from the procedure document, because the document describes what was agreed two years ago and the case shows what happens now. Walk one case end to end with the people who touched it, and record three things at each step: who did it, how long the work took, and how long the case waited. The gap between work and waiting is almost always the finding, since a process with two hours of work and nine days of elapsed time has a queue problem that no amount of automation will fix. The output is an as-is map with the exceptions drawn rather than tidied away, because the exception path is where the cost and the customer anger live. Validate it by walking a second, messier case through it; a map that only explains the clean case is a diagram of the happy path.",
+   'code': r'''# one case, walked end to end: who, work time, wait time, and the exception it took
+CASE = [
+    {"step": "email received",      "who": "shared-inbox",  "work_min": 0,  "wait_h": 3.5, "note": ""},
+    {"step": "logged in the sheet", "who": "ops-assistant", "work_min": 12, "wait_h": 0,   "note": ""},
+    {"step": "credit check",        "who": "finance",       "work_min": 8,  "wait_h": 26,  "note": "asked for a second document"},
+    {"step": "document chased",     "who": "ops-assistant", "work_min": 6,  "wait_h": 48,  "note": "customer replied after two days"},
+    {"step": "approval",            "who": "team-lead",     "work_min": 4,  "wait_h": 17,  "note": ""},
+]
 
--- the four questions the log answers
--- 1. variants:  SELECT path, count(*) FROM (string_agg(activity, '>' ORDER BY ts) per case) GROUP BY path
--- 2. waiting:   lead time minus sum of activity durations
--- 3. rework:    count of activities that repeat within a case
--- 4. handoffs:  count of distinct resources per case""",
-      'lang': 'sql',
-    },
-    {
-      'name': 'Modelling to simulation: cycle time and bottlenecks',
-      'body': 'A model becomes useful when it carries numbers. Arrival rate, task duration distribution, resource count, and routing probabilities are enough for a discrete-event simulation, which answers questions a spreadsheet cannot: what happens to cycle time when one more assessor joins, or when a new mandatory check adds four minutes to every case. Little’s law gives the sanity check: the average number of items in the system equals arrival rate times average time in the system. If your model violates it, the model is wrong. Simulate before you automate, because the cheapest fix is often capacity, not software.',
-      'code': r"""# simulation inputs, per task
-task,        mean_min, sd_min, resources
-assess,      45,       20,     3
-approve,     6,        2,      1
-pay,         8,        3,      1
+work = sum(s["work_min"] for s in CASE)
+wait = sum(s["wait_h"] for s in CASE) * 60
+print(f"work {work} min, waiting {wait:.0f} min, elapsed {work + wait:.0f} min")
+print(f"flow efficiency {work / (work + wait):.1%}")
 
-# arrivals: 40 cases/day, peak 3x between 10:00 and 14:00
-# question: cycle time at 40, 55 and 70 cases/day?""",
-      'lang': 'text',
-    },
-    {
-      'name': 'RPA vs workflow engines vs BPM suites',
-      'body': 'Three tools that are often confused. RPA drives a user interface the way a person would: it clicks and types, which is powerful for systems with no API and brittle for systems that change. A workflow engine executes a process model with durable state, retries and human tasks, and needs APIs or services to call. A BPM suite adds modelling, a business rules engine, analytics and case management on top of a workflow engine. Choose by the constraint: no API means RPA; a long-running process with human steps means a workflow engine; a regulated process with audit and business-owned rules means a suite. Most real programmes use more than one, which is exactly when the boundaries need writing down.',
-      'code': r"""constraint                     -> tool
-no API, stable legacy screen   -> RPA, with a screenshot check on every run
-API available, long-lived      -> workflow engine (Camunda, Temporal, Zeebe)
-business owns rules, audit     -> BPM suite (Pega, Appian, ServiceNow)
-one-off script, no humans      -> a cron job and a queue, not a platform""",
-      'lang': 'text',
-    },
-    {
-      'name': 'Human tasks, SLAs, and escalation',
-      'body': 'A human task is a work item with an owner, a form, and a due date. The interesting design is what happens when it is late. A timer boundary event fires an escalation path: reassign, raise priority, notify a supervisor, or continue without the answer. Model the escalation as part of the process, not as an email someone sends when they notice. Service levels should be attached to the promise the customer was given, not to internal convenience, and the escalation should change something real. An escalation that only logs is a metric that makes the team feel monitored and the customer no better served.',
-      'code': r"""<bpmn:userTask id="approve" name="Manager approval"/>
-<bpmn:boundaryEvent id="escalate" attachedToRef="approve" cancelActivity="false">
-  <bpmn:timerEventDefinition><bpmn:timeDuration>PT48H</bpmn:timeDuration></bpmn:timerEventDefinition>
-</bpmn:boundaryEvent>
-<bpmn:sequenceFlow sourceRef="escalate" targetRef="reassign"/>
+# the exceptions are the process: count them instead of removing them from the drawing
+exceptions = [s for s in CASE if s["note"]]
+print(f"{len(exceptions)} of {len(CASE)} steps took an exception path")''',
+   'lang': 'python'},
+  {'name': 'BPMN 2.0: pools, lanes, gateways, and events',
+   'body': "BPMN is a notation with a small vocabulary and a large temptation to use all of it. A pool is an organisation or a system, and a lane inside a pool is a role, so the diagram shows who does what and where the handoffs are. A task is work, a gateway is a decision, and an event is something that happens rather than something someone does: a start, an end, an intermediate timer, a message, an error. The two rules that keep a model readable are to draw the happy path straight across and hang every exception off a boundary event rather than threading it through the middle, and to name activities with a verb and an object so a reader knows what finished means. Model with a purpose in mind: an executable model needs the gateways and error paths complete, a communication model needs the roles and the outcomes, and a model that tries to be both is the forty-branch chart nobody maintains.",
+   'code': r'''<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                  targetNamespace="http://acme.example/claims">
+  <bpmn:process id="claims" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:messageEventDefinition /></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="assess" />
+    <bpmn:userTask id="assess" name="Assess the claim" />
+    <!-- the exception hangs off the task, it does not sit in the middle of the flow -->
+    <bpmn:boundaryEvent id="missingDoc" attachedToRef="assess">
+      <bpmn:errorEventDefinition errorRef="DOC_MISSING" />
+    </bpmn:boundaryEvent>
+    <bpmn:exclusiveGateway id="decide" />
+    <bpmn:sequenceFlow id="f2" sourceRef="assess" targetRef="decide" />
+    <bpmn:sequenceFlow id="approved" sourceRef="decide" targetRef="pay">
+      <bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">${approved}</bpmn:conditionExpression>
+    </bpmn:sequenceFlow>
+    <bpmn:endEvent id="done" />
+  </bpmn:process>
+</bpmn:definitions>''',
+   'lang': 'text'},
+  {'name': 'Process mining and event logs',
+   'body': "Process mining reconstructs the real process from system logs instead of from interviews, and it needs three columns to start: a case id, an activity name and a timestamp. From those it produces the actual paths taken, the variants and their frequencies, the waiting time between activities, and the rework loops nobody documented. The first result is usually a surprise in the shape of the distribution: eighty percent of cases take one path and the remaining twenty split into two hundred variants, which is where the cost is. Two cautions. The log records what the system recorded, so a step done by email is invisible and an activity name that means different things in two teams merges two processes into one. And the analysis is a diagnosis, not a fix, since the variant list tells you where to look and a conversation tells you why. Get the log right first: one case id that is stable across systems, activity names stable across releases, and timestamps with a timezone.",
+   'code': r'''-- the log a miner needs: case, activity, timestamp, and who did it
+SELECT o.id      AS case_id,
+       e.action  AS activity,
+       e.at      AS ts,
+       e.actor   AS resource
+FROM order_events e
+JOIN orders o ON o.id = e.order_id
+WHERE e.at >= now() - interval '90 days'
+ORDER BY o.id, e.at;
 
-<!-- non-interrupting: the original task stays open while the escalation runs -->""",
-      'lang': 'xml',
-    },
-    {
-      'name': 'Governance, process ownership, and KPIs',
-      'body': 'A process without an owner drifts. The owner is one named person accountable for the end-to-end result, not the manager of one step. Governance is the small set of decisions that keep the process honest: who may change the model, how a change is tested, what the KPI is, and when it is reviewed. Choose few KPIs and choose them from the customer’s side of the process: cycle time from request to resolution, first-time-right rate, cost per case, and the tail rather than the average. Averages hide the cases that generate complaints, so report the ninetieth percentile too.',
-      'code': r"""KPI                 definition                              target
-cycle_time_p50      request to resolution, business hours   4 days
-cycle_time_p90      same, ninetieth percentile              9 days
-first_time_right    closed with no rework / all closed      92%
-rework_rate         cases with a repeated activity          < 8%
-cost_per_case       direct labour + system cost / cases     falling""",
-      'lang': 'text',
-    },
-    {
-      'name': 'Automation readiness and exception design',
-      'body': 'A step is ready to automate when it is stable (it does not change every month), rules-based (the decision can be written down), digital (the input is not a fax), and volume-sufficient (the saving pays for the maintenance). Readiness is a checklist, not a feeling. Then design the exceptions first, because the happy path is the easy half: what happens when the input is missing, the system is down, the value is out of range, or the outcome needs a human judgement. An automation without an exception path pushes work into a queue nobody owns, and the queue becomes the real process within a quarter.',
-      'code': r"""readiness check, per step
-[ ] stable for 6 months (no rule change)
-[ ] decision documented as a table the business signed
-[ ] input available through an API or a reliable export
-[ ] volume x handling time > maintenance cost
-[ ] exception path designed and owned
-[ ] rollback: the manual step can be reinstated in a day""",
-      'lang': 'text',
-    },
-  ],
+-- the variants, which is the shape of the process nobody documented
+WITH steps AS (
+  SELECT case_id, STRING_AGG(activity, ' -> ' ORDER BY ts) AS path
+  FROM order_events
+  WHERE ts >= now() - interval '90 days'
+  GROUP BY case_id
+)
+SELECT path, COUNT(*) AS cases,
+       ROUND(100.0 * COUNT(*) / SUM(COUNT(*)) OVER (), 1) AS pct
+FROM steps
+GROUP BY path
+ORDER BY cases DESC
+LIMIT 10;''',
+   'lang': 'sql'},
+  {'name': 'Modelling to simulation: cycle time and bottlenecks',
+   'body': "A model becomes a forecast when it carries two numbers per activity: how often work arrives and how long it takes. From there three results are worth having before any change is proposed. Utilisation per resource, which is arrival rate times service time divided by capacity, because anything above roughly eighty percent produces a queue that grows faster than the extra work. Little's law, which says work in progress equals arrival rate times cycle time, so a queue of forty cases at four arrivals a day is a ten day cycle time whatever the staff believe. And the bottleneck, the activity with the highest utilisation, because improving any other step moves the queue rather than the throughput. Simulate with the busiest hour rather than the daily average, since the peak decides the experience and the average hides it. The value of the exercise is not the number: it is that a proposal to add a person at the non-bottleneck can be answered with arithmetic in a meeting.",
+   'code': r'''# cycle time and the bottleneck, from arrival rate and service time
+RESOURCES = {
+    "intake":     {"capacity": 4, "service_min": 25},
+    "assessment": {"capacity": 2, "service_min": 45},
+    "approval":   {"capacity": 1, "service_min": 15},
+}
+ARRIVALS_PER_HOUR = 8            # the busiest hour, not the daily average
+
+def analyse(resources, arrivals):
+    out = {}
+    for name, r in resources.items():
+        offered = arrivals * r["service_min"] / 60
+        util = offered / r["capacity"]
+        wait = (util / (1 - util)) * r["service_min"] if util < 1 else float("inf")
+        out[name] = {"utilisation": util, "wait_min": wait}
+    return out
+
+results = analyse(RESOURCES, ARRIVALS_PER_HOUR)
+for name, r in results.items():
+    print(f"{name:11} utilisation {r['utilisation']:5.0%}  wait {r['wait_min']:6.1f} min")
+
+worst = max(results, key=lambda k: results[k]["utilisation"])
+wip, days = 40, 5
+print("bottleneck:", worst)
+print("cycle time from Little's law:", round(wip / (ARRIVALS_PER_HOUR * days), 2), "days")''',
+   'lang': 'python'},
+  {'name': 'RPA vs workflow engines vs BPM suites',
+   'body': "Three tools that all claim to automate a process, and the choice is about how the work is reachable rather than which is newer. RPA drives a user interface, so it is the fastest way to automate a process with no API and the most brittle thing you can build, because a redesign breaks it and nobody notices until a batch of records is wrong. A workflow engine calls services, keeps durable state and expresses the process in code or a DSL, which is the right shape when the steps have APIs and developers own the process. A BPM suite adds a model a business analyst can read, a task list for people, forms, rules and monitoring, which is worth its licence when the process has many roles, human approvals, and a business that wants to change the flow without a release. The judgement is to name the constraint before the tool: no API and no budget for one points at RPA, an API-heavy process owned by engineers points at an engine, and a regulated approval chain with a change-hungry business points at a suite.",
+   'code': r'''# decide from the constraints, and record why, because the tool will be questioned later
+def choose(has_api: bool, human_approvals: int, business_edits_flow: bool,
+           regulator_audit: bool) -> tuple[str, str]:
+    if not has_api:
+        return "rpa", "no API: the screen is the only reachable surface, so budget for maintenance"
+    if human_approvals >= 3 or business_edits_flow:
+        if regulator_audit:
+            return "bpm-suite", "many roles, an editable model and an audit requirement"
+        return "workflow-engine", "human steps, but the flow changes on a release cadence"
+    return "workflow-engine", "straight-through processing over APIs"
+
+print(choose(has_api=True, human_approvals=4, business_edits_flow=True, regulator_audit=True))
+print(choose(has_api=True, human_approvals=0, business_edits_flow=False, regulator_audit=False))
+print(choose(has_api=False, human_approvals=1, business_edits_flow=False, regulator_audit=False))''',
+   'lang': 'python'},
+  {'name': 'Human tasks, SLAs, and escalation',
+   'body': "A human task is a work item in a queue with a due date, and the design decisions are all about what happens when the date passes. Assign to a role rather than a named person, with a claim step so two people do not open the same case, and let the priority reflect the consequence rather than the arrival order, because first-in-first-out puts the urgent case behind forty routine ones. The SLA is a target with three behaviours attached: a warning before the deadline, an escalation at it, and a recorded breach when it passes. Escalation has to go to someone who can change the priority, since an escalation to a person with no capacity adds a second late task to the first. And measure the tail, not the average: a queue averaging two days can still hold a case that has waited nine, and the customer with the nine day case is the one who calls. The operational output is a weekly list of breaches with their causes, not a dashboard of green.",
+   'code': r'''# a queue with priorities, SLAs and an escalation target that can act
+from datetime import datetime, timedelta, timezone
+
+def add_task(case_id, role, priority, sla_hours):
+    now = datetime.now(timezone.utc)
+    return {"case_id": case_id, "role": role, "priority": priority, "state": "unclaimed",
+            "due_at": now + timedelta(hours=sla_hours),
+            "warn_at": now + timedelta(hours=sla_hours * 0.75),
+            "escalate_to": "duty-manager"}
+
+def claim(tasks, role, user):
+    mine = [t for t in tasks if t["role"] == role and t["state"] == "unclaimed"]
+    task = min(mine, key=lambda t: (-t["priority"], t["due_at"]), default=None)
+    if task:
+        task.update(state="claimed", claimed_by=user)
+    return task
+
+def weekly_breaches(tasks, now):
+    late = [t for t in tasks if t["due_at"] < now and t["state"] != "done"]
+    hours = sorted((now - t["due_at"]).total_seconds() / 3600 for t in late)
+    return {"breaches": len(late),
+            "worst": round(hours[-1], 1) if hours else 0,
+            "p50": round(hours[len(hours) // 2], 1) if hours else 0}''',
+   'lang': 'python'},
+  {'name': 'Governance, process ownership, and KPIs',
+   'body': "Governance is the answer to who decides when a process changes, and it fails in one of two ways: nobody owns it, so it drifts, or everybody owns it, so nothing changes without a committee. The structure that works gives each end-to-end process one owner accountable for the outcome and a working group that meets on a cadence with the data in front of it. The KPIs should be few and paired, because a single metric gets gamed within a quarter: cycle time with quality, cost per case with first-time-right, throughput with backlog age. Every KPI needs a definition, a source and an owner, since two teams reporting cycle time from two systems is the most common governance failure and the hardest to see from a dashboard. Review the process and not the people, and publish the decisions, because a forum that only produces escalations becomes a meeting people avoid.",
+   'code': r'''# a KPI definition two teams cannot disagree about
+KPI = {
+    "name": "cycle_time_hours",
+    "definition": "hours from case creation to the decision event, excluding time in awaiting_customer",
+    "source": "warehouse.process_events",
+    "owner": "claims-process-owner",
+    "target": {"p50": 24, "p90": 72},
+    "paired_with": ["first_time_right_pct", "rework_rate_pct"],
+}
+
+SQL = """
+SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY hours) AS p50,
+       percentile_cont(0.9) WITHIN GROUP (ORDER BY hours) AS p90,
+       COUNT(*) AS cases
+FROM (
+  SELECT case_id,
+         EXTRACT(EPOCH FROM (decided_at - created_at)) / 3600
+           - COALESCE(awaiting_customer_hours, 0) AS hours
+  FROM warehouse.process_events
+  WHERE decided_at >= now() - interval '7 days'
+) t;
+"""
+
+def check(row, kpi=KPI):
+    ok = row["p50"] <= kpi["target"]["p50"] and row["p90"] <= kpi["target"]["p90"]
+    return {"kpi": kpi["name"], "ok": ok, "p50": row["p50"], "p90": row["p90"],
+            "review_with": kpi["paired_with"]}''',
+   'lang': 'python'},
+  {'name': 'Automation readiness and exception design',
+   'body': "Before automating a process, four questions decide whether the automation survives its first quarter. Is the process stable, meaning it has not changed in three months, because automating a moving target bakes in the current mess. Is the input structured, because a process fed by scanned forms and free-text email spends its budget on exception handling rather than on the happy path. Is the volume worth it, since a task done twice a week is four hours a year and the project to remove it costs more than it returns. And is there an owner who will maintain it, because an automation without an owner becomes a bot nobody dares switch off. The fifth question is the one teams skip: what happens on the exception path. The happy path is usually eighty percent, and the remaining twenty is where the people and the judgement are. Automate the happy path, route the exception to a person with the context attached, and measure the exception rate, because that is the number that says whether the automation is working.",
+   'code': r'''# readiness as a score that can say no, and the exception path as a measured output
+def readiness(p: dict) -> tuple[int, list[str]]:
+    score, notes = 0, []
+    score += 25 if p["months_unchanged"] >= 3 else 0
+    if p["months_unchanged"] < 3: notes.append("process changed recently: let it settle")
+    score += 25 if p["structured_input_pct"] >= 80 else 0
+    if p["structured_input_pct"] < 80: notes.append("too much unstructured input for a first automation")
+    score += 25 if p["hours_per_month"] >= 20 else 0
+    if p["hours_per_month"] < 20: notes.append("volume too low to pay for the build")
+    score += 25 if p.get("owner") and p.get("exception_runbook") else 0
+    if not p.get("exception_runbook"): notes.append("no exception runbook: it will decay")
+    return score, notes
+
+p = {"months_unchanged": 9, "structured_input_pct": 88, "hours_per_month": 120,
+     "owner": "ops-lead", "exception_runbook": "wiki/claims-exceptions"}
+score, notes = readiness(p)
+print(score, "of 100:", "automate" if score >= 75 else "fix first", notes)
+
+def exception_rate(runs: list[dict]) -> float:
+    return sum(1 for r in runs if r["outcome"] == "exception") / max(1, len(runs))''',
+   'lang': 'python'},
+  {'name': 'Process identification and architecture',
+   'body': "Before modelling one process, decide which processes exist and how they relate, or the organisation ends up with forty maps that share no boundaries. The workable approach is a small hierarchy: a value chain of five to nine end-to-end processes named for the customer outcome, each decomposed into the handful of sub-processes that make it up, each tied to the system that supports it. Boundaries come from the trigger and the outcome, not from the department, which is why a process that starts at order and ends at delivery crosses four departments and is still one process. Two artefacts make the hierarchy usable. A process inventory with an owner, a system, a volume and a health status per entry, which turns a diagram into a portfolio with priorities. And a map of the interfaces, because most of the cost lives at the handoff between two processes, and an interface nobody owns is where a case waits longest.",
+   'code': r'''# a process inventory: the artefact that turns maps into a portfolio
+INVENTORY = [
+    {"id": "P1", "name": "quote to order",     "owner": "sales-ops",    "system": "crm",
+     "volume_month": 4200, "health": "amber", "interfaces": ["P2"]},
+    {"id": "P2", "name": "order to cash",      "owner": "finance-ops",  "system": "erp",
+     "volume_month": 3900, "health": "red",   "interfaces": ["P1", "P3"]},
+    {"id": "P3", "name": "fulfil to deliver",  "owner": "supply-chain", "system": "wms",
+     "volume_month": 3800, "health": "green", "interfaces": ["P2"]},
+    {"id": "P4", "name": "returns to refund",  "owner": "customer-ops", "system": "helpdesk",
+     "volume_month": 610,  "health": "amber", "interfaces": ["P3"]},
+]
+
+def worst_interfaces(inv):
+    """The handoffs carrying the most volume across an ownership boundary."""
+    by_id = {p["id"]: p for p in inv}
+    rows = []
+    for p in inv:
+        for other in p["interfaces"]:
+            if other in by_id and by_id[other]["owner"] != p["owner"]:
+                rows.append((p["name"], by_id[other]["name"],
+                             min(p["volume_month"], by_id[other]["volume_month"])))
+    return sorted(rows, key=lambda r: -r[2])
+
+for a, b, vol in worst_interfaces(INVENTORY):
+    print(f"{a} -> {b}: {vol} cases a month crossing an owner boundary")''',
+   'lang': 'python'},
+  {'name': 'Change management and adoption',
+   'body': "A new process fails for reasons that have nothing to do with the model, and the reasons are predictable. The people doing the work were not in the room, so the change arrives as a mandate and is followed for two weeks. The incentive still rewards the old behaviour, so a team measured on cases closed per hour finds a way around a process that adds a step. The training was a document, so the first exception is improvised and the improvisation becomes the new normal. The version that works is unglamorous: involve the operators in the design, because they know the exceptions; pilot with one team and publish the result rather than the plan; change the measures at the same time as the process, so the incentive points at the new behaviour; and keep a visible feedback loop for the first month, because the questions asked in week one are the design flaws that survived the workshop. Adoption is a metric, not a launch: it happened when the exception rate is stable and nobody keeps a spreadsheet on the side.",
+   'code': r'''# adoption measured, not announced: the spreadsheet on the side is the signal
+from collections import Counter
+
+def adoption(system_events: list[dict], shadow_files: list[str]) -> dict:
+    weekly = Counter(e["week"] for e in system_events if e["type"] == "case_closed")
+    total = sum(weekly.values())
+    exceptions = sum(1 for e in system_events if e.get("outcome") == "exception")
+    return {
+        "cases_in_system": total,
+        "weeks_of_data": len(weekly),
+        "exception_rate_pct": round(100 * exceptions / max(1, total), 1),
+        "shadow_spreadsheets": len(shadow_files),      # the honest adoption number
+        "adopted": len(shadow_files) == 0 and exceptions / max(1, total) < 0.25,
+    }
+
+print(adoption(
+    system_events=[{"week": "2026-W50", "type": "case_closed", "outcome": "ok"},
+                   {"week": "2026-W50", "type": "case_closed", "outcome": "exception"},
+                   {"week": "2026-W51", "type": "case_closed", "outcome": "ok"}],
+    shadow_files=["ops/tracker-2026.xlsx"]))''',
+   'lang': 'python'},
+  {'name': 'RACI and responsibility',
+   'body': "Every process has a decision that two roles believe they own, and RACI finds it before it becomes an argument in front of a customer. Responsible does the work, accountable answers for the outcome and is exactly one person per activity, consulted gives input before the decision, informed hears after it. The discipline is in two constraints: one accountable per row, and no row where everyone is informed and nobody is accountable. In process terms the matrix maps onto the model, so every activity, gateway and human task names a role, and every handoff between lanes has an accountable owner on each side. Two patterns are worth recognising. A row with eleven consulted roles is a decision that will take a week, so consult the two who can veto and inform the rest. And a matrix drawn from the organisation chart rather than from the work produces a process where every step crosses three departments, which is a design problem the matrix has merely documented.",
+   'code': r'''# one accountable per activity, checked rather than agreed in a workshop
+RACI = {
+    "assess claim":       {"claims-officer": "R", "claims-lead": "A", "finance": "I"},
+    "approve settlement": {"claims-lead": "R", "head-of-claims": "A", "finance": "C", "legal": "C"},
+    "pay":                {"finance": "R", "finance-controller": "A", "claims-officer": "I"},
+    "notify customer":    {"claims-officer": "R", "claims-lead": "A", "marketing": "I"},
+}
+
+def audit(raci: dict) -> list[str]:
+    problems = []
+    for activity, roles in raci.items():
+        if sum(1 for v in roles.values() if v == "A") != 1:
+            problems.append(f"{activity}: needs exactly one accountable")
+        if sum(1 for v in roles.values() if v == "C") > 3:
+            problems.append(f"{activity}: more than three consulted, the decision will stall")
+        if not any(v in ("R", "A") for v in roles.values()):
+            problems.append(f"{activity}: nobody responsible and nobody accountable")
+    return problems
+
+print(audit(RACI) or "matrix is consistent")''',
+   'lang': 'python'},
+  {'name': 'Data objects and process data',
+   'body': "A process model that does not say what data it moves produces an automation that guesses, and the guesses are where the defects are. Three kinds of data belong in the model. The case data is the thing being processed: the claim, the order, the application, with an identifier that is stable across every system that touches it. The process data is what the engine needs to route: status, assignee, deadlines, decision flags, and it should not be the same table as the case data. And the reference data is what decisions are made against: limits, thresholds, rate cards, which change on a different cadence from the process and therefore belong to someone else. Naming the three separately is what makes a change safe, since a new approval threshold becomes a reference data change rather than a process release. The other decision is where the truth lives for each field, because two systems holding the customer's address is the root of most reconciliation work.",
+   'code': r'''# three kinds of data, three owners, so a threshold change is not a process release
+CASE_DATA = {                      # the thing being processed, owned by the case system
+    "case_id": "claim-2026-00814",
+    "customer_id": "c_88",
+    "amount_minor": 420000,
+    "documents": ["claim_form.pdf", "repair_quote.pdf"],
+}
+
+PROCESS_DATA = {                   # what the engine routes on, owned by the workflow
+    "state": "awaiting_assessment",
+    "assignee": None,
+    "due_at": "2026-12-30T17:00:00+05:30",
+    "second_opinion_required": True,
+}
+
+REFERENCE_DATA = {                 # what decisions are made against, owned by the business
+    "auto_approve_limit_minor": 250000,
+    "second_opinion_above_minor": 400000,
+    "sla_hours": {"assessment": 48, "decision": 24},
+}
+
+def needs_second_opinion(case: dict, ref: dict) -> bool:
+    return case["amount_minor"] > ref["second_opinion_above_minor"]
+
+print(needs_second_opinion(CASE_DATA, REFERENCE_DATA))''',
+   'lang': 'python'},
+ ],
   'worked': [
     {
       'title': 'A four-day process that was really nine',
