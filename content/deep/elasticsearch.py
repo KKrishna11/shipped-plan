@@ -493,7 +493,69 @@ GET /_cat/indices?v&h=index,pri,store.size,docs.count&s=store.size:desc | head
    "why": "The backfill ran with the default refresh interval, which produced thousands of small segments, and merges were still catching up. Every search had to visit far more segments than before, and the extra cost looked like a relevance problem because results were also slower to return.",
    "fix": "Set refresh_interval to -1 and replicas to 0 during a bulk load, then restore and force merge once. Watch segment count per shard as a first class metric, and schedule backfills away from peak traffic."}],
  "question": "Your alias swap worked and the cluster is green, but a merchandiser says the top result for one query is wrong. What do you change, and what do you refuse to change without a test?",
-}]
+},
+ {
+  "title": "A log platform for forty services",
+  "context": "An SRE team runs Elasticsearch as the place forty services send their logs. It is the opposite workload to product search: almost all writes, almost no scoring, and a retention problem that arrives every day at the same time. Data comes in through Filebeat and a few hand written shippers, lands in data streams, and is read through dashboards and ad hoc queries during incidents. The cluster is six nodes, split into hot and warm, and the number that matters is not relevance. It is bytes per day and how long a query can run before it takes the cluster down with it.",
+  "flow": [
+   {"step": "An ingest pipeline owns the shape of the document: the fields that matter are mapped, and everything else is flattened rather than guessed",
+    "code": r'''PUT _ingest/pipeline/logs-common
+ {"processors": [
+   {"set": {"field": "@timestamp", "value": "{{{_ingest.timestamp}}}"}},
+   {"remove": {"field": ["agent.ephemeral_id", "host.mac"], "ignore_missing": true}},
+   {"json": {"field": "labels_json", "target_field": "labels", "ignore_failure": true}}]}
+
+ # in the template: known fields typed, unknown ones flattened, nothing dynamic
+ PUT _index_template/logs
+ {"index_patterns": ["logs-*"], "data_stream": {},
+  "template": {"mappings": {"dynamic": "strict",
+    "properties": {"@timestamp": {"type": "date"}, "service": {"type": "keyword"},
+      "level": {"type": "keyword"}, "message": {"type": "text"},
+      "labels": {"type": "flattened"}}}}}'''},
+   {"step": "Shippers write to a data stream, never to an index name they construct, so rollover is invisible to them",
+    "code": r'''POST logs-generic-default/_doc
+ {"@timestamp": "2026-12-28T10:14:02Z", "service": "checkout", "level": "error",
+  "message": "payment gateway timeout", "labels": {"region": "ap-south-1"}}
+ # the backing index is .ds-logs-generic-default-2026.12.28-000014 and nobody types that'''},
+   {"step": "ILM is the retention policy, written before the first byte arrives, with the delete phase the part that is actually load bearing",
+    "code": r'''PUT _ilm/policy/logs
+ {"policy": {"phases": {
+   "hot":  {"actions": {"rollover": {"max_primary_shard_size": "50gb", "max_age": "1d"}}},
+   "warm": {"min_age": "2d",  "actions": {"forcemerge": {"max_num_segments": 1},
+             "shrink": {"number_of_shards": 1}, "allocate": {"require": {"data": "warm"}}}},
+   "delete": {"min_age": "30d", "actions": {"delete": {}}}}}}'''},
+   {"step": "Hot and warm are different node roles, so a force merge on old data cannot take the write path with it",
+    "code": r'''# hot nodes: fast disk, no forcemerge, rollover at 50GB
+ # warm nodes: bigger disk, forcemerge and shrink run here
+ GET /_cat/nodeattrs?v&h=node,attr,value | grep -E "data|box_type"
+ # node-4 box_type warm
+ # node-1 box_type hot'''},
+   {"step": "Queries are shaped for the cluster: a time range always, filters not scoring, and no leading wildcard on a keyword field",
+    "code": r'''GET /logs-*/_search
+ {"size": 0, "track_total_hits": false,
+  "query": {"bool": {"filter": [
+    {"term": {"service": "checkout"}},
+    {"range": {"@timestamp": {"gte": "now-1h"}}}]}},
+  "aggs": {"errors": {"date_histogram": {"field": "@timestamp", "fixed_interval": "1m"},
+           "aggs": {"levels": {"terms": {"field": "level"}}}}}}'''},
+   {"step": "The numbers on the dashboard are capacity numbers: rejections, field count per index, shard size, and the age of the oldest backing index",
+    "code": r'''GET /_cat/thread_pool/search?v&h=node_name,active,queue,rejected
+ GET /_cat/indices/.ds-logs-*?v&h=index,pri,store.size,docs.count&s=store.size:desc | head -3
+ GET /_cat/allocation?v
+ # alerts: rejected > 0, store.size per shard > 60gb, index age > 2d in the hot tier'''},
+  ],
+  "failures": [
+   {"what": "The cluster went yellow and every mapping update started timing out, after a service added one log line",
+    "why": "A developer logged request headers as a JSON blob. Dynamic mapping turned each header name into a field, so one index gained 2,800 fields in a day. Every new field is a cluster state update, cluster state has to be broadcast to every node, and the cluster spent its time publishing mapping changes instead of serving writes.",
+    "fix": "dynamic: strict on the template so an unknown field is rejected at ingest rather than mapped, a flattened field for anything that is genuinely free form, and an alert on the field count per index. Recovering the existing index means a reindex into a new data stream with the corrected template."},
+   {"what": "Every tenant's dashboards timed out for twenty minutes during one customer's incident",
+    "why": "One engineer ran a 90 day query with a leading wildcard on a text field and a terms aggregation, from a dashboard that auto-refreshed every ten seconds. The search thread pool queue filled, other tenants' requests were rejected, their clients retried, and the retries kept the queue full after the original query finished.",
+    "fix": "Cap the time range in the dashboard, use a filter on a keyword field instead of a wildcard on text, and use async search for long reports so they do not hold a search slot. Add per-tenant concurrency limits at the API layer, and treat a rejection as a signal to shed load rather than to retry immediately."},
+   {"what": "Writes to one dataset failed with no shard available, while the other datasets were fine",
+    "why": "The ILM delete phase was configured with min_age 30d, which is measured from the rollover of the index it applies to, and one dataset had rolled over every few hours because its shards were small. The phase never arrived for the older indices, the hot nodes filled past the high watermark, and the new write index could not allocate a primary.",
+    "fix": "Read _ilm/explain for the specific index instead of assuming the policy applied, fix the rollover size so shards are tens of gigabytes, and set the delete phase from rollover with a value that matches the retention the business actually agreed. Alert on disk usage per tier, not on cluster colour."}],
+  "question": "A dashboard query took the search thread pool down for every tenant. Which layer would you fix first, the query, the dashboard, or the cluster, and what would you change so the next bad query is one tenant's problem?",
+ },]
 
 PROJECTS = [
  {"title": "Search over a real dataset with facets",
