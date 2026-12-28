@@ -157,7 +157,7 @@ def main():
             page["company"] = [norm_company(c) for c in as_list(own.get("company") or COMPANY_MOD.COMPANY.get(ckey, []))]
             page["videos"] = own.get("videos") or VIDEOS_MOD.VIDEOS.get(ckey, {})
             diag = own.get("diagrams") or DIAGRAMS_MOD.DIAGRAMS.get(ckey, {})
-            if isinstance(diag, dict) and diag and "concept" not in diag:
+            if isinstance(diag, dict) and diag and "concept" not in diag and "company" not in diag:
                 # a writer may key diagrams straight by concept name, with no wrapper
                 diag = {"concept": diag}
             page["diagrams"] = diag
