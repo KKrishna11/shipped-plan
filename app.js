@@ -11,7 +11,7 @@ var CONFIG = {
 
 var STORE_KEY = "shipped.progress.v2";
 var main = document.getElementById("main");
-var store = { shipped: {} };
+var store = { shipped: {}, read: {} };
 
 /* ---------- helpers ---------- */
 function esc(s) {
@@ -28,6 +28,18 @@ function slugify(name) {
     .replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 function save() { try { localStorage.setItem(STORE_KEY, JSON.stringify(store)); } catch (e) {} }
+function readCount() { return Object.keys(store.read || {}).length; }
+function isRead(slug) { return !!(store.read && store.read[slug]); }
+function totalPages() { return (window.SKILLS_DATA && window.SKILLS_DATA.counts && window.SKILLS_DATA.counts.distinct) || 190; }
+function pageTitleOf(slug) {
+  if (window.DEEP && window.DEEP[slug]) return window.DEEP[slug].title;
+  var b = window.SKILLS_DATA;
+  if (b) for (var i = 0; i < b.categories.length; i++) {
+    var es = b.categories[i].entries;
+    for (var j = 0; j < es.length; j++) if (es[j].slug === slug) return es[j].name;
+  }
+  return slug;
+}
 function load() {
   try { var raw = localStorage.getItem(STORE_KEY); if (raw) store = Object.assign(store, JSON.parse(raw)); } catch (e) {}
 }
@@ -147,6 +159,23 @@ function coverageLine(c) {
     (c.pages < c.distinct ? ' · <span class="gap">' + (c.distinct - c.pages) + ' still to write</span>' : '') + "</p>";
 }
 
+function resumeStrip() {
+  var last = store.last && store.last.slug;
+  if (!last) return "";
+  var title = pageTitleOf(last);
+  var n = readCount(), total = totalPages();
+  var pct = total ? Math.round((n / total) * 100) : 0;
+  return '<section class="resume">' +
+    '<p class="resume-label">Continue where you left off</p>' +
+    '<a class="resume-card" href="#/skill/' + esc(last) + '">' +
+      '<span class="resume-name">' + esc(title) + "</span>" +
+      '<span class="resume-go">pick up &rsaquo;</span>' +
+    "</a>" +
+    '<div class="resume-progress"><div class="resume-track"><span style="width:' + pct + '%"></span></div>' +
+    '<span class="resume-count">' + n + " of " + total + " pages read</span></div>" +
+    "</section>";
+}
+
 function viewHome(data) {
   var stages = data.stages.map(function (s) {
     return '' +
@@ -174,6 +203,7 @@ function viewHome(data) {
         '<a class="btn ghost" href="#/tracks">Browse by track</a>' +
         '<a class="btn ghost" href="#/portfolio">Your portfolio</a></div>' +
     "</section>" +
+    resumeStrip() +
     '<h2 class="section">The path</h2>' +
     '<ol class="stages">' + stages + "</ol>" +
     '<p class="small">The sheet decides what is covered. This order, and the writing on each page, is the site&rsquo;s own.</p>';
@@ -222,13 +252,14 @@ function viewContents(data) {
   });
   var interviewCount = rows.filter(function (r) { return r.interview; }).length;
 
-  var state = { q: "", cat: "all", interview: false, page: "all" };
+  var state = { q: "", cat: "all", interview: false, page: "all", read: false };
 
   function matches(r) {
     if (state.cat !== "all" && r.cat !== state.cat) return false;
     if (state.interview && !r.interview) return false;
     if (state.page === "full" && !r.deep) return false;
     if (state.page === "none" && r.hasPage) return false;
+    if (state.read && !isRead(r.slug)) return false;
     var q = state.q.trim().toLowerCase();
     if (!q) return true;
     if (q === "interview") return r.interview;
@@ -241,8 +272,10 @@ function viewContents(data) {
   }
 
   function entryEl(r) {
-    var cls = "entry" + (r.hasPage ? "" : " missing");
-    var mark = r.interview ? '<span class="entry-interview" title="Carries interview questions">interview</span>' : "";
+    var read = isRead(r.slug);
+    var cls = "entry" + (r.hasPage ? "" : " missing") + (read ? " read" : "");
+    var mark = (read ? '<span class="entry-read" title="You have read this page">read</span>' : "") +
+      (r.interview ? '<span class="entry-interview" title="Carries interview questions">interview</span>' : "");
     if (!r.hasPage) return '<span class="' + cls + '">' + esc(r.name) + mark + '<span class="entry-note">no page yet</span></span>';
     return '<a class="' + cls + '" href="#/skill/' + r.slug + '">' + esc(r.name) + mark + "</a>";
   }
@@ -268,6 +301,8 @@ function viewContents(data) {
     '<p class="lede">Same order as your sheet, so you can open them side by side and check every column lines up.</p>' +
     '<p class="track-link"><a href="#/tracks">Or browse the nine tracks &rsaquo;</a></p>' +
     coverageLine(data.counts) +
+    '<p class="interview-line"><span class="itag">' + readCount() + ' of ' + data.counts.distinct + ' pages read</span>' +
+    "Tick a page as read on its own page and it shows here.</p>" +
     '<p class="interview-line"><span class="itag">' + interviewCount + ' carry interview questions</span>' +
     "Start with those if a placement season is close.</p>" +
     deepStrip() +
@@ -280,6 +315,7 @@ function viewContents(data) {
     '<button type="button" class="chip" data-f="interview">Interview ready</button>' +
     '<button type="button" class="chip" data-f="full">Full page</button>' +
     '<button type="button" class="chip" data-f="none">No page yet</button>' +
+    '<button type="button" class="chip" data-f="read">Read</button>' +
     '<span id="shown-count" class="finder-count"></span>' +
     "</div></div>" +
     '<div class="cats" id="skill-list"></div>';
@@ -293,6 +329,7 @@ function viewContents(data) {
       if (f === "interview") { state.interview = !state.interview; b.classList.toggle("on", state.interview); }
       if (f === "full") { state.page = state.page === "full" ? "all" : "full"; b.classList.toggle("on", state.page === "full"); }
       if (f === "none") { state.page = state.page === "none" ? "all" : "none"; b.classList.toggle("on", state.page === "none"); }
+      if (f === "read") { state.read = !state.read; b.classList.toggle("on", state.read); }
       render();
     });
   });
@@ -507,6 +544,12 @@ function reloadDeep(slug, again) {
   return true;
 }
 
+function readBar(slug) {
+  return '<div class="read-bar"><button type="button" class="btn ghost read-toggle" data-read="' + esc(slug) + '">' +
+    (isRead(slug) ? "Read — undo" : "Mark as read") + "</button>" +
+    '<span class="read-count">' + readCount() + " of " + totalPages() + " pages read</span></div>";
+}
+
 function viewDeep(slug) {
   var p = window.DEEP[slug];
   if (!p) return false;
@@ -538,7 +581,7 @@ function viewDeep(slug) {
   h += '<div class="crumbs"><a href="#/contents">Every skill</a><span class="sep">/</span><span>' + esc(p.title) + "</span></div>";
   h += '<header class="deep-head"><h1 class="week-name">' + esc(p.title) + "</h1>" +
        '<p class="deep-standfirst">' + esc(p.standfirst || "") + "</p>" +
-       '<p class="deep-meta">' + words.toLocaleString() + " words · about " + minutes + " minutes · " + (toc.length) + " sections</p></header>";
+       '<p class="deep-meta">' + words.toLocaleString() + " words · about " + minutes + " minutes · " + (toc.length) + " sections</p>" + readBar(slug) + "</header>";
 
   h += '<details class="toc-mobile"><summary>Contents</summary><ol>' +
        toc.map(function (t) { return '<li><a href="#' + t[0] + '">' + esc(t[1]) + "</a></li>"; }).join("") +
@@ -661,6 +704,8 @@ function viewDeep(slug) {
 
   main.innerHTML = h;
   main.classList.add("deep-shell");
+  store.last = { slug: slug, at: Date.now() };
+  save();
   document.title = p.title + " — Shipped";
   (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=minutes + " min read";})();
   if (window.__pendingJump) {
@@ -725,11 +770,11 @@ function viewTracks(data) {
   var total = byTrack.reduce(function (n, list) { return n + list.length; }, 0) + loose.length;
 
   function entryEl(r) {
-    var done = !!store.shipped[r.slug];
+    var done = isRead(r.slug);
     return '<li><a class="tk-entry' + (done ? " done" : "") + '" href="#/skill/' + r.slug + '">' +
       '<span class="te-name">' + esc(r.name) + "</span>" +
       '<span class="te-cat">' + esc(r.cat) + "</span>" +
-      (done ? '<span class="te-done" aria-label="shipped">done</span>' : "") + "</a></li>";
+      (done ? '<span class="te-done" aria-label="read">read</span>' : "") + "</a></li>";
   }
 
   var html = TRACKS.map(function (t, i) {
@@ -1059,6 +1104,18 @@ document.addEventListener("click", function (e) {
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done).catch(function () { selectCode(pre); done(); });
     } else { selectCode(pre); done(); }
+    return;
+  }
+
+  var readBtn = e.target.closest ? e.target.closest("[data-read]") : null;
+  if (readBtn) {
+    var rslug = readBtn.getAttribute("data-read");
+    store.read = store.read || {};
+    if (store.read[rslug]) delete store.read[rslug]; else store.read[rslug] = Date.now();
+    save();
+    readBtn.textContent = isRead(rslug) ? "Read — undo" : "Mark as read";
+    var rc = document.querySelector(".read-count");
+    if (rc) rc.textContent = readCount() + " of " + totalPages() + " pages read";
     return;
   }
 
