@@ -623,3 +623,166 @@ VIDEOS = {
   "why": "Walks through a fragment from creation to publishing, which is the practical half of splitting a large spec. Honest gap: no video in this pool compares RAML and OpenAPI fairly, so that judgement here is from experience.",
  },
 }
+C = []
+
+C.append({
+ "name": "URI and query parameters",
+ "lang": "yaml",
+ "body": "In RAML the URI is the resource and the query parameters are declared on the method, and the difference matters because a parameter in the path is part of the resource identity while a parameter in the query is a modifier of the representation. A path parameter is declared in the resource's uriParameters with a type, a pattern and an example, and it is required by definition, since a resource without it is a different resource. A query parameter is declared in the method's queryParameters, and each one carries the type, whether it is required, a default, an enum or a pattern, and an example, which is what makes the document testable rather than descriptive. Then the rules that keep the surface predictable: a filter parameter is optional with a default that means no filter, a pagination pair is declared together with a maximum, and a parameter that changes the representation belongs in the query rather than in a header, because a header is invisible in a browser and in a log. RAML also lets a trait carry the shared parameter set, so pagination is declared once and applied to every collection. The mistake people make is declaring a query parameter as a free string when it is an enum of four values, which throws away the validation the document could give a client generator and leaves the API accepting anything.",
+ "code": """#%RAML 1.0
+title: Orders API
+version: v2
+baseUri: https://api.example.com/{version}
+
+traits:
+  pageable:
+    queryParameters:
+      limit:
+        type: integer
+        required: false
+        default: 20
+        maximum: 100
+        example: 20
+      cursor:
+        type: string
+        required: false
+        description: opaque cursor from the previous page
+        example: eyJpZCI6MTA0MX0
+
+/orders:
+  get:
+    is: [pageable]
+    queryParameters:
+      status:
+        type: string
+        required: false
+        enum: [placed, paid, shipped, refunded]
+        example: paid
+      since:
+        type: date-only
+        required: false
+        example: 2026-03-01
+      customerId:
+        type: string
+        required: false
+        pattern: "^[0-9a-f-]{36}$"
+    responses:
+      200:
+        body:
+          application/json:
+            example: |
+              { "data": [], "nextCursor": null }
+
+  /{orderId}:
+    uriParameters:
+      orderId:
+        type: string
+        pattern: "^[0-9a-f-]{36}$"
+        example: 8f2c1a44-9b3d-4e5f-8a1b-2c3d4e5f6a7b
+    get:
+      queryParameters:
+        expand:
+          type: string
+          required: false
+          enum: [lines, customer]
+          description: include a related representation inline
+      responses:
+        200:
+          body:
+            application/json:""",
+})
+
+C.append({
+ "name": "Named types and reuse",
+ "lang": "yaml",
+ "body": "A RAML type declared once and used everywhere is the difference between a specification and a description, because a change to the type then changes every place it appears and a client generator produces one model rather than twenty near copies. The types live in a types library file, a fragment with a uses declaration, and each type can inherit from another with a discriminator, which is how an envelope with a shared id and created timestamp is defined once and specialised per event. The other reuse mechanisms are traits, which carry parameters and responses that apply to several methods, resource types, which carry a whole method set for a family of resources, and libraries, which hold types, traits and resource types for an organisation. The discipline that keeps it working is the same as with any shared model: a small number of types with clear names, no type that exists to serve one endpoint, and a fragment per domain rather than one enormous file. Then the validation, since a RAML parser and a linter will catch a reference to a type that does not exist and a duplicate key, which is the cheap part of the review. The mistake people make is copying a type inline into three resources because it was quicker, so a field added to one of them is a change the others never get and the client sees three different shapes for the same concept.",
+ "code": """# libraries/types.raml: the shared model, in one fragment
+#%RAML 1.0 Library
+types:
+  OrderStatus:
+    type: string
+    enum: [placed, paid, shipped, refunded]
+
+  OrderLine:
+    type: object
+    properties:
+      sku: string
+      quantity: integer
+      unitCents: integer
+
+  Order:
+    type: object
+    properties:
+      id: string
+      status: OrderStatus
+      totalCents: integer
+      placedAt: datetime
+      lines?: OrderLine[]
+
+  Page:
+    type: object
+    properties:
+      nextCursor: string | nil
+
+  OrderPage:
+    type: Page
+    properties:
+      data: Order[]
+
+  OrderEvent:
+    type: object
+    discriminator: type
+    properties:
+      id: string
+      type: string
+      created: integer
+      data: Order
+
+# the root file uses the library, so the types exist in one place
+#%RAML 1.0
+title: Orders API
+uses:
+  types: libraries/types.raml
+
+/orders:
+  get:
+    responses:
+      200:
+        body:
+          application/json:
+            type: types.OrderPage
+  /{orderId}:
+    uriParameters:
+      orderId: string
+    get:
+      responses:
+        200:
+          body:
+            application/json:
+              type: types.Order
+    patch:
+      body:
+        application/json:
+          properties:
+            status: types.OrderStatus""",
+})
+
+PAGE["mistakes"].extend([
+ {
+  "title": "A free string where the document could be an enum",
+  "wrong": "The status query parameter is declared as a string, so the document accepts anything, the generated client has no type, and the API rejects the value at runtime with a 400 the reader did not expect.",
+  "right": "Declare the enum, the pattern and the default in the parameter, so the document validates the value and the generated client carries the type.",
+  "why": "A specification that describes a parameter as a string has thrown away the only information a client generator could use. The document is the contract, and a loose type is a contract that says nothing.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "How do you keep a RAML spec from drifting into twenty near identical types?",
+  "a": "A types library fragment with a small number of named types, inheritance for the envelope and the specialisations, traits for parameter sets that apply to several methods, and resource types for a family of resources. Then a linter in CI, so a reference to a type that does not exist fails the build rather than the review."},
+ {"q": "Where does a parameter belong, the path, the query or a header?",
+  "a": "The path when it identifies the resource, because a resource without it is a different resource and it is required by definition. The query when it modifies the representation, filters, paginates or expands, because it is visible in a browser, in a log and in a cache key. A header only for something about the request itself, such as authentication or content negotiation, never for a value the caller is choosing from a documented set."},
+])
+
+INTERVIEW_KINDS.extend(["practical", "fundamentals"])
+
+PAGE["concepts"] = PAGE["concepts"] + C
