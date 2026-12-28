@@ -81,7 +81,7 @@ echo json_encode($ids);         // {"0":3,"2":2}, an object, not an array
 echo json_encode(array_values($ids));  // [3,2]
 
 $rows = [["id" => 1, "n" => "a"], ["id" => 2, "n" => "b"]];
-$byId = array_column($rows, null, "id");    // [1 => [...], 2 => [...]]
+$byId = array_column($rows, null, "id");    // [1 => ["id" => 1, "total" => 4200], 2 => ["id" => 2, "total" => 800]]
 
 usort($rows, fn($a, $b) => $a["n"] <=> $b["n"]);   // spaceship, stable in 8.0+
 
@@ -289,7 +289,9 @@ var_dump($stored == $supplied);   // true, and the password was never checked"""
      "lang": "php"},
     {"text": "Replace the comparison, then replace the storage. A hash you can compare with == is not a password hash.",
      "code": r"""// immediate: constant time comparison, no juggling
-if (hash_equals($stored, hash("sha256", $supplied))) { /* ... */ }
+if ($stored !== "" && hash_equals($stored, hash("sha256", $supplied))) {
+    $_SESSION["csrf_ok"] = true;
+}
 
 // correct: a real password hash, verified by the function that made it
 $hash = password_hash($plain, PASSWORD_DEFAULT);      // 60 chars, bcrypt or argon2
@@ -322,7 +324,7 @@ time curl -s localhost/fast.php                     # 0.02s, no cookie""",
      "lang": "bash"},
     {"text": "Name the lock. The session file is held exclusively for the life of the request that started it.",
      "code": r"""lsof /var/lib/php/sessions/sess_abc123
-# php-fpm8.3  4821  www-data  3uW  REG  ... sess_abc123
+# php-fpm8.3  4821  www-data  3uW  REG  254,1  120  0 /var/lib/php/sessions/sess_abc123
 # the W is a write lock, and the second worker is waiting on it""",
      "lang": "bash"},
     {"text": "Close the session as soon as the data is read, before the slow work.",
@@ -430,7 +432,7 @@ include __DIR__ . "/pages/" . $file;""",
   {"q": "What is the difference between == and ===, and why does it matter for security?",
    "a": "== converts both operands to a common type and compares the results, so '1' equals 1 and two strings that both look like scientific notation compare equal as numbers. === compares type and value, so it never juggles. It matters because a loose comparison on a password hash or a token can accept a value that was never issued, and because the fix is a specific function: password_verify for passwords and hash_equals for tokens."},
   {"q": "Why is if (strpos($haystack, $needle)) wrong?",
-   "a": "strpos returns the position of the match, and a match at position zero returns 0, which is falsy, so the condition is false exactly when the match is at the start of the string. The correct check compares to false with a strict operator: strpos(...) !== false. The same class of bug appears with array_search returning 0 and with any function that uses false for failure and 0 for a valid result."},
+   "a": "strpos returns the position of the match, and a match at position zero returns 0, which is falsy, so the condition is false exactly when the match is at the start of the string. The correct check compares to false with a strict operator: strpos($haystack, $needle) !== false. The same class of bug appears with array_search returning 0 and with any function that uses false for failure and 0 for a valid result."},
   {"q": "Are PHP arrays lists or maps?",
    "a": "Both: an array is an ordered hash map where integer keys can be sparse and insertion order is preserved. That means unset leaves holes, json_encode turns a holed array into an object, and array_values is needed to get a list back. It also means lookup by key is constant time, while in_array is a linear scan unless you flip the array with array_flip."},
   {"q": "What does opcache do, and how does that change your deploy?",
@@ -738,3 +740,487 @@ VIDEOS = {
   "why": "Sets up PDO with the three attributes that matter, then runs the injection attack and fixes it with a prepared statement in the same video. Dani Krossing has more views on the same topic, and no attack demo.",
  },
 }
+C = []
+
+C.append({
+ "name": "Objects, cloning and magic methods",
+ "lang": "php",
+ "body": "Objects are handles: assigning one to another variable copies the handle, not the object, so two variables point at the same instance and a change through either is visible through both. Arrays are value types and copy on assignment, which is why the same code behaves differently one line apart. Cloning makes a shallow copy: the properties are duplicated, but any object a property points at is still shared, so a clone of an order that holds a customer object points at the same customer. Define __clone when the copy has to be independent, and clone the nested objects there. The magic methods are the other half of the object model: __get and __set for computed or virtual properties, __isset alongside them because isset on an inaccessible property calls it, __toString for a safe string form, __invoke to make an object callable, and __serialize and __unserialize for controlled persistence. Readonly properties, constructor promotion and enums cover most of what used to need boilerplate. The mistake people make is relying on __get to hide an uninitialised property, which turns a typo into a null instead of an error and hides a bug the type system would have caught.",
+ "code": """<?php
+declare(strict_types=1);
+
+final class Customer
+{
+    public function __construct(public readonly string $email)
+    {
+    }
+}
+
+final class Order
+{
+    public array $lines = [];
+
+    public function __construct(
+        public readonly string $id,
+        public Customer $customer,
+        public readonly \DateTimeImmutable $placedAt,
+    ) {
+    }
+
+    // a shallow clone would share the customer object; clone it to get a real copy
+    public function __clone(): void
+    {
+        $this->customer = clone $this->customer;
+        $this->lines = array_map(static fn (array $line): array => $line, $this->lines);
+    }
+
+    public function __get(string $name): mixed
+    {
+        if ($name === "total") {
+            return array_sum(array_column($this->lines, "amount"));
+        }
+        throw new \LogicException("no such property: {$name}");
+    }
+
+    public function __isset(string $name): bool
+    {
+        return $name === "total";
+    }
+
+    public function __toString(): string
+    {
+        return "Order {$this->id} for {$this->customer->email}";
+    }
+}
+
+$order = new Order("o-1", new Customer("a@example.com"), new \DateTimeImmutable("2026-03-01T09:00:00Z"));
+$order->lines = [["sku" => "s-1", "amount" => 4200], ["sku" => "s-2", "amount" => 800]];
+
+$copy = clone $order;
+$copy->customer = new Customer("b@example.com");
+
+echo $order, PHP_EOL;              // Order o-1 for a@example.com
+echo $copy, PHP_EOL;               // Order o-1 for b@example.com
+echo $order->total, PHP_EOL;       // 5000
+var_dump(isset($order->total), isset($order->missing));   // true, false
+
+// objects are handles: this does not copy the order
+$alias = $order;
+$alias->lines[] = ["sku" => "s-3", "amount" => 100];
+echo count($order->lines), PHP_EOL;   // 3""",
+})
+
+C.append({
+ "name": "CSRF protection",
+ "lang": "php",
+ "body": "Cross site request forgery works because the browser attaches cookies to requests the user did not intend, so any state changing endpoint that trusts a session cookie is forgeable from another site. The defence is a token the attacker cannot read: generate a random value per session, put it in the form, and compare it on the server with a timing safe function. Per session is the minimum, per form is stronger, and either way the token must be compared with hash_equals rather than the equality operator, because a comparison that returns early leaks the prefix and turns a guess into a search. SameSite cookies help a great deal and are not a substitute: Lax still allows top level GET navigation, and a browser or proxy that ignores the attribute leaves you exposed, so the token stays. Rotate the token on login to bind it to the authenticated session, and reject any state change that arrives as a GET, because a GET can be triggered by an image tag. Then the operational part: a token that is missing must fail closed, and an exception for the API endpoints has to be explicit, since a blanket exemption is how the one endpoint that mattered lost its protection. The mistake people make is adding the token to the form and forgetting to check it on the handler, or checking it only when the field is present.",
+ "code": """<?php
+declare(strict_types=1);
+
+session_start();
+
+function csrf_token(): string
+{
+    if (empty($_SESSION["csrf_token"])) {
+        $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
+    }
+    return $_SESSION["csrf_token"];
+}
+
+function csrf_field(): string
+{
+    return '<input type="hidden" name="csrf_token" value="'
+        . htmlspecialchars(csrf_token(), ENT_QUOTES | ENT_SUBSTITUTE, "UTF-8") . '">';
+}
+
+function csrf_check(): void
+{
+    if ($_SERVER["REQUEST_METHOD"] !== "POST") {
+        http_response_code(405);
+        exit("method not allowed");
+    }
+    $supplied = $_POST["csrf_token"] ?? "";
+    $stored = $_SESSION["csrf_token"] ?? "";
+    if ($stored === "" || $supplied === "" || !hash_equals($stored, $supplied)) {
+        http_response_code(403);
+        exit("csrf check failed");
+    }
+}
+
+// on login, bind a fresh token to the authenticated session
+function csrf_rotate(): void
+{
+    $_SESSION["csrf_token"] = bin2hex(random_bytes(32));
+}
+
+if ($_SERVER["REQUEST_METHOD"] === "POST") {
+    csrf_check();
+    $amount = filter_input(INPUT_POST, "amount", FILTER_VALIDATE_INT);
+    if ($amount === false || $amount === null) {
+        http_response_code(422);
+        exit("invalid amount");
+    }
+    $_SESSION["pending_refund"] = $amount;
+    csrf_rotate();                       // single use: the next form gets a new token
+    header("Location: /refunds/confirm", true, 303);
+    exit;
+}
+?>
+<form method="post" action="/refunds">
+  <?= csrf_field() ?>
+  <input type="number" name="amount" min="1" required>
+  <button type="submit">Request refund</button>
+</form>""",
+})
+
+C.append({
+ "name": "File uploads",
+ "lang": "php",
+ "body": "An uploaded file is untrusted input with a filename chosen by the attacker, and almost every upload vulnerability comes from trusting one of the two. Start with the limits: upload_max_filesize and post_max_size decide whether the request even arrives, and an oversized post shows up as an empty $_POST and $_FILES with no error, which looks like a broken form. Check the error code in $_FILES before anything else, since UPLOAD_ERR_NO_FILE and UPLOAD_ERR_INI_SIZE are the common ones. Then validate the content rather than the declared type: the browser supplied mime type is a claim, so detect with finfo from the actual bytes, and for images decode them, which rejects a PHP file with an image header. Generate the stored name yourself, never use the client's, because it can contain a path or a null byte, and store the file outside the webroot with the download served through a script that sets the content type. Confirm it is a real upload with is_uploaded_file and move it with move_uploaded_file, which refuses a path that was not an upload. Then the policy: a size cap, an extension allowlist, a per user quota, and a virus scan if the files are shared. The mistake people make is checking the extension only, then allowing a double extension or a .phtml that the web server executes.",
+ "code": """<?php
+declare(strict_types=1);
+
+const MAX_BYTES = 5 * 1024 * 1024;
+const ALLOWED = [
+    "image/jpeg" => "jpg",
+    "image/png"  => "png",
+    "application/pdf" => "pdf",
+];
+
+function store_upload(array $file, string $storageDir): string
+{
+    if (($file["error"] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+        throw new RuntimeException("upload failed with code " . (string) ($file["error"] ?? "none"));
+    }
+    if ($file["size"] > MAX_BYTES) {
+        throw new RuntimeException("file too large");
+    }
+    if (!is_uploaded_file($file["tmp_name"])) {
+        throw new RuntimeException("not an uploaded file");
+    }
+
+    $finfo = new finfo(FILEINFO_MIME_TYPE);
+    $mime = $finfo->file($file["tmp_name"]) ?: "";
+    if (!isset(ALLOWED[$mime])) {
+        throw new RuntimeException("type not allowed: " . $mime);
+    }
+
+    if (str_starts_with($mime, "image/")) {
+        $image = @getimagesize($file["tmp_name"]);
+        if ($image === false) {
+            throw new RuntimeException("image does not decode");
+        }
+    }
+
+    $name = bin2hex(random_bytes(16)) . "." . ALLOWED[$mime];
+    $target = rtrim($storageDir, "/") . "/" . $name;
+    if (!move_uploaded_file($file["tmp_name"], $target)) {
+        throw new RuntimeException("could not move the upload");
+    }
+    chmod($target, 0640);
+    return $name;
+}
+
+$dir = "/var/lib/app/uploads";             // outside the document root
+try {
+    $stored = store_upload($_FILES["receipt"] ?? [], $dir);
+    header("Content-Type: application/json", true, 201);
+    echo json_encode(["stored" => $stored, "download" => "/receipts/" . $stored]);
+} catch (RuntimeException $e) {
+    http_response_code(422);
+    echo json_encode(["error" => $e->getMessage()]);
+}""",
+})
+
+C.append({
+ "name": "Traits, interfaces and inheritance",
+ "lang": "php",
+ "body": "An interface is a contract with no implementation, an abstract class is a partial implementation that expects subclasses, and a trait is a copy and paste that the engine performs at compile time. Use the interface for the type you depend on, so a class can implement several and a caller can type hint the contract. Use an abstract class only when subclasses genuinely share state and behaviour, because a class has one parent and that parent is now a commitment. Use a trait for behaviour that has no natural parent, logging or timestamping being the usual examples, and resolve collisions explicitly with insteadof and as, since two traits with the same method name is a fatal error rather than a silent choice. Traits cannot be type hinted as a type, they are not part of the class's public identity, and a trait that needs properties or constructor arguments couples itself to every class that uses it, which is where trait use usually goes wrong. Prefer composition: injecting a collaborator is easier to test and to replace than inheriting behaviour. The mistake people make is building a deep hierarchy for code reuse, then discovering that the one class that needs a slightly different behaviour has to override three methods to get it.",
+ "code": """<?php
+declare(strict_types=1);
+
+interface Notifier
+{
+    public function send(string $to, string $body): bool;
+}
+
+abstract class BaseNotifier implements Notifier
+{
+    public function __construct(protected readonly string $from)
+    {
+    }
+
+    abstract protected function transport(): string;
+
+    public function send(string $to, string $body): bool
+    {
+        if (!filter_var($to, FILTER_VALIDATE_EMAIL)) {
+            return false;
+        }
+        return $this->deliver($to, $body);
+    }
+
+    abstract protected function deliver(string $to, string $body): bool;
+}
+
+trait LogsSends
+{
+    public function logSend(string $to): void
+    {
+        error_log($this->transport() . " -> " . $to);
+    }
+}
+
+final class SmtpNotifier extends BaseNotifier
+{
+    use LogsSends;
+
+    protected function transport(): string
+    {
+        return "smtp";
+    }
+
+    protected function deliver(string $to, string $body): bool
+    {
+        $this->logSend($to);
+        return true;              // the transport call would go here
+    }
+}
+
+final class SesNotifier extends BaseNotifier
+{
+    use LogsSends {
+        logSend as private logSesSend;
+    }
+
+    protected function transport(): string
+    {
+        return "ses";
+    }
+
+    protected function deliver(string $to, string $body): bool
+    {
+        $this->logSesSend($to);
+        return true;
+    }
+}
+
+function notify(Notifier $notifier, string $to, string $body): bool
+{
+    return $notifier->send($to, $body);
+}
+
+var_dump(notify(new SmtpNotifier("noreply@example.com"), "a@example.com", "hi"));
+var_dump(notify(new SesNotifier("noreply@example.com"), "not-an-email", "hi"));""",
+})
+
+C.append({
+ "name": "Generators",
+ "lang": "php",
+ "body": "A generator is a function that yields values instead of returning them, and the engine suspends it between yields, so you can iterate over a sequence that never exists in memory at once. That is the whole reason to use one: reading a million row CSV, walking a large result set, or producing an infinite sequence, with constant memory rather than an array that grows with the input. The syntax hides the state machine, and the two way channel is the part people miss: send passes a value back into the generator at its current yield, and getReturn gives the value of the final return once iteration is complete. Keys matter too, since a generator yields key value pairs, so a duplicate key overwrites when you collapse it with iterator_to_array unless you pass preserve_keys false. A generator is single use and cannot be rewound, so a second foreach over the same object throws, and a function that needs to iterate twice should return a fresh generator each time. Errors propagate at the yield point, so a try around the foreach catches an exception thrown inside. The mistake people make is wrapping a generator in an array to get the count, which materialises the entire sequence and removes the only advantage it had.",
+ "code": """<?php
+declare(strict_types=1);
+
+// constant memory: the file is never loaded whole
+function readCsv(string $path): Generator
+{
+    $handle = fopen($path, "r");
+    if ($handle === false) {
+        throw new RuntimeException("cannot open " . $path);
+    }
+    try {
+        $header = fgetcsv($handle);
+        if ($header === false) {
+            return;
+        }
+        while (($row = fgetcsv($handle)) !== false) {
+            if (count($row) !== count($header)) {
+                continue;
+            }
+            yield array_combine($header, $row);
+        }
+    } finally {
+        fclose($handle);          // runs even if the caller breaks out of the loop
+    }
+}
+
+// a pipeline: each stage is lazy, nothing is buffered between them
+function onlyPaid(iterable $rows): Generator
+{
+    foreach ($rows as $row) {
+        if (($row["status"] ?? "") === "paid") {
+            yield $row;
+        }
+    }
+}
+
+function withTotals(iterable $rows): Generator
+{
+    foreach ($rows as $row) {
+        $row["total_cents"] = (int) $row["amount"] * 100;
+        yield $row["order_id"] => $row;
+    }
+}
+
+// a generator that takes values back in, and returns a result at the end
+function runningTotal(): Generator
+{
+    $total = 0;
+    while (true) {
+        $amount = yield $total;
+        if ($amount === null) {
+            return $total;
+        }
+        $total += $amount;
+    }
+}
+
+file_put_contents("/tmp/orders.csv", "order_id,status,amount\no-1,paid,42\no-2,new,10\no-3,paid,7\n");
+
+$sum = 0;
+foreach (withTotals(onlyPaid(readCsv("/tmp/orders.csv"))) as $orderId => $row) {
+    $sum += $row["total_cents"];
+    echo $orderId, " ", $row["total_cents"], PHP_EOL;
+}
+echo "total ", $sum, PHP_EOL;                 // 4900
+
+$running = runningTotal();
+foreach ([100, 250, 50] as $amount) {
+    $running->send($amount);
+}
+$running->send(null);
+echo "running total ", $running->getReturn(), PHP_EOL;   // 400""",
+})
+
+C.append({
+ "name": "Dates and timezones",
+ "lang": "php",
+ "body": "Store time in UTC and convert at the edges, because a timestamp without a timezone is a number that means nothing. In PHP that means a default timezone of UTC, DateTimeImmutable everywhere, and a conversion to the user's zone only when formatting for display. DateTime is mutable, so a function that takes one and calls modify changes the caller's object, which is why DateTimeImmutable is the safer default and why passing DateTime around is a common source of surprises. Relative arithmetic is where the real bugs live: adding one day across a daylight saving change is not the same as adding 24 hours, so use modify with a day interval when you mean a calendar day, and add a DateInterval when you mean elapsed time. Parsing needs the same care: createFromFormat with the exclamation mark resets the fields you did not specify rather than filling them from now, and a string that looks like a date is not a date until it parses, so check the return value. Comparing uses the object, not the string, and equal instants in different zones compare equal. For display, intl formats in the user's locale and zone rather than formatting with a hard coded pattern. The mistake people make is storing local time and adding a timezone column later, by which point nobody can tell which rows were written before the change.",
+ "code": """<?php
+declare(strict_types=1);
+
+date_default_timezone_set("UTC");
+
+$placedAt = new DateTimeImmutable("2026-03-01 09:14:22", new DateTimeZone("UTC"));
+
+// store UTC, render in the user's zone
+$user = new DateTimeZone("Asia/Kolkata");
+echo $placedAt->setTimezone($user)->format("Y-m-d H:i:s T"), PHP_EOL;   // 2026-03-01 14:44:22 IST
+echo $placedAt->format(DATE_ATOM), PHP_EOL;                            // 2026-03-01T09:14:22+00:00
+
+// a calendar day is not 24 hours: across a DST change they differ
+$dst = new DateTimeImmutable("2026-03-28 12:00:00", new DateTimeZone("Europe/London"));
+echo $dst->modify("+1 day")->format("Y-m-d H:i T"), PHP_EOL;           // 2026-03-29 12:00 BST
+echo $dst->modify("+24 hours")->format("Y-m-d H:i T"), PHP_EOL;        // 2026-03-29 13:00 BST
+
+// parsing: the exclamation mark resets unspecified fields instead of using now
+$parsed = DateTimeImmutable::createFromFormat("!Y-m-d", "2026-03-01", new DateTimeZone("UTC"));
+if ($parsed === false) {
+    throw new RuntimeException("unparseable date");
+}
+echo $parsed->format(DATE_ATOM), PHP_EOL;                              // 2026-03-01T00:00:00+00:00
+
+// equal instants in different zones are equal
+$same = new DateTimeImmutable("2026-03-01 14:44:22", new DateTimeZone("Asia/Kolkata"));
+var_dump($placedAt == $same);                                          // true
+
+// for display, format in the user's locale rather than a hard coded pattern
+$fmt = new IntlDateFormatter("en_IN", IntlDateFormatter::MEDIUM, IntlDateFormatter::SHORT, "Asia/Kolkata");
+echo $fmt->format($placedAt), PHP_EOL;
+
+// the boundary: convert once, at the edge
+function toStorage(DateTimeInterface $at): string
+{
+    return (new DateTimeImmutable("@" . $at->getTimestamp()))->format("Y-m-d H:i:s");
+}
+echo toStorage($same), PHP_EOL;                                        // 2026-03-01 09:14:22""",
+})
+
+C.append({
+ "name": "Security headers and configuration",
+ "lang": "bash",
+ "body": "The PHP defaults are tuned for a developer's machine, and a production server that keeps them is a server that prints stack traces to strangers and executes a file someone uploaded. The configuration side is a short list that matters: display_errors off and log_errors on with the log outside the document root, expose_php off so the version is not advertised, session cookies marked secure, httponly and samesite, allow_url_include off, and open_basedir to keep a compromised script from reading the filesystem. Then the headers, which the application or the web server sends on every response: a content security policy that stops injected script from running, HSTS so the first request is not downgraded, nosniff so a JSON response is not sniffed as HTML, frame-ancestors to stop clickjacking, and a referrer policy that does not leak full URLs to third parties. The trap in a PHP deployment is that headers set in the application can be overwritten or duplicated by the web server, so decide which layer owns each one and verify with a real response rather than with the source. The mistake people make is adding a strict CSP to an application that still has inline event handlers, then removing the CSP when the site breaks instead of removing the inline handlers.",
+ "code": """# php.ini, production values
+display_errors = Off
+display_startup_errors = Off
+log_errors = On
+error_log = /var/log/php/error.log
+expose_php = Off
+allow_url_include = Off
+allow_url_fopen = Off
+open_basedir = /var/www/app:/var/lib/app/uploads:/tmp
+upload_max_filesize = 5M
+post_max_size = 6M
+session.cookie_secure = 1
+session.cookie_httponly = 1
+session.cookie_samesite = Lax
+session.use_strict_mode = 1
+session.gc_maxlifetime = 1800
+
+# the same headers from the web server, so they apply to static files too
+server {
+    listen 443 ssl http2;
+    server_name app.example.com;
+
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'" always;
+
+    location / {
+        try_files $uri /index.php$is_args$args;
+    }
+
+    location ~ \\.php$ {
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+        fastcgi_pass unix:/run/php/php8.3-fpm.sock;
+        fastcgi_hide_header X-Powered-By;
+    }
+
+    # uploads are served by a script, never executed from the webroot
+    location ^~ /var/lib/app/uploads/ {
+        deny all;
+    }
+}
+
+# verify what the browser actually receives, rather than what the config says
+curl -sSI https://app.example.com/ | grep -Ei "strict-transport|content-security|x-content-type|server"
+""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Trusting the browser supplied mime type",
+  "wrong": "The upload check reads $_FILES['receipt']['type'], sees image/jpeg, and moves the file into the webroot with the client's filename.",
+  "right": "Detect the type from the bytes with finfo, decode images to prove they are images, generate the stored name, and keep the file outside the document root.",
+  "why": "The type field is whatever the client sent, and the filename can contain a path or an executable extension. Both are attacker controlled, so neither can be a validation decision.",
+ },
+ {
+  "title": "Comparing a CSRF token with the equality operator",
+  "wrong": "The handler checks if ($_POST['csrf_token'] === $_SESSION['csrf_token']), and the token is the same for every form for the life of the session.",
+  "right": "hash_equals on a per session or per form token, rotated on login, with state changes refused on GET and missing tokens failing closed.",
+  "why": "String comparison returns at the first differing byte, which leaks how much of a guess was right. hash_equals is constant time, and rotation bounds the value of a leaked token.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What is the difference between cloning an object and assigning it?",
+  "a": "Assigning copies the handle, so both variables point at the same instance and a change through one is visible through the other. Cloning creates a new object with copied properties, but any object a property points at is still shared, so a deep copy needs __clone to clone the nested objects as well."},
+ {"q": "How do you stop CSRF on a form that relies on a session cookie?",
+  "a": "A random token stored in the session, rendered into the form, and compared on the server with hash_equals. SameSite cookies reduce the exposure but do not replace the token. Rotate on login, refuse state changes on GET, and make a missing token fail closed rather than skipping the check."},
+ {"q": "Walk me through validating an image upload safely.",
+  "a": "Check the error code first, enforce a size cap, confirm is_uploaded_file, detect the mime type from the bytes with finfo, decode the image with getimagesize to prove it is one, generate the stored filename, and move it outside the webroot with move_uploaded_file. Serve it through a script that sets the content type, and never execute anything from the upload directory."},
+ {"q": "Interface, abstract class or trait?",
+  "a": "Interface for the contract a caller depends on, so a class can implement several. Abstract class when subclasses genuinely share state and behaviour, accepting that a class has one parent. Trait for behaviour with no natural parent, with collisions resolved explicitly, and never as a type. Composition is usually better than all three when the goal is reuse."},
+ {"q": "Why use a generator instead of returning an array?",
+  "a": "Memory and laziness. A generator holds one element at a time, so a million row file or an unbounded sequence costs constant memory, and a pipeline of generators processes each element through every stage before the next one is read. The costs are that it is single use, cannot be rewound, and must not be collapsed into an array just to count it."},
+ {"q": "How do you handle timezones in a PHP application?",
+  "a": "Store UTC, use DateTimeImmutable, and convert to the user's zone only for display. Use modify with a day interval when you mean a calendar day, since a DST change makes a day 23 or 25 hours, and add a DateInterval when you mean elapsed time. Parse with createFromFormat and the exclamation mark so unspecified fields are reset rather than taken from now, and check the return value."},
+ {"q": "Which PHP configuration settings matter most in production?",
+  "a": "display_errors off with log_errors on and the log outside the webroot, expose_php off, session cookies secure httponly and samesite with strict mode, allow_url_include off, and open_basedir set. Then the response headers: CSP, HSTS, nosniff and frame-ancestors, sent from the web server so they cover static files, and verified with a real response."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "practical", "fundamentals", "practical", "practical", "practical"])
