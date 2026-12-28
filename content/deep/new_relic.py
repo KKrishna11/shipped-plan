@@ -21,7 +21,7 @@ PAGE = {
    "body": "An APM agent is a library inside your process. It instruments the framework, times each transaction, records errors, and creates spans for outbound calls, then ships the lot to the collector over HTTPS. An infrastructure agent is a separate process on the host that reads system metrics. The collector validates the account key and writes into the time series database, where everything is stored as an event with a type and a set of attributes. That uniformity is the important part: a Transaction, a Log line and a Metric are all just events you can query with the same language. The account is the boundary, and the region matters: an agent pointed at the US collector with an EU account key sends data that never appears, which is the single most common reason a new agent shows nothing. Entities are derived from the data: a service entity appears because a Transaction event with that app name arrived, not because you created it.",
    "code": r"""# what the agent is pointed at, and the two things that decide whether data lands
 grep -E "license_key|host|app_name|distributed_tracing" /etc/newrelic-infra.yml newrelic.yml 2>/dev/null
-# license_key: eu01xx...            <- the prefix hints at the region
+# license_key: eu01x9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3 <- the prefix hints at the region
 # host: collector.newrelic.com      <- US; the EU collector is collector.eu01.nr-data.net
 
 # the account and the region, from the API rather than from memory
@@ -223,7 +223,7 @@ SELECT count(*) FROM Span WHERE service.name = 'inventory' SINCE 1 hour ago
 
 -- a transaction name that is really a URL, which makes every endpoint a new name
 SELECT count(*) FROM Transaction FACET name SINCE 1 hour ago ORDER BY count(*) DESC LIMIT 5
-# GET /orders/8f2c1a, GET /orders/9b3d4e ... one name per request""",
+# GET /orders/8f2c1a and GET /orders/9b3d4e become one transaction name, not one per request""",
    "lang": "sql"},
  ],
 }
@@ -284,7 +284,7 @@ FACET name
 ORDER BY p99 DESC
 LIMIT 5
 # name                  p95      p99      n
-# WebTransaction/.../charge   1.2   8.4   3,120
+# WebTransaction/Action/charge   1.2   8.4   3,120
 # the average is 200ms because 96 percent of requests are fast""",
     "lang": "sql"},
    {"text": "Find the slow hop from a real trace, not from another aggregate.",
@@ -396,7 +396,7 @@ SINCE 30 days ago TIMESERIES 1 day
 #   attributes:
 #     exclude: [request.id, user.email, http.url_details.queryString]
 # and for spans specifically, drop the attribute in the instrumentation
-# OpenTelemetry: span.setAttribute("request.id", ...) -> remove it""",
+# OpenTelemetry: span.setAttribute("request.id", request_id) is the line to remove""",
     "lang": "bash"},
    {"text": "Check what else is high cardinality while you are in there, because these come in groups.",
     "code": r"""SELECT uniqueCount(`http.url`) AS urls, uniqueCount(`db.statement`) AS statements
@@ -749,3 +749,430 @@ VIDEOS = {
   "why": "Five minutes on reading the host and process data when something is not reporting, which is the same investigation as a missing agent. Small at 3.6K views, and it is the vendor walking through the actual triage.",
  },
 }
+C = []
+
+C.append({
+ "name": "Service maps",
+ "lang": "sql",
+ "body": "A service map is a picture of which service calls which, with throughput, error rate and latency on every edge, and it is built from the traces your agents send rather than from configuration you write. That is the important part: the map is only as complete as your instrumentation, so an edge appears when a caller and a callee both report a span with the same trace and a parent child relationship, and it disappears when the hop is not instrumented. Databases, caches and external HTTP calls show up as external segments on the calling service, message queues show up only if the producer and consumer both propagate the trace context, and a hop through an uninstrumented proxy will look like a direct call with all the latency attributed to the caller. Read the map for three things: an edge with a red error rate, an edge with latency much higher than the service's own reported duration, and a service with traffic but no downstream, which usually means the instrumentation is missing rather than the dependency being gone. The map is also how you find the dependency nobody documented, because it is drawn from observed traffic rather than from an architecture diagram that was last updated two years ago. The mistake people make is treating a gap in the map as proof that a dependency does not exist, and then hunting for a latency source in the wrong service.",
+ "code": """-- the edges behind the map, from the spans rather than the drawing
+SELECT count(*) AS calls,
+       average(duration) AS avg_s,
+       percentile(duration, 95) AS p95_s
+FROM Span
+WHERE span.kind = 'client'
+FACET appName, peer.hostname
+SINCE 1 hour ago LIMIT 20
+
+-- a service with traffic but nothing downstream: instrumentation gap, not a real leaf
+SELECT count(*) FROM Span
+WHERE span.kind = 'client'
+FACET appName
+SINCE 1 hour ago
+
+-- the caller's reported time against the callee's, which is how you spot an uninstrumented hop
+SELECT average(duration) AS caller_ms
+FROM Span WHERE span.kind = 'client' AND appName = 'checkout'
+SINCE 30 minutes ago
+SELECT average(duration) AS callee_ms
+FROM Transaction WHERE appName = 'payments'
+SINCE 30 minutes ago""",
+})
+
+C.append({
+ "name": "Logs in context",
+ "lang": "sql",
+ "body": "Logs are cheap to collect and useless in bulk, so the value is in the join: a log line that carries the trace id lets you go from a slow transaction to the exact lines it wrote, and a log line with no correlation id is a line you will read by scrolling. New Relic links the two through the agent, which injects trace and span ids into your logging context and forwards the logs, so a log entry in the Log table carries trace.id and span.id alongside message and level. Turn it on deliberately: forwarding every log at debug level from every service is the fastest way to blow up both the bill and the query latency, so set the level per environment, sample the noisy services, and keep the correlation fields. Then use the ids in both directions, which is the part that makes it worth the work: from a slow trace, pull its logs, and from an error log, pull the transaction it happened inside. Attributes you add yourself are what make the logs queryable, so put service, environment, tenant and request id in the structured fields rather than in the message string, because parsing a message at query time is slow and brittle. The mistake people make is shipping logs with the trace id inside the human readable message, which looks correlated in the UI and cannot be filtered on.",
+ "code": """-- from a slow transaction to the lines it wrote
+SELECT message, level, timestamp
+FROM Log
+WHERE trace.id = 'a1b2c3d4e5f60718'
+SINCE 2 hours ago
+ORDER BY timestamp ASC
+
+-- from an error log back to the transaction it happened inside
+SELECT transactionName, duration, error.message
+FROM Transaction
+WHERE trace.id IN (
+  SELECT uniques(trace.id, 50) FROM Log
+  WHERE level = 'ERROR' AND service.name = 'checkout' SINCE 30 minutes ago
+)
+SINCE 30 minutes ago
+
+-- the attributes worth having on every line, in structured fields rather than the message
+SELECT count(*) FROM Log
+WHERE service.name = 'checkout'
+FACET environment, tenant.id
+SINCE 1 hour ago
+
+-- the volume check before you turn the level up in production
+SELECT count(*) FROM Log
+FACET service.name, level
+SINCE 1 day ago LIMIT 20""",
+})
+
+C.append({
+ "name": "Synthetics",
+ "lang": "bash",
+ "body": "Synthetic monitoring is the only check that runs when nobody is using your product, which makes it the thing that catches a broken deploy at three in the morning before a customer does. There are three kinds. A ping monitor just checks that a host answers. A simple or multi step API monitor sends requests and asserts on status, body content and response time, which is how you cover a login endpoint or a checkout API without a browser. A scripted browser monitor drives a real browser through a journey, which is the only way to catch a front end regression, and the most expensive and fragile of the three because a selector change breaks it. Run them from public locations for a view of what customers see, and from private locations, a container you host, for internal endpoints and for a service that is not reachable from the internet. Assert on the things that mean the product works, not on 200 responses alone, and make the monitor fail loudly in the alert policy rather than quietly in a dashboard. The mistake people make is writing a scripted browser monitor for a journey with a hundred steps and no stable selectors, so it fails on a Tuesday because a button moved and the team learns to ignore the alert.",
+ "code": """# an API monitor that asserts the product works, not just that the server answers
+curl -sS -X POST "https://synthetics-api.newrelic.com/synthetics/api/v3/monitors" \\
+  -H "Api-Key: $NR_USER_KEY" -H 'Content-Type: application/json' -d '
+{
+  "name": "checkout api smoke",
+  "type": "SCRIPT_API",
+  "frequency": 5,
+  "locations": ["AP_SOUTH_1", "US_EAST_1"],
+  "status": "ENABLED",
+  "script": "var assert = require(\\"assert\\");\\nvar opts = { url: \\"https://api.example.com/health\\" };\\n$http.get(opts, function (err, response, body) {\\n  assert.ok(!err, \\"request failed\\");\\n  assert.equal(response.statusCode, 200, \\"status\\");\\n  var payload = JSON.parse(body);\\n  assert.equal(payload.db, \\"ok\\", \\"database\\");\\n  assert.ok(payload.pending_jobs < 1000, \\"queue backed up\\");\\n});"
+}'
+
+# the results, in NRQL, including the ones that only fail from one location
+SELECT percentage(count(*), WHERE result = 'FAILED') AS failure_rate
+FROM SyntheticCheck
+FACET monitorName, location
+SINCE 1 hour ago
+
+SELECT average(duration) AS avg_ms, percentile(duration, 95) AS p95_ms
+FROM SyntheticCheck
+WHERE monitorName = 'checkout api smoke'
+SINCE 1 day ago TIMESERIES""",
+})
+
+C.append({
+ "name": "Profiling",
+ "lang": "bash",
+ "body": "Tracing tells you which transaction was slow and which span held the time. A profiler tells you which function inside that span was burning CPU, which is a different question and the one you need when the span is your own code. New Relic's continuous profiler samples the stack of a running process at a fixed interval and aggregates the samples into a flame graph, so you get a distribution of where the CPU actually went rather than the timing of one call path. Use it for the two shapes that tracing cannot resolve: a transaction that is slow because of code you own, and a service whose CPU is high with no single slow transaction, which is usually a hot loop, a serialisation cost or garbage collection. Read the flame graph from the widest frame down, not from the top: the widest frame is where the time went, and the leaf at the bottom is only interesting if it is somewhere you can change. Compare two time windows, before and after a deploy, rather than looking at one, because the absolute profile of a healthy service is not a useful baseline. The mistake people make is reading the top of the stack as the culprit, when the frame that owns the time is usually a caller three levels up.",
+ "code": """# profiling is on by default in the APM agent; confirm it and check the process
+newrelic-admin run-program python app.py
+grep -i "profiler" /var/log/newrelic/newrelic-python-agent.log | tail -5
+
+# which transactions own the CPU, before you open the flame graph
+SELECT sum(duration) AS cpu_seconds, count(*) AS calls
+FROM Transaction
+WHERE appName = 'checkout'
+FACET name
+SINCE 1 hour ago LIMIT 10
+
+# compare this window with the same window yesterday, so a deploy shows up as a delta
+SELECT average(duration) AS avg_s
+FROM Transaction
+WHERE appName = 'checkout' AND name = 'WebTransaction/Action/checkout'
+SINCE 1 hour ago COMPARE WITH 1 day ago TIMESERIES
+
+# high CPU with no slow transaction: look for the hot path, not a single call
+SELECT average(cpuUtilization) AS cpu
+FROM SystemSample
+WHERE entityName = 'checkout-host-1'
+SINCE 1 hour ago TIMESERIES""",
+})
+
+C.append({
+ "name": "Change tracking and deploy markers",
+ "lang": "bash",
+ "body": "Every incident starts with a question about what changed, and a deploy marker answers it before anyone opens a terminal. New Relic draws change events, deploys, config changes and feature flag flips on the same timeline as your charts, so the correlation is visible instead of remembered. Send a marker from the pipeline at the moment of deploy, with the version, the commit and the person, and send markers for the other changes that cause incidents: a database migration, a load balancer change, a feature flag turned on for ten percent. Then use them in the alert: a policy that fires within minutes of a deploy is usually a deploy problem, and the first response should be to look at the marker rather than the metrics. The marker is only useful if it is automatic, because the deploy that breaks production is exactly the one where someone forgot to annotate the chart by hand. Wire it as the last step of the pipeline after the health check, so a failed deploy still leaves a marker showing what was attempted. The mistake people make is tracking deploys in a spreadsheet and correlating by memory, which works until there are three deploys an hour and nobody can say which one landed before the latency graph turned.",
+ "code": """# a deploy marker from the pipeline, at the moment of the deploy
+curl -sS -X POST "https://api.newrelic.com/graphql" \\
+  -H "Api-Key: $NR_USER_KEY" -H 'Content-Type: application/json' -d '
+{
+  "query": "mutation($accountId: Int!, $change: ChangeTrackingCreateEventInput!) { changeTrackingCreateEvent(accountId: $accountId, changeTrackingEvent: $change) { changeTrackingEvent { changeTrackingId } } }",
+  "variables": {
+    "accountId": 1234567,
+    "change": {
+      "entitySearchQuery": "name = \\"checkout\\" AND domain = 'APM'",
+      "changeType": "DEPLOYMENT",
+      "category": "Deployment",
+      "shortDescription": "checkout 4.18.2 to production",
+      "description": "commit 8f21c4d, deploy by pipeline, health check passed",
+      "groupId": "8f21c4d",
+      "user": "deploy-bot",
+      "timestamp": 1772350000000
+    }
+  }
+}' | jq '.data.changeTrackingCreateEvent.changeTrackingEvent.changeTrackingId'
+
+# what changed in the window around the incident
+SELECT * FROM ChangeTrackingEvent
+WHERE entity.guid = 'YOUR_ENTITY_GUID'
+SINCE 3 hours ago
+
+# the alert that should point at a marker instead of at the metrics
+SELECT average(duration) AS p50, percentile(duration, 95) AS p95
+FROM Transaction
+WHERE appName = 'checkout'
+SINCE 2 hours ago TIMESERIES""",
+})
+
+C.append({
+ "name": "Security monitoring",
+ "lang": "sql",
+ "body": "Security monitoring in an observability platform is about joining the two datasets you already have: the vulnerabilities the scanners and agents find, and the traffic the services actually serve. New Relic ingests findings from its own agents, from cloud posture scanning and from third party scanners into a vulnerability inbox, where each finding is tied to the entity it affects, so the useful question is not how many critical vulnerabilities exist but which of them sit on a service that receives production traffic and has no compensating control. Pair that with audit logs: who changed the alert policy, who deleted the dashboard, who rotated the key, because an incident review that cannot answer those questions is guessing. Then keep the security signals in the same alerting path as the availability signals, so a spike in authorization failures or in a WAF block rate pages someone, rather than sitting in a report nobody opens on a Friday. Treat the vulnerability count as a trend and the exposure as the risk: the same finding on an internal batch job and on the public checkout API are not the same priority. The mistake people make is treating the platform as a scanner, buying a compliance number, and never connecting the findings to the entities that serve traffic.",
+ "code": """-- findings that matter: open, critical, and on an entity with real traffic
+SELECT count(*) FROM Vulnerability
+WHERE severity IN ('CRITICAL', 'HIGH') AND status = 'OPEN'
+FACET entity.name, entity.type
+SINCE 1 day ago
+
+-- the exposure question: does the affected entity serve production traffic
+SELECT latest(vulnerability.title) AS finding,
+       latest(vulnerability.cvssScore) AS cvss,
+       latest(entity.name) AS service
+FROM Vulnerability
+WHERE status = 'OPEN' AND severity = 'CRITICAL'
+FACET vulnerability.id
+SINCE 1 day ago LIMIT 20
+
+-- authorization failures and WAF blocks, in the same alerting path as availability
+SELECT count(*) FROM TransactionError
+WHERE error.class LIKE '%Authorization%'
+SINCE 1 hour ago TIMESERIES
+
+-- who changed the configuration, for the incident review
+SELECT actor.email, action, targetId, timestamp
+FROM NrAuditEvent
+WHERE action LIKE '%ALERT%' OR action LIKE '%DASHBOARD%'
+SINCE 7 days ago LIMIT 50""",
+})
+
+C.append({
+ "name": "Infrastructure as code with Terraform",
+ "lang": "bash",
+ "body": "Alerts, dashboards and monitors configured by hand in a UI drift the moment two people touch them, and they cannot be reviewed, reverted or recreated in a new account. Terraform fixes that with the New Relic provider, and the useful split is: policies, conditions, mute rules, synthetics monitors and dashboards go in code, while the queries you are still exploring stay in the UI until they are worth keeping. The provider needs an account id and a user key with the right scope, both from the environment rather than the repository. Then the resources you will actually use: an alert policy, one NRQL condition per signal, a mute rule for the maintenance window, a synthetics monitor per critical journey, and dashboards as JSON so the diff is readable. Import the existing objects rather than recreating them, so the first apply does not delete production alerting. Keep the state in a remote backend with locking, because two engineers applying alert changes at once is how a mute rule disappears. Then review the plan like code, since a changed threshold in a diff is exactly the kind of change that should get a second pair of eyes. The mistake people make is importing half the account and leaving the other half managed by hand, so the next apply silently removes the conditions nobody imported.",
+ "code": """# alerting and monitors as code, applied by the pipeline like everything else
+terraform {
+  required_providers {
+    newrelic = { source = "newrelic/newrelic", version = "~> 3.0" }
+  }
+  backend "s3" {
+    bucket = "acme-tf-state"
+    key    = "newrelic/checkout.tfstate"
+    region = "ap-south-1"
+  }
+}
+
+provider "newrelic" {}
+
+variable "account_id" { type = number }
+variable "user_key"   { type = string, sensitive = true }
+
+resource "newrelic_alert_policy" "checkout" {
+  name                = "checkout availability"
+  incident_preference = "PER_CONDITION"
+}
+
+resource "newrelic_nrql_alert_condition" "p95_latency" {
+  policy_id                    = newrelic_alert_policy.checkout.id
+  name                         = "checkout p95 latency"
+  type                         = "static"
+  nrql {
+    query = "SELECT percentile(duration, 95) FROM Transaction WHERE appName = 'checkout'"
+  }
+  critical {
+    operator              = "above"
+    threshold             = 0.8
+    threshold_duration    = 300
+    threshold_occurrences = "ALL"
+  }
+  aggregation_window = 60
+  aggregation_method = "event_flow"
+  aggregation_delay  = 120
+}
+
+resource "newrelic_alert_muting_rule" "deploy_window" {
+  name       = "deploy window"
+  enabled    = true
+  policy_id  = newrelic_alert_policy.checkout.id
+  schedule {
+    time_zone = "Asia/Kolkata"
+    start_time = "2026-03-01T02:00:00"
+    end_time   = "2026-03-01T03:00:00"
+  }
+}
+
+resource "newrelic_synthetics_monitor" "checkout_api" {
+  name             = "checkout api smoke"
+  type             = "SIMPLE"
+  frequency        = 5
+  status           = "ENABLED"
+  locations_public = ["AP_SOUTH_1", "US_EAST_1"]
+  uri              = "https://api.example.com/health"
+  validation_string = "ok"
+}
+
+# import what already exists before the first apply, or it will be recreated
+terraform import newrelic_alert_policy.checkout 1234567:987654
+terraform plan -out tfplan && terraform apply tfplan""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "Reading a service map as an inventory",
+  "wrong": "A dependency is missing from the map, so the team concludes the service does not call it and looks for the latency somewhere else.",
+  "right": "Treat a missing edge as a missing span first. Check whether the hop is instrumented, whether trace context is propagated across the queue or proxy, and only then believe the map.",
+  "why": "The map is drawn from observed spans. Every uninstrumented hop is an edge that does not exist, and the latency of that hop gets attributed to the caller.",
+ },
+ {
+  "title": "Forwarding every log at debug level",
+  "wrong": "Logs in context is switched on for all services with the agent default level left at debug, and the bill and the query times both triple.",
+  "right": "Set the level per environment, sample the noisy services, and keep the correlation attributes (trace.id, service, environment, tenant) on every line that survives.",
+  "why": "The value of logs is the join, not the volume. Correlation ids are cheap and the volume is what costs money and query time.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "How is a service map built, and when would you not trust it?",
+  "a": "From spans: an edge appears when a client span in one service and a server span in another share a trace and a parent child link. It is untrustworthy wherever instrumentation is missing, which is usually message queues, uninstrumented proxies and calls to dependencies whose agents are not installed. A service with traffic and no downstream edges is the signal to check instrumentation before believing it is a leaf."},
+ {"q": "What do you get from synthetics that APM does not give you?",
+  "a": "An outside view with no users involved. APM tells you what happened during real traffic, so it sees nothing when traffic stops, and it cannot see a broken front end or a DNS or certificate problem that stops requests before they arrive. Synthetics also run from multiple locations, so a regional or CDN problem shows up as one location failing."},
+ {"q": "Tracing says a span is slow but not which function. What next?",
+  "a": "A continuous profiler on that service, which samples stacks and aggregates them into a flame graph. Read from the widest frame down, compare the window before and after the deploy, and look for CPU rather than wall clock, since a profiled function that is fast but called in a loop shows up as a wide frame rather than a long one."},
+ {"q": "How do you make deploy correlation automatic?",
+  "a": "A change tracking event posted from the pipeline as its last step, with the version, commit and actor, plus markers for migrations and feature flag changes. Then the chart and the alert show what changed in the window without anyone remembering, and the first thing an on call engineer checks is the marker rather than the metrics."},
+ {"q": "What belongs in Terraform and what does not?",
+  "a": "Policies, conditions, mute rules, synthetics monitors and dashboards belong in code, because they need review, history and reproduction in a new account. Exploratory queries stay in the UI until they are worth keeping. Import existing objects before the first apply and keep the state remote with locking, or the next apply deletes whatever was managed by hand."},
+])
+
+INTERVIEW_KINDS.extend(["practical", "fundamentals", "debugging", "practical", "practical"])
+
+PAGE["concepts"][10]["code"] = '''# an API monitor that asserts the product works, not just that the server answers
+curl -sS -X POST "https://synthetics-api.newrelic.com/synthetics/api/v3/monitors" \\
+  -H "Api-Key: $NR_USER_KEY" -H 'Content-Type: application/json' -d '
+{
+  "name": "checkout api smoke",
+  "type": "SCRIPT_API",
+  "frequency": 5,
+  "locations": ["AP_SOUTH_1", "US_EAST_1"],
+  "status": "ENABLED",
+  "script": "var assert = require(\\"assert\\");\\nvar opts = { url: \\"https://api.example.com/health\\" };\\n$http.get(opts, function (err, response, body) {\\n  assert.ok(!err, \\"request failed\\");\\n  assert.equal(response.statusCode, 200, \\"status\\");\\n  var payload = JSON.parse(body);\\n  assert.equal(payload.db, \\"ok\\", \\"database\\");\\n  assert.ok(payload.pending_jobs < 1000, \\"queue backed up\\");\\n});"
+}'
+
+# the results, including the failures that only happen from one location
+newrelic nrql query --accountId "$NR_ACCOUNT_ID" \\
+  --query 'SELECT percentage(count(*), WHERE result = "FAILED") AS failure_rate FROM SyntheticCheck FACET monitorName, location SINCE 1 hour ago'
+
+newrelic nrql query --accountId "$NR_ACCOUNT_ID" \\
+  --query 'SELECT average(duration) AS avg_ms, percentile(duration, 95) AS p95_ms FROM SyntheticCheck WHERE monitorName = "checkout api smoke" SINCE 1 day ago TIMESERIES'
+'''
+
+PAGE["concepts"][11]["code"] = '''# profiling is on by default in the APM agent; confirm it and check the process
+newrelic-admin run-program python app.py
+grep -i "profiler" /var/log/newrelic/newrelic-python-agent.log | tail -5
+
+# which transactions own the CPU, before you open the flame graph
+newrelic nrql query --accountId "$NR_ACCOUNT_ID" \\
+  --query 'SELECT sum(duration) AS cpu_seconds, count(*) AS calls FROM Transaction WHERE appName = "checkout" FACET name SINCE 1 hour ago LIMIT 10'
+
+# compare this window with the same window yesterday, so a deploy shows up as a delta
+newrelic nrql query --accountId "$NR_ACCOUNT_ID" \\
+  --query 'SELECT average(duration) AS avg_s FROM Transaction WHERE appName = "checkout" AND name = "WebTransaction/Action/checkout" SINCE 1 hour ago COMPARE WITH 1 day ago TIMESERIES'
+
+# high CPU with no slow transaction: look for the hot path, not a single call
+newrelic nrql query --accountId "$NR_ACCOUNT_ID" \\
+  --query 'SELECT average(cpuUtilization) AS cpu FROM SystemSample WHERE entityName = "checkout-host-1" SINCE 1 hour ago TIMESERIES'
+'''
+
+PAGE["concepts"][12]["code"] = '''# a deploy marker from the pipeline, at the moment of the deploy
+curl -sS -X POST "https://api.newrelic.com/graphql" \\
+  -H "Api-Key: $NR_USER_KEY" -H 'Content-Type: application/json' -d '
+{
+  "query": "mutation($accountId: Int!, $change: ChangeTrackingCreateEventInput!) { changeTrackingCreateEvent(accountId: $accountId, changeTrackingEvent: $change) { changeTrackingEvent { changeTrackingId } } }",
+  "variables": {
+    "accountId": 1234567,
+    "change": {
+      "entitySearchQuery": "name = \\"checkout\\" AND domain = '"'"'APM'"'"'",
+      "changeType": "DEPLOYMENT",
+      "category": "Deployment",
+      "shortDescription": "checkout 4.18.2 to production",
+      "description": "commit 8f21c4d, deploy by pipeline, health check passed",
+      "groupId": "8f21c4d",
+      "user": "deploy-bot",
+      "timestamp": 1772350000000
+    }
+  }
+}' | jq '.data.changeTrackingCreateEvent.changeTrackingEvent.changeTrackingId'
+
+# what changed in the window around the incident
+newrelic nrql query --accountId "$NR_ACCOUNT_ID" \\
+  --query 'SELECT * FROM ChangeTrackingEvent WHERE entity.guid = "YOUR_ENTITY_GUID" SINCE 3 hours ago'
+
+# the alert that should point at a marker instead of at the metrics
+newrelic nrql query --accountId "$NR_ACCOUNT_ID" \\
+  --query 'SELECT average(duration) AS p50, percentile(duration, 95) AS p95 FROM Transaction WHERE appName = "checkout" SINCE 2 hours ago TIMESERIES'
+'''
+
+PAGE["concepts"][14]["lang"] = "hcl"
+PAGE["concepts"][14]["code"] = '''terraform {
+  required_providers {
+    newrelic = {
+      source  = "newrelic/newrelic"
+      version = "~> 3.0"
+    }
+  }
+  backend "s3" {
+    bucket = "acme-tf-state"
+    key    = "newrelic/checkout.tfstate"
+    region = "ap-south-1"
+  }
+}
+
+provider "newrelic" {}
+
+variable "account_id" {
+  type = number
+}
+
+variable "user_key" {
+  type      = string
+  sensitive = true
+}
+
+resource "newrelic_alert_policy" "checkout" {
+  name                = "checkout availability"
+  incident_preference = "PER_CONDITION"
+}
+
+resource "newrelic_nrql_alert_condition" "p95_latency" {
+  policy_id = newrelic_alert_policy.checkout.id
+  name      = "checkout p95 latency"
+  type      = "static"
+  nrql {
+    query = "SELECT percentile(duration, 95) FROM Transaction WHERE appName = 'checkout'"
+  }
+  critical {
+    operator              = "above"
+    threshold             = 0.8
+    threshold_duration    = 300
+    threshold_occurrences = "ALL"
+  }
+  aggregation_window = 60
+  aggregation_method = "event_flow"
+  aggregation_delay  = 120
+}
+
+resource "newrelic_alert_muting_rule" "deploy_window" {
+  name      = "deploy window"
+  enabled   = true
+  policy_id = newrelic_alert_policy.checkout.id
+  schedule {
+    time_zone  = "Asia/Kolkata"
+    start_time = "2026-03-01T02:00:00"
+    end_time   = "2026-03-01T03:00:00"
+  }
+}
+
+resource "newrelic_synthetics_monitor" "checkout_api" {
+  name              = "checkout api smoke"
+  type              = "SIMPLE"
+  frequency         = 5
+  status            = "ENABLED"
+  locations_public  = ["AP_SOUTH_1", "US_EAST_1"]
+  uri               = "https://api.example.com/health"
+  validation_string = "ok"
+}
+
+# then, from the pipeline:
+# terraform import newrelic_alert_policy.checkout 1234567:987654
+# terraform plan -out tfplan && terraform apply tfplan
+'''
