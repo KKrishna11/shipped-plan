@@ -19,53 +19,113 @@ PAGE = {
  'concepts': [
   {'name': 'Detection as a regression problem',
    'body': 'Take an image, resize it to a fixed square, run it through a convolutional backbone, and produce a tensor of numbers. For the original YOLO that tensor was 7 by 7 cells, each with 2 boxes of 5 numbers (x, y, w, h, confidence) plus 20 class probabilities. Nothing about that output is special: the network is trained to make those numbers match the labels, and the loss is a sum of squared errors. The mental model to keep is that the grid is a spatial budget. A 7 by 7 grid can only represent 49 object centres, and two objects whose centres fall in the same cell fight for the same prediction. That is why small objects and crowded scenes were the original model weakness, and why later versions increased the stride structure so several grid resolutions exist at once.',
-   'code': '''# what the network actually emits, at the tensor level
-# batch x (S*S) cells x (B boxes * 5 + C classes)
-S, B, C = 7, 2, 20
-out = model(image)                       # shape (1, S*S*(B*5+C)) after flatten
-out = out.view(1, S, S, B * 5 + C)
+   'code': '''import numpy as np
 
-# a cell with an object centre in it is responsible for that object
-cell_y, cell_x = int(gy * S), int(gx * S)
-print(out[0, cell_y, cell_x])            # x, y, w, h, conf for each box, then classes''',
+# what the network emits, at the tensor level: S*S cells, B boxes of 5, C classes
+S, B, C = 7, 2, 20
+out = np.zeros((1, S, S, B * 5 + C))          # stand-in for the model's output
+
+
+def responsible_cell(gt_cx, gt_cy, grid=S):
+    """The cell that owns an object: the one its centre falls inside."""
+    return int(gt_cy * grid), int(gt_cx * grid)
+
+
+gy, gx = responsible_cell(gt_cx=0.51, gt_cy=0.33)
+print(out[0, gy, gx])       # x, y, w, h, conf for box 0, box 1, then the class scores''',
    'lang': 'py'},
   {'name': 'Anchors, priors and anchor-free heads',
    'body': 'An anchor is a reference box of a known shape. Instead of predicting a box from nothing, the model predicts an offset from an anchor, which is easier to learn because most objects are roughly similar in size. YOLOv2 introduced k-means clustering over the training boxes to pick those shapes, and for years the anchor set was a per-dataset hyperparameter. Anchors bring two costs: you must tune them for your data, and every anchor that does not match an object is a negative example, which is why early anchor-based YOLO needed careful balancing. Anchor-free heads (YOLOX, and the Ultralytics heads since v8) drop the anchor set and predict distances from a point to the four box edges, with a centre prior that says which points are worth predicting at all. Fewer hyperparameters, simpler assignment, and usually better small-object behaviour.',
-   'code': '''# anchor-based: predict an offset from a reference box
-cx = (sigmoid(tx) + grid_x) * stride
-w  = anchor_w * exp(tw)
+   'code': '''import math
 
-# anchor-free: predict four distances from a point, scaled by the stride
-l, t, r, b = head[..., :4]
-x1 = (grid_x - l) * stride;  y1 = (grid_y - t) * stride
-x2 = (grid_x + r) * stride;  y2 = (grid_y + b) * stride''',
+
+def sigmoid(x):
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+# anchor-based: the head predicts an offset from a reference box
+def decode_anchor(tx, ty, tw, th, grid_x, grid_y, stride, anchor_w, anchor_h):
+    cx = (sigmoid(tx) + grid_x) * stride
+    cy = (sigmoid(ty) + grid_y) * stride
+    w = anchor_w * math.exp(tw)
+    h = anchor_h * math.exp(th)
+    return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+
+
+# anchor-free: the head predicts four distances from a point, scaled by the stride
+def decode_distances(l, t, r, b, grid_x, grid_y, stride):
+    return ((grid_x - l) * stride, (grid_y - t) * stride,
+            (grid_x + r) * stride, (grid_y + b) * stride)
+
+
+print(decode_anchor(0.0, 0.0, 0.0, 0.0, 4, 4, 8, 32, 48))
+print(decode_distances(0.5, 0.5, 0.5, 0.5, 4, 4, 8))''',
    'lang': 'py'},
   {'name': 'The loss: box, objectness and class',
    'body': 'Training a detector means training three things at once, and the loss is where the balance between them is set. The box loss measures how wrong the coordinates are; the original used plain squared error, modern versions use IoU-based losses (CIoU, DFL) because squared error punishes a small box and a large box equally for the same pixel error. The objectness loss teaches the model to say whether a box contains anything, and it is computed over every prediction, so the negatives outnumber the positives by orders of magnitude, which is why focal loss or a careful positive-negative weighting exists. The class loss is ordinary cross entropy over the labels, applied only where there is an object. The subtle part is assignment: which prediction is held responsible for which ground-truth box. Getting assignment wrong is the most common reason a model trains to a plateau that no learning-rate change will fix.',
-   'code': '''# the shape of a modern loss, simplified
-loss = (w_box * ciou_loss(pred_boxes[pos], gt_boxes)
-        + w_obj * bce_loss(pred_obj, target_obj)      # focal or weighted for negatives
-        + w_cls * bce_loss(pred_cls[pos], gt_cls))
+   'code': '''import numpy as np
 
-# assignment decides which predictions are "pos" at all:
-#   older: the anchor with the highest IoU above a threshold
-#   newer: a cost matrix over all predictions, pick the best k per object
-targets = assigner(preds, gts, topk=10)''',
+
+def iou(pred, gt):
+    ix1, iy1 = max(pred[0], gt[0]), max(pred[1], gt[1])
+    ix2, iy2 = min(pred[2], gt[2]), min(pred[3], gt[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    area_p = max(0.0, pred[2] - pred[0]) * max(0.0, pred[3] - pred[1])
+    area_g = max(0.0, gt[2] - gt[0]) * max(0.0, gt[3] - gt[1])
+    union = area_p + area_g - inter
+    return inter / union if union else 0.0
+
+
+def bce(p, target, eps=1e-6):
+    p = min(max(p, eps), 1 - eps)
+    return -(target * np.log(p) + (1 - target) * np.log(1 - p))
+
+
+def detection_loss(pred_box, gt_box, pred_obj, target_obj, pred_cls, gt_cls,
+                   weights=(7.5, 0.5, 0.5)):
+    # box, objectness and class, summed with the weights that balance them;
+    # the objectness term is what focal loss replaces for the background anchors
+    return (weights[0] * (1.0 - iou(pred_box, gt_box))
+            + weights[1] * bce(pred_obj, target_obj)
+            + weights[2] * bce(pred_cls, gt_cls))
+
+
+print(round(detection_loss((10, 10, 50, 60), (12, 11, 52, 58), 0.9, 1.0, 0.8, 1.0), 3))''',
    'lang': 'py'},
   {'name': 'Decoding and non-maximum suppression',
    'body': 'The raw output is a dense set of candidate boxes with scores, and several of them describe the same object. Decoding turns tensor coordinates into pixel boxes, drops everything under a confidence threshold, and then non-maximum suppression removes duplicates: sort by score, take the best box, delete every remaining box that overlaps it above an IoU threshold, repeat. Two numbers control this stage and both are product decisions. The confidence threshold decides what counts as a detection at all, and it should be chosen per class from a precision-recall curve, not left at 0.25 because that is the default. The NMS IoU threshold decides how much overlap is allowed, and it must be high for crowded scenes (people in a crowd, parcels touching) and lower for well-separated objects.',
-   'code': '''def nms(boxes, scores, iou_thr=0.45, score_thr=0.25):
+   'code': '''import numpy as np
+
+
+def box_iou(a, b):
+    """IoU between one box and an array of boxes, all as x1, y1, x2, y2."""
+    ix1 = np.maximum(a[0], b[:, 0])
+    iy1 = np.maximum(a[1], b[:, 1])
+    ix2 = np.minimum(a[2], b[:, 2])
+    iy2 = np.minimum(a[3], b[:, 3])
+    inter = np.clip(ix2 - ix1, 0, None) * np.clip(iy2 - iy1, 0, None)
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return inter / (area_a + area_b - inter)
+
+
+def nms(boxes, scores, iou_thr=0.45, score_thr=0.25):
+    boxes = np.asarray(boxes, dtype=float)
+    scores = np.asarray(scores, dtype=float)
+    idx = np.argsort(-scores)
+    idx = idx[scores[idx] >= score_thr]        # the cheap filter runs first
     keep = []
-    idx = scores.argsort(descending=True)
-    idx = idx[scores[idx] >= score_thr]
-    while idx.numel():
+    while idx.size:
         best = idx[0]
         keep.append(int(best))
-        if idx.numel() == 1:
+        if idx.size == 1:
             break
-        ious = box_iou(boxes[best].unsqueeze(0), boxes[idx[1:]])[0]
-        idx = idx[1:][ious <= iou_thr]          # drop anything overlapping the winner
-    return keep''',
+        ious = box_iou(boxes[best], boxes[idx[1:]])
+        idx = idx[1:][ious <= iou_thr]         # drop anything overlapping the winner
+    return keep
+
+
+print(nms([[0, 0, 10, 10], [1, 1, 11, 11], [50, 50, 60, 60]], [0.9, 0.8, 0.7]))''',
    'lang': 'py'},
   {'name': 'Training on your own data',
    'body': 'A custom detector is mostly a data problem wearing a modelling costume. The pipeline is: label boxes in the same format the trainer expects (normalised centre x, centre y, width, height, class index, or xyxy in pixels, and you will get this wrong once), split by scene rather than by frame so near-duplicate frames from the same video do not land in both train and validation, then train from pretrained weights with augmentation that matches your camera. Mosaic, which tiles four images into one, is the augmentation that made small-object detection practical, because it manufactures crowded scenes and objects at unusual scales. Watch three curves: total loss, validation mAP, and the per-class numbers. If training loss falls and validation mAP plateaus, you need more varied data, not more epochs.',
@@ -91,16 +151,36 @@ for i, name in m.names.items():
    'lang': 'py'},
   {'name': 'Speed: backbone, resolution, export, quantization',
    'body': 'Inference time is set by four levers, in this order of impact: model size (n, s, m, l, x), input resolution, the runtime you export to, and the numeric precision. A nano model at 640 on an ONNX runtime is often several times faster than the same weights through a research framework, because the runtime fuses layers and uses the hardware properly. FP16 halves the memory traffic on GPUs and changes accuracy by almost nothing; INT8 can be two to four times faster but needs a calibration set that looks like your real images, and a badly calibrated INT8 model loses small-object recall in ways mAP on your validation set may not show. Measure end to end: preprocess, inference, postprocess. On many edge devices the letterbox resize and the NMS step cost more than the network.',
-   'code': '''# export once per target runtime, then measure each one
-yolo export model=best.pt format=onnx imgsz=640 opset=17
-yolo export model=best.pt format=engine half=True imgsz=640   # TensorRT FP16
-yolo export model=best.pt format=openvino int8=True data=parcels.yaml
+   'code': '''import time
+import numpy as np
 
-# measure the three stages, not just the network
-t0 = time.perf_counter(); x = letterbox(frame, 640)
-t1 = time.perf_counter(); out = sess.run(None, {inp: x})
-t2 = time.perf_counter(); boxes = nms(decode(out), 0.45)
-print((t1-t0)*1e3, (t2-t1)*1e3, (time.perf_counter()-t2)*1e3)''',
+# export once per target runtime, then measure each one:
+#   yolo export model=best.pt format=onnx imgsz=640 opset=17
+#   yolo export model=best.pt format=engine half=True imgsz=640
+#   yolo export model=best.pt format=openvino int8=True data=parcels.yaml
+
+
+def letterbox(image, size, color=114):
+    """Resize keeping the aspect ratio, then pad to a square."""
+    h, w = image.shape[:2]
+    scale = min(size / h, size / w)
+    new_h, new_w = int(round(h * scale)), int(round(w * scale))
+    out = np.full((size, size, 3), color, dtype=image.dtype)
+    out[:new_h, :new_w] = image[:new_h, :new_w]
+    return out
+
+
+frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+t0 = time.perf_counter()
+x = letterbox(frame, 640)
+t1 = time.perf_counter()
+raw = np.zeros((1, 25200, 6))          # stand-in for the runtime's output
+boxes = raw.reshape(-1, 6)             # x1, y1, x2, y2, conf, cls
+t2 = time.perf_counter()
+
+print("preprocess %.1f ms, infer %.1f ms, decode %.1f ms"
+      % ((t1 - t0) * 1e3, (t2 - t1) * 1e3, (time.perf_counter() - t2) * 1e3))''',
    'lang': 'bash'},
   {'name': 'Deploying to the edge',
    'body': 'A detector in production is a pipeline with a latency budget and a drift problem. The budget: at 25 frames a second you have 40 ms per frame, and if preprocessing and postprocessing take 15 of those, the model has 25. The drift problem: the model was trained on last summer camera angles and the warehouse was rearranged in October, so boxes shift, confidence drops, and the system keeps returning answers that are plausible and wrong. The countermeasures are unglamorous. Log a sample of frames with their detections and scores. Track the distribution of confidence and the count of detections per frame; a sudden drop is a camera move or a lighting change. Keep a relabelling loop where the frames with the lowest confidence become the next training batch. And version the model together with the thresholds, because a new model with old thresholds is a new system.',
@@ -117,6 +197,114 @@ def observe(result):
    'lang': 'py'},
  ],
 }
+
+PAGE['concepts'] += [
+  {"name": "Class imbalance and background frames",
+   "body": r"""A detector trains on every anchor in every image, and almost all of them are background, so the loss is dominated by the easy negatives and the rare class never learns. Three levers, in order of effect: the loss itself, since focal loss down-weights the easy examples and is why modern detectors converge at all; the sampling, since oversampling the rare class by image is more honest than duplicating boxes; and the data, since ten thousand frames of the common class and two hundred of the rare one is a labelling decision, not a modelling one. Background frames are the other half. Images with no objects at all teach the model that a textured wall, a reflective floor or a logo is not the thing it is looking for, and a small share of them cuts false positives in exactly those scenes.""",
+   "code": r'''import numpy as np
+
+# the label table: one row per object, class index first
+labels = np.array(
+    [[0, 0.5, 0.5, 0.1, 0.1]] * 900 + [[1, 0.3, 0.3, 0.2, 0.2]] * 60 + [[2, 0.7, 0.7, 0.1, 0.1]] * 40
+)
+
+classes, counts = np.unique(labels[:, 0].astype(int), return_counts=True)
+print("boxes per class:", dict(zip(classes.tolist(), counts.tolist())))
+
+# oversample the rare class by image, not by duplicating boxes
+weights = {int(c): round(float((counts.max() / n) ** 0.5), 2) for c, n in zip(classes, counts)}
+print("sampling weight per class:", weights)
+
+# and reserve a share of the batch for frames with no labels at all
+background_share = 0.10
+print(f"{int(background_share * 100)} of every 100 training images carry no objects")''',
+   "lang": "python"},
+  {"name": "Post-processing: the part that eats the frame budget",
+   "body": r"""On a small model the network is no longer the expensive part; the decode and the suppression are. The cost is quadratic in the number of candidates, and the number of candidates is a product of the grid size, the boxes per cell and the confidence threshold, so a lower threshold on a large input multiplies the work before NMS starts. The levers are ordered: raise the confidence threshold, because dropping a candidate is free and comparing two is not; keep the IoU matrix vectorised, because a Python loop over pairs is the difference between two milliseconds and forty; run the suppression per class when classes are many, since class-aware NMS avoids comparing a person against a pallet; and if the platform supports it, batch the frames so the GPU stays busy between them.""",
+   "code": r'''import time
+import numpy as np
+
+
+def box_iou_matrix(a, b):
+    """All pairs at once: the vectorised form is what makes NMS affordable."""
+    ix1 = np.maximum(a[:, None, 0], b[None, :, 0])
+    iy1 = np.maximum(a[:, None, 1], b[None, :, 1])
+    ix2 = np.minimum(a[:, None, 2], b[None, :, 2])
+    iy2 = np.minimum(a[:, None, 3], b[None, :, 3])
+    inter = np.clip(ix2 - ix1, 0, None) * np.clip(iy2 - iy1, 0, None)
+    area_a = (a[:, 2] - a[:, 0]) * (a[:, 3] - a[:, 1])
+    area_b = (b[:, 2] - b[:, 0]) * (b[:, 3] - b[:, 1])
+    return inter / (area_a[:, None] + area_b[None, :] - inter)
+
+
+rng = np.random.default_rng(3)
+boxes = rng.uniform(0, 640, size=(3000, 4))
+boxes[:, 2:] = boxes[:, :2] + rng.uniform(10, 120, size=(3000, 2))
+scores = rng.random(3000)
+
+# the threshold is the cheap filter: count the survivors before you suppress
+for thr in (0.25, 0.40, 0.60):
+    print(f"candidates above {thr}: {int((scores >= thr).sum())}")
+
+start = time.perf_counter()
+iou = box_iou_matrix(boxes[:500], boxes[:500])
+print("500x500 IoU matrix in %.1f ms (%d pairs)" % ((time.perf_counter() - start) * 1e3, iou.size))''',
+   "lang": "python"},
+  {"name": "Tracking: from boxes to identities",
+   "body": r"""A detector answers what is in this frame, not which object it is. The moment the product needs a count, a dwell time, a line crossing or an alert on one vehicle, you need identity across frames, and that is a tracker. The common shape is association by overlap plus motion: predict where each known track will be, match it to the detections by IoU, and keep a track alive for a few missed frames before it is dropped, so a single-frame miss does not create a new identity. The metrics that matter are ID switches and fragmentation rather than mAP, because a count is wrong the moment an identity changes. When overlap alone is not enough, appearance embeddings and a Kalman filter carry the association, which is what ByteTrack and DeepSORT add.""",
+   "code": r'''import numpy as np
+
+
+def iou(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union else 0.0
+
+
+class GreedyTracker:
+    """Overlap association with a short memory: enough to count objects crossing a line."""
+
+    def __init__(self, iou_thr=0.3, max_missed=5):
+        self.tracks = {}
+        self.missed = {}
+        self.next_id = 1
+        self.iou_thr = iou_thr
+        self.max_missed = max_missed
+
+    def update(self, boxes):
+        assigned = {}
+        for box in boxes:
+            best, best_iou = None, self.iou_thr
+            for tid, last in self.tracks.items():
+                if tid in assigned:
+                    continue
+                score = iou(box, last)
+                if score >= best_iou:
+                    best, best_iou = tid, score
+            if best is None:
+                best = self.next_id
+                self.next_id += 1
+            assigned[best] = box
+            self.tracks[best] = box
+            self.missed[best] = 0
+
+        for tid in list(self.tracks):
+            if tid not in assigned:
+                self.missed[tid] = self.missed.get(tid, 0) + 1
+                if self.missed[tid] > self.max_missed:
+                    del self.tracks[tid]
+                    del self.missed[tid]
+        return assigned
+
+
+tracker = GreedyTracker()
+print(tracker.update([[0, 0, 50, 50]]))       # one track, id 1
+print(tracker.update([[2, 2, 52, 52]]))       # still id 1: the overlap is above the threshold
+print(tracker.update([[400, 400, 460, 460]])) # a new id, because nothing overlaps''',
+   "lang": "python"},
+]
 
 PAGE['worked'] = [
  {'title': 'Train a parcel detector on 2,000 labelled frames and reach mAP50 0.85',
@@ -277,9 +465,22 @@ PAGE['interview'] = [
   'a': 'When objects need precise masks rather than boxes, where a segmentation model is the right tool. When the scene has dozens of heavily overlapping objects of the same class, where a set-prediction model like DETR removes the NMS problem entirely. When you need to reason about relationships between objects, which is a scene-graph problem rather than a detection one. And when a fixed camera and a simple background make classical vision cheaper and more explainable than a neural network.'},
 ]
 
-INTERVIEW_KINDS = [
- "fundamentals", "fundamentals", "practical", "fundamentals", "practical",
- "debugging", "debugging", "debugging", "system design", "system design"]
+INTERVIEW_KINDS = ['fundamentals', 'fundamentals', 'practical', 'fundamentals', 'practical', 'debugging', 'debugging', 'debugging', 'system design', 'system design', 'practical', 'practical', 'debugging', 'practical', 'system design', 'practical']
+
+PAGE['interview'] += [
+  {"q": "Half your training images are the common class and forty are the rare one. What do you do?",
+   "a": r"""Three things in order. Use a loss that survives the imbalance, focal loss on the objectness term, because the easy background anchors otherwise dominate the gradient. Oversample the rare class by image, so the batch sees it more often without duplicating boxes. And fix the data if the class is genuinely rare in the world, because ten thousand frames of one class and forty of another is a labelling decision. Then read per-class AP rather than mAP, which hides the rare class behind the common one."""},
+  {"q": "Why would you train on images with no objects in them?",
+   "a": r"""Because they teach the model what the thing is not. Textured walls, reflective floors, logos on boxes and moving shadows are the source of most false positives, and a frame with no labels says plainly that nothing here should fire. A small share of the batch, around a tenth, cuts those false positives in the scenes you actually deploy into, and it is cheaper than collecting more positives."""},
+  {"q": "Your model is fast on the benchmark but the pipeline misses the frame budget. Where do you look?",
+   "a": r"""The three stages after the network: preprocessing, decode and suppression. Preprocessing a 1920 wide frame down to 640 costs real milliseconds if it is not the runtime's own. Decode and NMS grow with the number of candidates, so a low confidence threshold on a large input multiplies the work before suppression starts. I time each stage separately before changing anything, because the usual culprit is the post-processing, not the model."""},
+  {"q": "Why does class-aware NMS cost more, and when is it worth it?",
+   "a": r"""Class-aware NMS compares candidates within each class instead of across all of them, so it runs more passes over the same boxes, and the cost grows with the number of classes. It is worth it when classes genuinely overlap in space, because a person standing on a pallet should keep both boxes rather than losing the lower-scoring one. With a few classes, class-agnostic NMS is fine; with a hundred, measure before switching."""},
+  {"q": "How would you count vehicles crossing a line from a camera feed?",
+   "a": r"""Detection plus identity: a tracker associates boxes across frames by overlap and motion, keeps a track alive through a missed frame or two, and the count increments when a track's centre crosses the line in the direction that counts. The metric is ID switches, not mAP, because one identity change is one wrong count. That is why the tracker needs a short memory and, on crowded scenes, appearance embeddings on top of the overlap."""},
+  {"q": "Does int8 quantisation hurt small objects more than large ones?",
+   "a": r"""Usually yes, because a small object is a handful of pixels and the quantisation error is a larger share of the signal that describes it. So the check is per size bucket, not one aggregate mAP: measure recall for small objects before and after, and if it drops, keep the box head in higher precision or use a calibration set that contains the small-object scenes you care about."""},
+]
 
 PAGE['practice'] = [
  {'task': 'Train a one-class detector from 200 phone photos of an object in your room, and report an honest mAP with the split by scene.',
