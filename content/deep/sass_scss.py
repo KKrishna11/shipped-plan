@@ -547,46 +547,21 @@ INTERVIEW_KINDS = [
  "practical", "debugging", "system design", "practical", "debugging",
 ]
 
-DIAGRAMS = {"concept": {
- "Partials, modules and @use": {
-  "svg": chain([
-   {"t": "_tokens.scss", "s": "declares defaults with !default, so a project can configure them", "f": "fails here: a value without !default cannot be overridden without editing the file"},
-   {"t": "_index.scss", "s": "forwards the public modules as one entry point", "f": "fails here: a private module forwarded by accident becomes part of the API"},
-   {"t": "app.scss with @use", "s": "loads each module once, with a namespace and a configuration", "f": "fails here: configuring a module after it loaded throws already loaded"},
-   {"t": "Module graph", "s": "resolves each file exactly once, regardless of how many import it", "f": "fails here: a circular reference between two modules is a compile error"},
-   {"t": "Compiled CSS", "s": "contains each rule once, in cascade order", "f": "fails here: order changed by the graph, so an override that relied on import order stops working"},
-   {"t": "The consumer", "s": "configures once and uses namespaced members", "f": "fails here: reading a variable globally after the move gives Undefined variable"},
-  ]),
-  "caption": "How a stylesheet becomes a module graph, and where the configuration has to happen.",
-  "steps": steps(
-   ("_tokens.scss", "declares the design values, with !default so they can be configured", "variables and maps in a namespace", "a token without !default silently wins over the project's configuration, and the only fix is editing a vendored file"),
-   ("_index.scss", "forwards the modules that are meant to be public", "one entry point a consumer can @use", "forgetting to forward a module makes it unreachable, and forwarding everything makes private helpers part of the API you have to support"),
-   ("app.scss", "loads the modules it needs with a namespace and optional configuration", "the resolved module graph", "the with() clause only works on the first load, so configuring after any other file used the module throws a compile error"),
-   ("Module graph", "evaluates each file once and detects cycles", "one instance of each module's CSS", "with @import the same file evaluated repeatedly and duplicated its rules; with @use a cycle is an error rather than an infinite loop"),
-   ("Compiled CSS", "holds each rule once, in the order the graph resolves", "a single stylesheet for the browser", "moving from @import to @use can reorder output, which surfaces an override that was only working because of import order"),
-   ("Consumer", "configures the theme at one entry file and reads namespaced members", "the final CSS for that product", "code that read a global variable keeps compiling under @import and breaks under @use, which is why the migration is done in steps with a diff"),
-  ),
+DIAGRAMS = {
+ "concept": {
+  'Partials, modules and @use': {
+   "svg": chain([{'t': '_tokens.scss', 's': 'declares defaults with !default, so a project can configure them', 'f': 'fails here: a value without !default cannot be overridden without editing the file'}, {'t': '_index.scss', 's': 'forwards the public modules as one entry point', 'f': 'fails here: a private module forwarded by accident becomes part of the API'}, {'t': 'app.scss with @use', 's': 'loads each module once, with a namespace and a configuration', 'f': 'fails here: configuring a module after it loaded throws already loaded'}, {'t': 'Module graph', 's': 'resolves each file exactly once, regardless of how many import it', 'f': 'fails here: a circular reference between two modules is a compile error'}, {'t': 'Compiled CSS', 's': 'contains each rule once, in cascade order', 'f': 'fails here: order changed by the graph, so an override that relied on import order stops working'}, {'t': 'The consumer', 's': 'configures once and uses namespaced members', 'f': 'fails here: reading a variable globally after the move gives Undefined variable'}]),
+   "caption": 'How a stylesheet becomes a module graph, and where the configuration has to happen.',
+   "steps": steps(('_tokens.scss', 'declares the design values, with !default so they can be configured', 'variables and maps in a namespace', "a token without !default silently wins over the project's configuration, and the only fix is editing a vendored file"), ('_index.scss', 'forwards the modules that are meant to be public', 'one entry point a consumer can @use', 'forgetting to forward a module makes it unreachable, and forwarding everything makes private helpers part of the API you have to support'), ('app.scss', 'loads the modules it needs with a namespace and optional configuration', 'the resolved module graph', 'the with() clause only works on the first load, so configuring after any other file used the module throws a compile error'), ('Module graph', 'evaluates each file once and detects cycles', "one instance of each module's CSS", 'with @import the same file evaluated repeatedly and duplicated its rules; with @use a cycle is an error rather than an infinite loop'), ('Compiled CSS', 'holds each rule once, in the order the graph resolves', 'a single stylesheet for the browser', 'moving from @import to @use can reorder output, which surfaces an override that was only working because of import order'), ('Consumer', 'configures the theme at one entry file and reads namespaced members', 'the final CSS for that product', 'code that read a global variable keeps compiling under @import and breaks under @use, which is why the migration is done in steps with a diff')),
+  },
+  'The build: watch, compile, and where the CSS goes': {
+   "svg": chain([{'t': 'scss/app.scss', 's': 'the entry file, importing only what the page needs', 'f': 'fails here: an entry per page that drifts, so two pages share different resets'}, {'t': 'Dart Sass', 's': 'compiles with a load path so @use can find node_modules', 'f': "fails here: no load path gives Can't find stylesheet to import"}, {'t': 'app.css', 's': 'one file, compressed in production, with maps in development', 'f': 'fails here: source maps shipped to production expose your source layout'}, {'t': 'PostCSS', 's': 'adds prefixes for the browsers you actually support', 'f': 'fails here: running it before purge can leave rules the purge then removes'}, {'t': 'Purge', 's': 'removes selectors that no template uses', 'f': 'fails here: a class built in JavaScript is invisible to it and disappears in production'}, {'t': 'Browser', 's': 'receives a smaller file, gzipped by the CDN', 'f': 'fails here: the budget was measured on disk, not over the wire'}]),
+   "caption": 'The path from source to the browser, and the six places a build goes wrong quietly.',
+   "steps": steps(('scss/app.scss', 'names the partials this site needs, and nothing else', 'an import graph for the compiler', 'an entry per page looks tidy and produces two stylesheets that disagree about the reset, so a component looks different on each page'), ('Dart Sass', 'resolves modules, applies functions and mixins, and writes CSS', 'a CSS file and a source map', 'a missing load path is the most common first failure on a new machine, and the error names the file but not the missing flag'), ('app.css', 'is the artifact, and in production it should be compressed and without a source map', 'a file for the next tool', 'shipping the map exposes your source structure to anyone who opens devtools, which is a small information leak and a large surprise'), ('PostCSS', 'runs autoprefixer and any other transformation you configured', 'the same CSS with vendor prefixes', 'running purge before this step can remove a rule the prefixer was about to duplicate, and the result differs between machines that ran them in different orders'), ('Purge', 'drops selectors that no template, script or safelist mentions', 'a smaller stylesheet', 'a class assembled by string concatenation is invisible here, so it works in development and disappears in the production build'), ('Browser', 'downloads the gzipped file from the CDN and parses it', 'rendered styles', 'the number that matters is the gzipped transfer size, not the file on disk, and a budget measured the wrong way never fails when it should')),
+  },
  },
- "The build: watch, compile, and where the CSS goes": {
-  "svg": chain([
-   {"t": "scss/app.scss", "s": "the entry file, importing only what the page needs", "f": "fails here: an entry per page that drifts, so two pages share different resets"},
-   {"t": "Dart Sass", "s": "compiles with a load path so @use can find node_modules", "f": "fails here: no load path gives Can't find stylesheet to import"},
-   {"t": "app.css", "s": "one file, compressed in production, with maps in development", "f": "fails here: source maps shipped to production expose your source layout"},
-   {"t": "PostCSS", "s": "adds prefixes for the browsers you actually support", "f": "fails here: running it before purge can leave rules the purge then removes"},
-   {"t": "Purge", "s": "removes selectors that no template uses", "f": "fails here: a class built in JavaScript is invisible to it and disappears in production"},
-   {"t": "Browser", "s": "receives a smaller file, gzipped by the CDN", "f": "fails here: the budget was measured on disk, not over the wire"},
-  ]),
-  "caption": "The path from source to the browser, and the six places a build goes wrong quietly.",
-  "steps": steps(
-   ("scss/app.scss", "names the partials this site needs, and nothing else", "an import graph for the compiler", "an entry per page looks tidy and produces two stylesheets that disagree about the reset, so a component looks different on each page"),
-   ("Dart Sass", "resolves modules, applies functions and mixins, and writes CSS", "a CSS file and a source map", "a missing load path is the most common first failure on a new machine, and the error names the file but not the missing flag"),
-   ("app.css", "is the artifact, and in production it should be compressed and without a source map", "a file for the next tool", "shipping the map exposes your source structure to anyone who opens devtools, which is a small information leak and a large surprise"),
-   ("PostCSS", "runs autoprefixer and any other transformation you configured", "the same CSS with vendor prefixes", "running purge before this step can remove a rule the prefixer was about to duplicate, and the result differs between machines that ran them in different orders"),
-   ("Purge", "drops selectors that no template, script or safelist mentions", "a smaller stylesheet", "a class assembled by string concatenation is invisible here, so it works in development and disappears in the production build"),
-   ("Browser", "downloads the gzipped file from the CDN and parses it", "rendered styles", "the number that matters is the gzipped transfer size, not the file on disk, and a budget measured the wrong way never fails when it should"),
-  ),
- },
-}}
+ "company": {},
+}
 
 VIDEOS = {
  "Sass is two syntaxes and one compiler": {
