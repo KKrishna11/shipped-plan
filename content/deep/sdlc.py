@@ -711,3 +711,182 @@ VIDEOS = {
     'why': 'A long Jenkins pipeline tutorial with a broad CI/CD demonstration. The tool details may age; follow the workflow idea and verify current commands for your chosen platform.',
   },
 }
+
+PAGE["concepts"].extend([
+ {"name": "Documentation as a lifecycle artefact",
+  "body": "Documentation fails in two directions: it is missing when someone needs it, or it exists and is wrong. The lifecycle answer is to keep a small number of documents, each with an owner and a place in the process, and to delete the rest. Four earn their keep. A README that says what the service does, how to run it locally, and who owns it. Architecture decision records, one file per decision, immutable, saying what was decided, what else was considered and why, so the next person does not relitigate a choice whose context is gone. A runbook for the operations that are not obvious, written from the last incident rather than from imagination. And reference documentation generated from the code or the schema, because anything generated cannot drift. The documents that rot are the ones nobody opens: a wiki page describing a design that changed two years ago is worse than nothing, because it is believed. Put the documents next to the code, review them in the same pull request that changes the behaviour, and give each one a date and an owner so a stale page is visible as stale.",
+  "code": r"""# docs/adr/0007-session-store.md
+# 7. Sessions live in Redis, not in a signed cookie
+
+Date: 2026-11-18
+Status: accepted
+Owners: platform
+
+## Context
+We need sign out everywhere, a device list, and instant revocation on a
+password change. A signed cookie cannot be revoked before it expires.
+
+## Decision
+Session records live in Redis with a 12 hour TTL. The cookie carries an
+opaque identifier only.
+
+## Alternatives
+- Signed cookie with a version claim: no revocation without a deny list,
+  which is the lookup we were trying to avoid.
+- Database table: correct, but adds a query per request on the primary.
+
+## Consequences
+Redis becomes a dependency on the login path; it must be highly available.
+Losing it signs everyone out, which we accept.
+
+# and the check that keeps the habit: a pull request that changes an
+# interface fails if no ADR was added or amended
+# git diff --name-only origin/main HEAD | grep -q '^docs/adr/' || exit 1""",
+  "lang": "bash"},
+ {"name": "Estimation and planning",
+  "body": "An estimate is a forecast with a range, and the useful question is never how long will this take but what has similar work actually taken. Three practices move an estimate from a guess to a forecast. Decompose until each piece is something the team has done before, because a task with no precedent has no basis for a number. Use a reference class: pull the last twenty comparable items from the tracker and look at the distribution of their cycle time, which gives a range grounded in your own history rather than in optimism. And communicate the range, not the midpoint, because the midpoint is the number that gets remembered and the tail is the number that ruins the plan. The planning fallacy is systematic, not personal: people underestimate their own work even when they know similar work ran late, so the correction has to be structural, such as a buffer sized from the historical overrun rather than added by feel. Story points are a relative sizing device, useful for forecasting velocity and useless as a promise of days; if a stakeholder needs a date, give them a range from the reference class and say what would change it.",
+  "code": r"""import statistics
+
+# the last twenty comparable items, in working days, from your own tracker
+cycle_days = [3, 5, 4, 12, 6, 4, 9, 5, 4, 7, 3, 21, 5, 6, 4, 8, 5, 4, 6, 11]
+
+n = len(cycle_days)
+ordered = sorted(cycle_days)
+def pct(p):
+    return ordered[min(n - 1, int(round(p * n)) - 1)]
+
+print("median", statistics.median(cycle_days))     # 5.0
+print("p50", pct(0.50), "p80", pct(0.80), "p95", pct(0.95))   # 5 8 12
+print("mean", round(statistics.mean(cycle_days), 1))          # 6.6
+
+# the estimate you give: a range, with the assumption attached
+print("likely 4-9 days, worst case 21 if it touches billing")
+# and the buffer comes from the data: p80 / median = 1.8, not a round 1.25""",
+  "lang": "python"},
+ {"name": "DORA metrics: four numbers, defined once",
+  "body": "The four delivery metrics that have survived scrutiny are deployment frequency, lead time for changes, change failure rate, and time to restore service. They are useful because they are cheap to compute from systems you already have and hard to fake without changing the system. Deployment frequency counts releases to production, not merges. Lead time is the time from commit to running in production, measured per change, and the p50 and p75 are more informative than the mean. Change failure rate is the share of deployments that require a hotfix, a rollback or an incident, and the definition has to be written down or it will drift. Time to restore is from the start of the incident to service restored. Two rules keep them honest. Measure per service rather than per team, so a number can be acted on. And never compare teams: the metrics are for finding a bottleneck in a flow, and the moment they are used for performance review the definitions bend and the data becomes fiction.",
+  "code": r"""from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+@dataclass
+class Deploy:
+    commit_at: datetime
+    deploy_at: datetime
+    failed: bool
+
+def dora(deploys, incidents, window_days=30):
+    span = window_days
+    freq = len(deploys) / span
+    lead = sorted((d.deploy_at - d.commit_at).total_seconds() / 3600 for d in deploys)
+    p75 = lead[int(0.75 * (len(lead) - 1))]
+    cfr = 100 * sum(d.failed for d in deploys) / len(deploys)
+    restore = sorted(incidents)                  # hours to restore, per incident
+    return {"deploys_per_day": round(freq, 1), "lead_time_p75_h": round(p75, 1),
+            "change_failure_pct": round(cfr, 1), "restore_p50_h": restore[len(restore) // 2]}
+
+base = datetime(2026, 11, 1, 9, 0)
+deploys = [Deploy(base + timedelta(days=i), base + timedelta(days=i, hours=3 + i % 4), failed=(i % 9 == 0))
+           for i in range(30)]
+print(dora(deploys, incidents=[0.5, 1.2, 4.0, 0.8, 2.5]))
+# {'deploys_per_day': 1.0, 'lead_time_p75_h': 5.0, 'change_failure_pct': 13.3, 'restore_p50_h': 1.2}""",
+  "lang": "python"},
+ {"name": "Shift left: the same checks, earlier",
+  "body": "A defect found in production costs orders of magnitude more than the same defect found in review, and the difference is not the fix, it is everything around it: the incident, the diagnosis, the customer, the hotfix process, the postmortem. Shifting left means moving each check to the earliest point where it can run and still be accurate. Formatting in the editor, types and lint in a pre-commit hook, unit tests on save, integration tests on the pull request, security scanning on every push, a threat model at design time, and a smoke test in the deploy pipeline before traffic arrives. Two limits keep it honest. Some checks are only accurate in the real environment, such as a migration against production data volumes, so they belong late and must stay there. And every check you add has a cost in developer time, so a check that is slow, flaky or wrong will be skipped or disabled, which is worse than not having it. The measure is not how many checks exist but how many defects are caught before the stage that follows, and how long the whole pipeline takes.",
+  "code": r"""# the same three checks at three stages, cheapest first
+# 1. editor and pre-commit: formatting, lint, types (seconds)
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.6.9
+    hooks: [{id: ruff}, {id: ruff-format}]
+
+# 2. pull request: tests, dependency audit, secret scan (minutes)
+# .github/workflows/verify.yml
+#   - run: ruff check .
+#   - run: pytest -q --maxfail=1
+#   - run: npm audit --omit=dev
+#   - run: gitleaks detect --no-git
+
+# 3. deploy pipeline: migration against a production-sized copy, smoke test (tens of minutes)
+#   - run: ./scripts/migrate --dry-run --against staging-copy
+#   - run: ./scripts/smoke.sh https://staging.example.com
+
+# the rule: a check that is flaky gets fixed or deleted, never retried until green""",
+  "lang": "yaml"},
+ {"name": "Definition of done",
+  "body": "A definition of done is the answer to the question a reviewer should not have to ask. Without one, done means the code merges, and everything else, the tests, the docs, the monitoring, the rollout plan, the accessibility pass, the migration, is discovered later by someone who did not write it. A useful definition is short, specific to the team, and mostly checkable by a machine. Tests that cover the new behaviour and the failure path. A migration that runs forward and back. Logs and a metric that would show the feature failing. A rollout plan with a flag and an owner. Documentation where the next person will look. A security review if the change touches authentication, permissions or personal data. The point of writing it down is that it moves a negotiation from every pull request to once a quarter, and the point of automating the checkable parts is that a checklist in a document is ignored while a failing check is not.",
+  "code": r"""done_criteria = {
+    "tests": lambda pr: pr.tests_added or pr.tests_updated,
+    "migration_reversible": lambda pr: pr.has_migration is False or pr.down_migration,
+    "observable": lambda pr: pr.metric or pr.log_line,
+    "flag_and_owner": lambda pr: pr.flag_name and pr.owner,
+    "docs": lambda pr: pr.docs_updated or pr.docs_not_needed_reason,
+    "security_review": lambda pr: (not pr.touches_auth) or pr.security_approved,
+}
+
+def is_done(pr):
+    failed = [name for name, check in done_criteria.items() if not check(pr)]
+    return (not failed), failed
+
+class PR:
+    tests_added = True; tests_updated = False; has_migration = True; down_migration = True
+    metric = "export_failures_total"; log_line = None; flag_name = "export_v2"
+    owner = "platform"; docs_updated = True; docs_not_needed_reason = None
+    touches_auth = True; security_approved = False
+
+print(is_done(PR()))
+# (False, ['security_review']) -> the one thing that blocks the merge, named""",
+  "lang": "python"},
+ {"name": "Postmortems that change something",
+  "body": "A postmortem is worth writing only if it ends in changes that are made. The blameless rule is not politeness, it is method: if the document names a person as the cause, everyone else stops volunteering the details that explain the system, and the details are the point. A useful structure is short. What happened, in a timeline with timestamps from logs rather than memory. What the impact was, in user terms and numbers. What made it possible, as contributing factors rather than one root cause, because most incidents need several things to line up. What went well, which is how you learn what to keep. And action items, each with an owner, a date and a type: prevent, detect, mitigate or repair. The failure mode is a document with twelve action items, none owned, none tracked, and the same incident a year later. Track the action items in the same backlog as feature work, review the open ones in the operations meeting, and check after three months whether the detection actually got faster.",
+  "code": r"""# docs/postmortems/2026-11-14-export-outage.md
+# Export outage, 14 November 2026
+
+## Impact
+18% of exports failed for 47 minutes. 2,140 requests, no data loss.
+
+## Timeline (UTC)
+09:12 first failure in logs   09:19 alert fired   09:31 on call
+09:58 cause identified      10:06 rollback started   10:13 recovered
+
+## Contributing factors
+- the queue consumer had no timeout on the object store call
+- the alert threshold was 5% of requests over 10 minutes
+- the runbook did not mention the consumer
+
+## What went well
+The rollback flag worked and took four minutes.
+
+## Action items
+owner     due         type       action
+dbhatt    2026-11-21  prevent    timeout + retry with jitter on the store call
+rvenkat   2026-11-21  detect     alert on queue age, not only on error rate
+dbhatt    2026-11-28  mitigate   add the consumer to the runbook
+
+# reviewed in the operations meeting every Monday until all three are closed""",
+  "lang": "bash"},
+ {"name": "Cost of change and technical debt",
+  "body": "The cost of a change grows with how much of the system has to be understood to make it safely, and that grows with time unless someone spends effort holding it back. Technical debt is the usual name for the interest: a shortcut that made one change cheaper and every later change in that area more expensive. Two things follow. Debt is not a moral failing and not all of it should be repaid, because some of it is a deliberate loan against a deadline that mattered, and the decision to take it should be recorded so the next person knows it was a choice. And the interest is measurable, roughly: how long a change takes in that area, how often it breaks, how many files a small fix touches, how long a new engineer needs to make their first change there. That measurement is what turns a refactor request from a preference into a case. The practical rule is to spend a fixed share of capacity on the areas with the highest measured interest, chosen by evidence, rather than waiting for a rewrite that never gets funded.",
+  "code": r"""import subprocess, statistics
+
+# the interest, measured on the files that change most often
+# churn: how many commits touched each file in the last 90 days
+out = subprocess.run(["git", "log", "--since=90.days", "--name-only", "--pretty=format:"],
+                     capture_output=True, text=True, check=False).stdout   # run inside the repo
+churn = {}
+for line in out.splitlines():
+    if line.strip():
+        churn[line] = churn.get(line, 0) + 1
+
+hot = sorted(churn.items(), key=lambda kv: -kv[1])[:5]
+print(hot)
+
+# and the other half: how many files a typical change touches
+per_commit = [len(l.split()) for l in subprocess.run(
+    ["git", "log", "--since=90.days", "--pretty=format:%H", "--shortstat"],
+    capture_output=True, text=True, check=False).stdout.split("\n") if "changed" in l]
+print("median files per change", statistics.median(per_commit) if per_commit else 0)
+
+# high churn + many files per change = the area where a refactor pays for itself""",
+  "lang": "python"}
+])
