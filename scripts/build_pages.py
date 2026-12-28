@@ -176,6 +176,49 @@ def main():
     with open(os.path.join(ROOT, "data", "deep.js"), "w", encoding="utf-8") as f:
         f.write("window.DEEP = " + deep_blob + ";\n")
 
+    # a slim search index, fetched only when someone uses the search box, so the
+    # first paint never waits for it
+    srows = []
+
+    def part(x):
+        if isinstance(x, str):
+            return x
+        if isinstance(x, dict):
+            return x.get("step") or x.get("text") or x.get("title") or ""
+        return ""
+
+    def srow(slug, title, head, anchor_id, text):
+        t = " ".join(str(text or "").split())[:700]
+        if t:
+            srows.append({"s": slug, "t": title, "h": head, "a": anchor_id, "x": t.lower()})
+
+    for dslug, dpage in deep.items():
+        dtitle = dpage.get("title") or dslug
+        what = dpage.get("what") or {}
+        srow(dslug, dtitle, "the page", "what",
+             (dpage.get("standfirst") or "") + " " + (what.get("plain") or "") + " " + (what.get("picture") or ""))
+        for c in (dpage.get("concepts") or []):
+            cname = c.get("name") or ""
+            srow(dslug, dtitle, cname, "c-" + slug(cname), cname + ". " + (c.get("body") or ""))
+        for w in (dpage.get("worked") or []):
+            srow(dslug, dtitle, "Worked example: " + (w.get("title") or ""), "worked",
+                 (w.get("problem") or "") + " " + " ".join(part(st) for st in (w.get("steps") or [])))
+        for m in (dpage.get("mistakes") or []):
+            srow(dslug, dtitle, "Mistake: " + (m.get("title") or ""), "mistakes",
+                 (m.get("why") or "") + " " + (m.get("title") or ""))
+        for c in (dpage.get("company") or []):
+            srow(dslug, dtitle, "In a real product: " + (c.get("title") or ""), "company",
+                 (c.get("context") or "") + " " + " ".join(part(st) for st in (c.get("flow") or [])))
+        for q in (dpage.get("interview") or []):
+            srow(dslug, dtitle, "Interview: " + (q.get("q") or ""), "interview",
+                 (q.get("q") or "") + " " + (q.get("a") or ""))
+        for pr in (dpage.get("projects") or []):
+            srow(dslug, dtitle, "Project: " + (pr.get("title") or ""), "projects", (pr.get("brief") or ""))
+    search_blob = json.dumps(srows, ensure_ascii=False, separators=(",", ":"))
+    with open(os.path.join(ROOT, "data", "search.js"), "w", encoding="utf-8") as f:
+        f.write("window.SEARCH_INDEX = " + search_blob + ";\n")
+    print("search rows", len(srows))
+
     # cache-bust the shell assets with the commit that produced this deploy plus a
     # hash of the asset bytes: the commit gives every deploy its own URL, and the
     # hash covers a scheduled rebuild that changes the data with no new commit
@@ -188,7 +231,7 @@ def main():
         except Exception:
             sha = ""
     h = hashlib.sha1()
-    for asset in ("app.js", "app.css", "data/deep.js", "data/skills.js"):
+    for asset in ("app.js", "app.css", "data/deep.js", "data/skills.js", "data/search.js"):
         with open(os.path.join(ROOT, asset), "rb") as f:
             h.update(f.read())
     ver = (sha[:8] + "-" if sha else "") + h.hexdigest()[:8]
