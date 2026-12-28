@@ -45,21 +45,28 @@ az role assignment create --assignee-object-id "$principal" --assignee-principal
 az ad app credential list --id "$APP_ID" --query "[].{end:endDateTime, hint:hint}" -o table""",
  "lang": "bash"},
  {"name": "VMs, scale sets and availability zones",
- "body": """A virtual machine is what it sounds like, with two Azure-specific ideas attached. Availability sets spread VMs across fault domains and update domains inside one data centre, which protects against a rack or a planned host update. Availability zones are physically separate data centres in one region, which protects against a whole building. A virtual machine scale set is a group of identical VMs managed as one, with autoscale rules based on metrics or a schedule, and it is the correct way to run stateless workers. Spot instances are cheap and can be evicted with 30 seconds' notice, which makes them right for batch and wrong for anything with a request in flight.""",
- "code": r"""az vm list --query "[].{name:name, rg:resourceGroup, size:hardwareProfile.vmSize, zone:zones[0]}" -o table
-az vm create --name vm-worker-1 --resource-group rg-orders-prod \
- --image Ubuntu2204 --size Standard_D2s_v5 --zone 1 --public-ip-address "" \
- --assign-identity --admin-username azureuser --generate-ssh-keys
-
-# a scale set that survives a zone failure and scales on CPU
+ "body": """A virtual machine is a VM, but the three words around it decide whether it survives anything. An availability set spreads VMs across up to three fault domains (separate racks and power) and up to twenty update domains inside one data centre: it protects against a rack failing and against Microsoft patching a host, and it does nothing about the building. An availability zone is a physically separate data centre in the same region, and a zone-redundant deployment puts instances in at least two of them, which is what actually survives a data centre loss. A scale set is a group of identical VMs managed as one, and its orchestration mode matters: uniform sets are built from a model and are the right choice for stateless workers, while flexible sets behave like a group of independent VMs you can mix. The settings that decide whether it behaves are the upgrade policy (automatic reboots your instances on a model change, rolling does it in batches, manual does nothing until you say so), the scale-in policy (which instance is removed when it shrinks, and whether a long-running job can be protected), and spot eviction policy, because a spot instance can disappear with thirty seconds' notice.""",
+ "code": r"""# zone redundant, with a rolling upgrade and a scale-in rule that spares the oldest
 az vmss create --name vmss-workers --resource-group rg-orders-prod \
- --image Ubuntu2204 --vm-sku Standard_D2s_v5 --instance-count 2 \
- --zones 1 2 3 --upgrade-policy-mode automatic --load-balancer lb-orders
+ --image Ubuntu2204 --vm-sku Standard_D2s_v5 --instance-count 3 \
+ --zones 1 2 3 --upgrade-policy-mode rolling --load-balancer lb-orders \
+ --orchestration-mode Uniform
+
 az monitor autoscale create --resource-group rg-orders-prod --resource vmss-workers \
  --resource-type Microsoft.Compute/virtualMachineScaleSets \
- --name autoscale-workers --min-count 2 --max-count 10 --count 2
+ --name autoscale-workers --min-count 3 --max-count 12 --count 3
 az monitor autoscale rule create --resource-group rg-orders-prod --autoscale-name autoscale-workers \
- --condition "Percentage CPU > 70 avg 5m" --scale out 2""",
+ --condition "Percentage CPU > 70 avg 10m" --scale out 2 --cooldown 10
+az monitor autoscale rule create --resource-group rg-orders-prod --autoscale-name autoscale-workers \
+ --condition "Percentage CPU < 30 avg 20m" --scale in 1 --cooldown 20
+
+# protect the instance running the long job, so scale-in cannot remove it
+az vmss update --name vmss-workers --resource-group rg-orders-prod \
+ --instance-id 4 --protect-from-scale-in true --protect-from-scale-set-actions true
+
+# and what actually happened to the instances
+az vmss list-instances --name vmss-workers --resource-group rg-orders-prod \
+ --query "[].{id:instanceId, zone:zones[0], state:provisioningState}" -o table""",
  "lang": "bash"},
  {"name": "App Service, Container Apps and AKS",
  "body": """Three ways to run an application, in increasing order of control and cost. App Service is a managed web host: you push code or a container, it gives you a URL, slots for staging and swap, and autoscale. Container Apps runs containers with scale to zero, revisions and traffic splitting, on top of Kubernetes without exposing it; it is the closest Azure equivalent of Cloud Run. AKS is Kubernetes with the control plane managed and the nodes yours, which you choose when you need operators, daemons, custom networking or a specific ingress stack. The decision is the same as anywhere: request-driven and stateless goes to App Service or Container Apps, anything that needs a cluster API goes to AKS. Deployment slots are the feature people miss: a staging slot that swaps into production is the cheapest zero-downtime deploy in Azure.""",
@@ -392,6 +399,14 @@ VIDEOS = {
   "views": "511K",
   "why": "Microsoft's own beginner's tutorial, and the only one worth watching on this topic: users, groups, app registrations and conditional access, in the product. It is long because the product is, and it is the vocabulary every Azure doc assumes."
  },
+ "VMs, scale sets and availability zones": {
+  "id": "OykMc6wKMJY",
+  "title": "Azure Master Class v2 - Module 7 - VM and VMSS",
+  "channel": "John Savill's Technical Training",
+  "length": "2:09:33",
+  "views": "68K",
+  "why": "John Savill's VM and VMSS module: the section from about forty minutes in covers scale sets, zones and orchestration modes properly, from the person who explains Azure's trade-offs most accurately. It is long, and it is the right reference for this concept."
+ },
  "App Service, Container Apps and AKS": {
   "id": "0HwQfsa03K8",
   "title": "The ONLY Azure Container Apps video you need in 2024",
@@ -423,14 +438,6 @@ VIDEOS = {
   "length": "14:35",
   "views": "49K",
   "why": "A full crash course that writes real Bicep, from a resource group to a linked deployment. Watch the first half before your first template and the second half before your first module."
- },
- "Azure SQL, Cosmos DB and choosing by access pattern": {
-  "id": "U66r2rB7E6U",
-  "title": "Azure SQL vs Cosmos DB – Which One Should You Use?",
-  "channel": "Interview Happy",
-  "length": "11:33",
-  "views": "7K",
-  "why": "Eleven minutes that compare the two by access pattern rather than by feature list, which is the decision you actually have to make. The consistency section is the useful part."
  },
  "Azure Monitor, Log Analytics and KQL": {
   "id": "92oJ20XeQso",

@@ -1,7 +1,5 @@
 # -*- coding: utf-8 -*-
 """Deep page: CloudFront."""
-from diagrams import chain, steps  # EXTRA-BLOCK
-
 PAGE = {
  "title": "CloudFront",
  "standfirst": "CloudFront is a cache with a contract: you tell it what makes two requests the same, how long an answer stays valid, and who is allowed to ask. Get the cache key wrong and you serve one customer's page to another. Get the TTL wrong and you cannot take down a typo.",
@@ -30,16 +28,21 @@ aws cloudwatch get-metric-statistics --namespace AWS/CloudFront --metric-name Ca
  --end-time 2026-12-28T00:00:00Z --period 3600 --statistics Average""",
  "lang": "bash"},
  {"name": "Distributions, origins and cache behaviours",
- "body": """A distribution is the whole thing: a domain, a set of origins, and an ordered list of cache behaviours. A behaviour matches a path pattern (/images/*, /api/*, /default) and decides the origin, the cache policy, the TTLs, the allowed HTTP methods, the viewer protocol policy and whether compression is on. Order matters: the first matching pattern wins, so /api/* must come before /default or the API is cached like a static asset. Multiple origins let one distribution front an S3 bucket for assets and an ALB for dynamic pages, which is usually better than two distributions and two DNS records. Origin access control keeps an S3 bucket private and lets only the distribution read it, which is the modern replacement for an origin access identity.""",
+ "body": """A distribution is the outer container: one domain, one or more origins, and an ordered list of cache behaviours. A behaviour matches a path pattern and decides everything about how that path is served except what makes two requests identical: which origin it goes to, which HTTP methods are allowed, whether HTTP is redirected to HTTPS or refused, whether compression is on, which response headers policy applies, and which function runs on the viewer request. Order is the model: the first pattern that matches wins, so /api/* must be listed before /default or the API inherits a static asset's settings. Most teams want one distribution with several origins rather than several distributions, because one distribution means one domain, one certificate and one place where the behaviour order is decided: assets from S3, pages from a load balancer, uploads to a second bucket. Origin access control is what keeps the bucket private while letting only this distribution read it, and it replaces the older origin access identity. Behaviours are also where a path is excluded from caching at all: an API route with caching disabled is a behaviour, not a code change.""",
  "code": r"""aws cloudfront get-distribution-config --id E1ABCDEFGHIJK \
  --query 'DistributionConfig.CacheBehaviors.Items[].[PathPattern,TargetOriginId,ViewerProtocolPolicy,AllowedMethods.Items]' \
  --output table
+
+# one distribution, three origins, behaviours in priority order
+# /assets/*   -> s3-assets    (OAC, caching optimised, 1 year)
+# /uploads/*  -> s3-uploads   (OAC, caching disabled, PUT/POST allowed)
+# /api/*      -> alb-app      (caching disabled, all methods)
+# /default    -> alb-app      (short TTL, GET/HEAD)
 
 # an S3 origin that only this distribution can read
 aws cloudfront create-origin-access-control --origin-access-control-config \
  Name=site-oac,SigningProtocol=sigv4,SigningBehavior=always,OriginAccessControlOriginType=s3
 
-# the bucket policy that makes it private but readable by CloudFront
 aws s3api put-bucket-policy --bucket my-site-bucket --policy '{
  "Version":"2012-10-17","Statement":[{"Effect":"Allow",
  "Principal":{"Service":"cloudfront.amazonaws.com"},
@@ -47,7 +50,7 @@ aws s3api put-bucket-policy --bucket my-site-bucket --policy '{
  "Condition":{"StringEquals":{"AWS:SourceArn":"arn:aws:cloudfront::111122223333:distribution/E1ABCDEFGHIJK"}}}]}'""",
  "lang": "bash"},
  {"name": "Cache keys and what actually varies",
- "body": """The cache key is the part of the request CloudFront uses to decide whether two requests are the same. The minimum is the path; the maximum adds selected query strings, headers and cookies. Add too little and you serve the wrong content to someone. Add too much and every request is unique, the hit ratio collapses and your origin pays for all of it. The modern controls are cache policies (query strings, headers, cookies) and origin request policies (what to forward to the origin without including it in the key). That separation is the important one: you can forward an Authorization header to the origin without caching per token. Media and asset paths should have a nearly empty key; API paths should usually not be cached at all, or cached only on a parameter you control.""",
+ "body": """The cache key is decided separately from the behaviour, by a cache policy, and it is the whole game. A cache policy selects the exact request attributes CloudFront uses to decide whether two requests may share a stored response: path always, plus chosen query strings, headers and cookies. Every attribute you add splits the cache, and the two failures are symmetrical. Too narrow and two different responses collide, so a visitor sees another visitor's page or yesterday's price. Too wide and every request is unique, the hit rate collapses and the origin serves the traffic the CDN was bought to absorb. The separation that makes this manageable is cache policy versus origin request policy: the cache policy decides the key, the origin request policy decides what is forwarded to the origin without splitting the cache. That is how an Authorization header reaches your backend while every anonymous visitor still shares one cached response. Measure the hit rate per path rather than per distribution, because a single uncached API route disappears inside a 95 percent average.""",
  "code": r"""aws cloudfront create-cache-policy --cache-policy-config '{
  "Name":"assets-ignore-query","MinTTL":86400,
  "ParametersInCacheKeyAndForwardedToOrigin":{
@@ -64,8 +67,10 @@ aws cloudfront create-cache-policy --cache-policy-config '{
    "HeadersConfig":{"HeaderBehavior":"none"},
    "QueryStringsConfig":{"QueryStringBehavior":"whitelist","QueryStrings":{"Items":["locale"]}}}}'
 
-# the two numbers that tell you the key is wrong
-# CacheHitRate low + Requests high + OriginLatency high = key too specific""",
+# the key is too wide when all three move together: requests up, hit rate down, origin latency up
+aws cloudwatch get-metric-statistics --namespace AWS/CloudFront --metric-name CacheHitRate \
+ --dimensions Name=DistributionId,Value=E1ABCDEFGHIJK Name=Region,Value=Global \
+ --start-time 2026-12-27T00:00:00Z --end-time 2026-12-28T00:00:00Z --period 3600 --statistics Average""",
  "lang": "bash"},
  {"name": "TTLs, invalidation and stale content",
  "body": """How long a response is cached is decided by the smaller of the TTL in the behaviour and the cache headers the origin sends. If the origin sends Cache-Control: max-age=31536000 for a hashed asset, that is what the edge honours, up to the behaviour's maximum. For HTML, the correct answer is usually a short TTL plus invalidation on deploy. Invalidation costs money after the first 1,000 paths a month and takes time to propagate, which is why content-addressed filenames (app.9f2c.js) are better than invalidation for assets: a new filename is a cache miss, and the old one expires on its own. Stale-while-revalidate and stale-if-error let the edge serve an expired copy while it fetches a new one, or when the origin is down, which is the cheapest availability win in the product.""",
@@ -280,6 +285,40 @@ aws cloudfront create-cache-policy --cache-policy-config '{
   "lang": "bash"},
  ],
  "final": """A public shell that is cached and a personalised fragment that never is, plus a synthetic test that fails the build if personal data appears in a cached page. The leak cannot come back quietly."""},
+ {"title": "An origin outage the CDN did not cover",
+ "problem": """The origin's region has a control plane problem at 11am. Cached pages keep serving, which makes the first ten minutes look like a non-event. Then the TTLs expire, every request becomes a miss, and the edge returns 502 to everyone. A secondary bucket was created months ago for exactly this, and it has never held a single object.""",
+ "steps": [
+ {"text": "Read what the edge is doing rather than what the dashboard implies: hits are fine, misses are failing, and the failure is attributed to the origin, not to CloudFront.",
+  "code": r"""curl -sI https://cdn.example.com/index.html | grep -i "x-cache\|x-origin"
+# x-cache: Error from cloudfront
+# x-origin: s3-primary   (or an ALB origin id)
+
+aws cloudwatch get-metric-statistics --namespace AWS/CloudFront --metric-name 5xxErrorRate \
+ --dimensions Name=DistributionId,Value=E1ABCDEFGHIJK Name=Region,Value=Global \
+ --start-time 2026-12-28T10:30:00Z --end-time 2026-12-28T11:30:00Z --period 300 --statistics Average""",
+  "lang": "bash"},
+ {"text": "Build the origin group properly: primary, secondary, and the status codes that trigger the failover. The secondary must be able to serve the same content, which means the same build, not an empty bucket.",
+  "code": r"""# replicate the build to the secondary bucket in another region
+aws s3 sync s3://my-site-primary s3://my-site-secondary --delete
+aws cloudfront update-distribution --id E1ABCDEFGHIJK --distribution-config file://cfg-group.json
+# OriginGroups.Items: [{Id:"site-failover",
+#   Members:[{OriginId:"s3-primary"},{OriginId:"s3-secondary"}],
+#   FailoverCriteria:{StatusCodes:{Items:[500,502,503,504],Quantity:4}}}]""",
+  "lang": "bash"},
+ {"text": "Prove the failover by breaking the primary on purpose, and check which origin served the response.",
+  "code": r"""aws s3api put-bucket-policy --bucket my-site-primary --policy file://deny-all.json
+curl -sI https://cdn.example.com/index.html | grep -i "x-cache\|x-origin\|x-edge"
+# x-cache: Miss from cloudfront, x-origin: s3-secondary
+aws s3api put-bucket-policy --bucket my-site-primary --policy file://allow-cf.json""",
+  "lang": "bash"},
+ {"text": "Add the layer that covers the gap before the failover: serve stale rather than error, so an origin blip does not become a user-visible 502.",
+  "code": r"""# on the default behaviour, and on any path where a slightly old page beats an error page
+# CachePolicy: MinTTL 0, DefaultTTL 60, MaxTTL 300
+# OriginRequestPolicy: pass what the origin needs
+# and the origin sends: Cache-Control: public, max-age=60, stale-if-error=86400""",
+  "lang": "bash"},
+ ],
+ "final": """An origin group whose secondary actually holds the build, a failover you triggered on purpose, and stale-if-error so the edge keeps serving while the origin recovers. The outage that took the site down becomes a slow afternoon for the origin team."""},
  ],
  "mistakes": [
  {"title": "Caching API responses with the default behaviour",
@@ -401,12 +440,12 @@ VIDEOS = {
   "why": "Covers TTL precedence and invalidation together, which is how they actually interact in an incident. The cost of invalidating everything is stated plainly, which most videos skip."
  },
  "TLS, custom domains and certificates": {
-  "id": "8MlG5Yqodw0",
-  "title": "Configure Amazon S3 with a custom domain using CloudFront enable HTTPS using AWS Certificate Manager",
-  "channel": "Sanchit Agrawal",
-  "length": "14:15",
-  "views": "223",
-  "why": "A full walkthrough of a custom domain with an ACM certificate in us-east-1, including the DNS validation. It is the only part of CloudFront that fails for a non-obvious reason, and this shows the fix."
+  "id": "obXuxyrUdNc",
+  "title": "AWS ACM Certificate | Troubleshooting ACM Certificate validation with Route 53 | Route 53 DNS",
+  "channel": "Cloud For Free",
+  "length": "10:23",
+  "views": "5.3K",
+  "why": "Ten minutes on getting an ACM certificate validated through Route 53, including the failure where the certificate sits unvalidated and never appears in the CloudFront dropdown. That is the exact afternoon this section is about."
  },
  "Signed URLs and signed cookies": {
   "id": "Bbp6peXp0WU",
@@ -425,12 +464,12 @@ VIDEOS = {
   "why": "Builds a Lambda@Edge function end to end and shows where it attaches, which makes the difference from CloudFront Functions concrete. The deployment caveats are the useful part."
  },
  "Logs, metrics and the cache hit ratio": {
-  "id": "B0dX6KQfLoY",
-  "title": "CloudFront Logging - SCS-C03",
-  "channel": "Cybr",
-  "length": "9:12",
-  "views": "391",
-  "why": "Nine minutes on CloudFront logging with the fields that matter, from a certification-focused channel. Dry, and it is the reference for what to turn on and what it costs."
+  "id": "Wkpl66NaqEA",
+  "title": "Amazon Athena Explained: Querying S3 Data | Step by Step AWS Tutorial for Beginners",
+  "channel": "Tiny Technical Tutorials",
+  "length": "19:26",
+  "views": "58K",
+  "why": "A step-by-step Athena session over S3 data, which is the same path CloudFront standard logs land in: create the table, query the paths, read the result. Nineteen minutes of the practical half of this concept."
  }
 }
 COMPANY = [
