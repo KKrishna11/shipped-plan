@@ -90,6 +90,7 @@ def main():
     data = {"categories": cats, "stages": stages, "counts": {"entries": total, "distinct": len(seen)}}
     os.makedirs(os.path.join(ROOT, "data"), exist_ok=True)
     deep = load_deep()
+    data["counts"]["full"] = sum(1 for k in deep if k in seen)
     try:
         sys.path.insert(0, os.path.join(ROOT, "content", "deep"))
         import company as COMPANY_MOD
