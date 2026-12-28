@@ -119,6 +119,153 @@ Recovery: revert code if data schema remains compatible
 """,
       'lang': 'text',
     },
+  {"name": "wpdb and prepared statements",
+   "body": r"""WordPress gives you two data layers and the choice matters. For posts, terms and users, use WP_Query and the CRUD functions, because they apply caching, permissions and hooks you would otherwise reimplement. For your own tables, use $wpdb, and use it properly: prepare every value that came from outside, never interpolate it into the SQL string, and remember that prepare takes the placeholders as %d, %s and %f rather than as quoted values. The table prefix is a variable, so a query built with a hardcoded wp_ is a query that breaks on a site with a custom prefix. For schema, dbDelta is the migration tool, and it is fussy about formatting: two spaces after PRIMARY KEY, one column per line.""",
+   "code": r'''<?php
+global $wpdb;
+
+$table = $wpdb->prefix . 'acme_events';
+
+// the value is passed as a placeholder, never pasted into the string
+$rows = $wpdb->get_results(
+    $wpdb->prepare(
+        "SELECT id, kind, created_at FROM {$table}
+          WHERE user_id = %d AND kind = %s
+          ORDER BY created_at DESC
+          LIMIT %d",
+        $user_id,
+        $kind,
+        50
+    ),
+    ARRAY_A
+);
+
+// a write, with the format of each column declared so nulls and numbers behave
+$wpdb->insert(
+    $table,
+    array( 'user_id' => $user_id, 'kind' => $kind, 'created_at' => current_time( 'mysql', true ) ),
+    array( '%d', '%s', '%s' )
+);
+
+// and the schema, applied on activation through dbDelta
+function acme_install_table(): void {
+    global $wpdb;
+    $table   = $wpdb->prefix . 'acme_events';
+    $charset = $wpdb->get_charset_collate();
+
+    require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+    dbDelta(
+        "CREATE TABLE {$table} (
+            id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+            user_id bigint(20) unsigned NOT NULL,
+            kind varchar(32) NOT NULL,
+            created_at datetime NOT NULL,
+            PRIMARY KEY  (id),
+            KEY user_kind (user_id,kind)
+        ) {$charset};"
+    );
+}
+register_activation_hook( __FILE__, 'acme_install_table' );''',
+   "lang": "php"},
+  {"name": "Headless WordPress",
+   "body": r"""WordPress can be the content system for a front end you build elsewhere: editors keep the block editor and the media library, and a Next or React app reads posts and pages over the REST API or WPGraphQL. The reasons to do it are a front end the theme layer cannot express, a build step that ships static pages, and a team that wants the content workflow without PHP templates. The costs are real and worth stating: you own routing, SEO metadata, redirects and caching, previews need a draft endpoint and a shared secret, and every plugin that assumed it could render on the page now has to expose its data. Authentication for writes needs application passwords or a token, and nothing that uses one may run in the browser.""",
+   "code": r'''<?php
+// the content side stays WordPress; the front end asks for JSON
+add_action( 'rest_api_init', function () {
+    register_rest_route( 'acme/v1', '/homepage', array(
+        'methods'             => 'GET',
+        'permission_callback' => '__return_true',      // public content only
+        'callback'            => function () {
+            $hero = get_posts( array( 'post_type' => 'hero', 'numberposts' => 1 ) );
+            return array(
+                'title'   => get_bloginfo( 'name' ),
+                'hero'    => $hero ? array(
+                    'heading' => get_the_title( $hero[0] ),
+                    'image'   => get_the_post_thumbnail_url( $hero[0], 'full' ),
+                ) : null,
+                'updated' => get_lastpostmodified( 'GMT' ),
+            );
+        },
+    ) );
+
+    // and a draft endpoint, guarded by a token, so the front end can preview
+    register_rest_route( 'acme/v1', '/preview/(?P<id>\d+)', array(
+        'methods'             => 'GET',
+        'permission_callback' => function ( WP_REST_Request $request ) {
+            return hash_equals( ACME_PREVIEW_TOKEN, (string) $request->get_param( 'token' ) );
+        },
+        'callback'            => function ( WP_REST_Request $request ) {
+            $post = get_post( (int) $request['id'] );
+            return $post ? array( 'title' => $post->post_title, 'content' => apply_filters( 'the_content', $post->post_content ) ) : null;
+        },
+    ) );
+} );''',
+   "lang": "php"},
+  {"name": "Internationalisation: strings, plurals and right to left",
+   "body": r"""A theme or plugin is translatable when every string a person reads goes through a translation function with a text domain, and when the strings are whole sentences rather than fragments glued together. Concatenation is the mistake that cannot be fixed later, because word order differs between languages and no translator can repair a sentence assembled from three pieces. Plurals need _n with the count, dates and numbers need the locale formatters rather than date(), and a right-to-left language needs its own stylesheet loaded conditionally rather than a mirrored copy of the CSS. Then the file has to be generated and loaded: a .pot for translators, a .mo per locale, and load_theme_textdomain called on after_setup_theme.""",
+   "code": r'''<?php
+// whole sentences, with the count passed in rather than glued on
+$message = sprintf(
+    /* translators: %s: customer name */
+    __( 'Hello %s, your order is on the way.', 'acme' ),
+    $customer_name
+);
+
+$items = _n( '%d item in your basket', '%d items in your basket', $count, 'acme' );
+printf( esc_html( $items ), (int) $count );
+
+// locale aware dates and numbers, not date() and number_format()
+echo esc_html( wp_date( get_option( 'date_format' ), $timestamp ) );
+echo esc_html( number_format_i18n( $total, 2 ) );
+
+// load the translations, and the right-to-left stylesheet, at the right time
+add_action( 'after_setup_theme', function () {
+    load_theme_textdomain( 'acme', get_template_directory() . '/languages' );
+} );
+
+add_action( 'wp_enqueue_scripts', function () {
+    if ( is_rtl() ) {
+        wp_enqueue_style( 'acme-rtl', get_template_directory_uri() . '/rtl.css', array( 'acme' ) );
+    }
+} );''',
+   "lang": "php"},
+  {"name": "Scaling a WordPress site",
+   "body": r"""Most WordPress sites do not need a bigger server; they need one query fixed and one cache enabled. The order of work: find the slow query, because a meta_query over a large postmeta table is the usual culprit and no amount of hardware fixes an unindexed join; add a persistent object cache, so the options and term lookups that every request makes stop hitting the database; put a full-page cache in front, with the logged-in cookie and the cart paths excluded; and move static files and media to a CDN. A read replica helps read-heavy traffic and breaks the moment a plugin writes and immediately reads. Autoscaling PHP workers without the cache only multiplies the database load, which is the failure mode to name in an interview.""",
+   "code": r'''<?php
+// 1. find the query that costs the most, rather than guessing
+add_action( 'shutdown', function () {
+    if ( ! defined( 'SAVEQUERIES' ) || ! SAVEQUERIES ) {
+        return;
+    }
+    global $wpdb;
+    $slow = array_filter( $wpdb->queries, fn( $q ) => $q[1] > 0.05 );
+    foreach ( $slow as $q ) {
+        error_log( sprintf( '%.3fs %s', $q[1], substr( $q[0], 0, 300 ) ) );
+    }
+} );
+
+// 2. cache the expensive result, keyed by the inputs that change it
+function acme_featured_ids( int $limit = 12 ): array {
+    $key = 'acme_featured_' . $limit;
+    $ids = wp_cache_get( $key, 'acme' );
+    if ( false === $ids ) {
+        $ids = get_posts( array(
+            'post_type'      => 'post',
+            'posts_per_page' => $limit,
+            'fields'         => 'ids',
+            'meta_key'       => 'featured',
+            'meta_value'     => '1',
+        ) );
+        wp_cache_set( $key, $ids, 'acme', 300 );
+    }
+    return $ids;
+}
+
+// 3. and invalidate it where the data changes, or the cache becomes the bug
+add_action( 'save_post', function () {
+    wp_cache_delete( 'acme_featured_12', 'acme' );
+} );''',
+   "lang": "php"},
   ],
   'worked': [
     {
@@ -307,6 +454,14 @@ PATCH editorial notes: capability required
       'q': 'How can a team measure WordPress performance without guessing?',
       'a': 'Name a user task, collect timing and error evidence, separate cache and database behavior, and compare a known baseline. Avoid changing multiple caching layers without tests.',
     },
+  {"q": "When do you use WP_Query and when do you drop to wpdb?",
+   "a": r"""WP_Query for posts, terms, users and anything the CMS models, because it brings caching, permissions and the hooks other plugins rely on. wpdb for my own tables and for aggregate reports the query API cannot express. On the wpdb path every external value goes through prepare with %d, %s or %f, the table name comes from $wpdb->prefix, and the schema is applied through dbDelta on activation rather than by hand."""},
+  {"q": "What does headless WordPress cost you?",
+   "a": r"""Routing, SEO metadata, redirects, caching and previews become my job, and every plugin that rendered on the page has to expose its data instead. In exchange the front end can be anything and the content team keeps the editor they know. Writes need application passwords or a token, and the token stays on the server, never in the browser. I would only take that on when the front end is the product."""},
+  {"q": "Why can a translated string not be built by concatenation?",
+   "a": r"""Because word order differs between languages, so a sentence assembled from three pieces cannot be translated into one that reads correctly, and the translator has no way to fix it. Every user-visible string is a whole sentence passed through __() with a text domain, plurals go through _n with the count, and dates and numbers use the locale formatters. Then the .pot is generated, the .mo loaded, and the RTL stylesheet enqueued when is_rtl()."""},
+  {"q": "A WordPress site is slow under load. What do you do, in order?",
+   "a": r"""Find the slow query first, because a meta_query over postmeta is the usual cause and hardware does not fix an unindexed join. Then a persistent object cache so the per-request option and term lookups stop hitting the database. Then a full-page cache with logged-in users and cart paths excluded, then a CDN for static files and media. Autoscaling workers before those three only multiplies the load on the database."""},
   ],
   'practice': [
     {
@@ -559,18 +714,7 @@ parts/footer.html
   },
 ]
 
-INTERVIEW_KINDS = [
-  'fundamentals',
-  'practical',
-  'debugging',
-  'fundamentals',
-  'practical',
-  'security',
-  'reliability',
-  'debugging',
-  'reliability',
-  'debugging',
-]
+INTERVIEW_KINDS = ['fundamentals', 'practical', 'debugging', 'fundamentals', 'practical', 'security', 'reliability', 'debugging', 'reliability', 'debugging', 'practical', 'system design', 'fundamentals', 'practical']
 
 DIAGRAMS = {
   "concept": {
