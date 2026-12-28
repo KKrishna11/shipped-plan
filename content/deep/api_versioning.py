@@ -636,3 +636,91 @@ VIDEOS = {
     'why': 'A framework author on how version resolution actually works in a large stack, including the routing and mapping details teams get wrong. Useful even if you never write Java.',
   },
 }
+
+# the four standard interview concepts the page does not cover
+PAGE['concepts'] += [
+ {'name': 'Semantic versioning for APIs',
+  'body': "Semantic versioning is a promise about what a number means: major for a breaking change, minor for an additive one, patch for a fix that changes no interface. It is written for libraries, where a client installs an exact version, and an HTTP API is not quite that, because the client cannot reinstall the server. The useful reading for an API is that the major number is the only one that belongs in the URL or the media type, and minor and patch live in a changelog and a response header. A path of /v2/orders is honest. A path of /v2.3.1/orders is a version nobody can move off. The promise also has to be backed by a policy: what counts as breaking, how long a major version stays supported after the next one ships, and where the deprecation is announced. Without those, the number is decoration. Where an API does use full semver, it is usually in the SDK, where the client does control the installed version, and the two numbers should be linked by a documented compatibility table rather than by hope.",
+  'code': r'''# the changelog is the contract; the tool bumps the number from the entries
+# changelog/2.4.0.yml
+release: 2.4.0
+date: 2026-12-20
+changes:
+  - kind: added            # minor: new optional field, new endpoint
+    summary: "orders.list returns a cursor field"
+  - kind: fixed            # patch: behaviour unchanged for correct clients
+    summary: "pagination no longer repeats the last row on an exact page boundary"
+  - kind: breaking         # major: this entry must not appear in a minor or patch release
+    summary: "none"
+
+# CI gate: a breaking entry is only allowed in a major release
+python - <<'PY'
+import sys, yaml
+rel = yaml.safe_load(open("changelog/2.4.0.yml"))
+major = int(rel["release"].split(".")[0])
+if any(c["kind"] == "breaking" for c in rel["changes"]) and rel["release"].split(".")[1:] != ["0", "0"]:
+    sys.exit("breaking change outside a major release")
+PY''',
+  'lang': 'yaml'},
+ {'name': 'GraphQL field deprecation',
+  'body': "GraphQL has no URLs to version, so the discipline is additive evolution plus a deprecation directive. A field is marked @deprecated with a reason, which shows in introspection and in every generated client and IDE, and it keeps working until you remove it. That only works if you know who is still asking for it, and per-field usage is not in the server logs by default: it comes from a tracing layer that records the fields each operation selected, aggregated by client and version. The sequence is therefore measure, deprecate with a reason and a replacement, wait until the usage chart is zero for a full release cycle, then remove. Arguments and enum values deprecate the same way, and enum values need extra care because a client with an exhaustive switch breaks the day a new value appears, so clients should be told to handle unknown values. Run a schema diff in CI against the last published schema so a removal is caught in review rather than by a customer.",
+  'code': r'''type Order {
+  id: ID!
+  total: Money!
+  # deprecated with a reason and a replacement, still resolvable
+  amount: Float! @deprecated(reason: "Use total, which carries the currency. Removed 2027-03.")
+  totalMinor: Int! @deprecated(reason: "Use total.amountMinor.")
+  total: Money!
+}
+
+# schema check in CI: removals and type changes fail the build
+# graphql-inspector diff schema.graphql schema.next.graphql --rule dangerousBreaking
+#   ✖ Field amount was removed from object type Order
+#   ✔ Field totalMinor was deprecated
+
+# and the usage you need before removing anything, from a tracing plugin
+{
+  "operation": "OrderQuery",
+  "client": "web@4.2.0",
+  "fields": ["Order.id", "Order.total", "Order.amount"]   # amount still in use by web 4.2.0
+}''',
+  'lang': 'text'},
+ {'name': 'SDK versioning',
+  'body': "An SDK is a second product with its own version, its own bugs and its own users, and it will outlive several versions of the API. The version has to be semver because a client pins it and installs it, and the promise has to hold: a minor release never breaks compilation, a major one may. Generated SDKs are the common case, and the trap is that a harmless-looking API change can produce a breaking generated change, because a field renamed in the spec becomes a renamed property in every language. Keep the generator's output committed so a diff is reviewable, and run the generator in CI so the SDK cannot drift from the spec. Publish a compatibility table that says which SDK versions speak to which API versions, and keep the previous major supported for a stated window after a new one ships. Two smaller rules: never bump a major for a change that is additive, because clients treat it as an emergency, and never ship a breaking change in a patch release, because that is the one version people upgrade without reading.",
+  'code': r'''# the compatibility table is generated from the release manifest, not typed by hand
+RELEASES = [
+    {"sdk": "4.2.1", "api": ["2026-06-01", "2026-12-01"], "status": "current"},
+    {"sdk": "4.0.0", "api": ["2026-06-01"], "status": "supported"},
+    {"sdk": "3.9.0", "api": ["2025-12-01"], "status": "eol 2026-06-01"},
+]
+
+def check_pin(sdk_version: str, api_version: str) -> bool:
+    for r in RELEASES:
+        if r["sdk"] == sdk_version:
+            if api_version not in r["api"]:
+                raise SystemExit(f"sdk {sdk_version} does not support api {api_version}")
+            if r["status"].startswith("eol"):
+                print(f"warning: sdk {sdk_version} reaches end of life {r['status'][4:]}")
+            return True
+    raise SystemExit(f"unknown sdk version {sdk_version}")
+
+# in the generated package, the API version is a constant the client sends
+API_VERSION = "2026-12-01"          # generated from the spec, bumped by the release job
+check_pin(SDK_VERSION, API_VERSION)''',
+  'lang': 'python'},
+ {'name': 'Numeric and date precision changes',
+  'body': "The changes that break clients most quietly are the ones where the shape stays the same and the value does not. A total that was an integer number of rupees becomes a decimal, and every client that parsed it as an integer is now rounding. A timestamp in seconds becomes milliseconds, and a date that used to be 2026-12-28 turns into 2026. Money as a float becomes money as a string, and the client that added two floats now concatenates them. A local date becomes an offset timestamp, and every stored value shifts by a timezone. A 64-bit id passes through a JavaScript client, which holds it as a double and silently loses precision past two to the fifty-third, so the order id the client sends back is not the one it received. None of these are caught by a schema diff when the type is number before and after. The rules that prevent them: send money as an integer in minor units or as a string with a currency, send timestamps as ISO 8601 with an explicit offset, send ids as strings, and treat any change to precision or units as a breaking change that needs a new version.",
+  'code': r'''# the shapes that survive a decade of clients
+{
+  "id": "ord_01J8X4",                                              # string, never a 64-bit int
+  "total": {"amount": "129900", "currency": "INR", "minor_unit": 2}, # money, exact
+  "placed_at": "2026-12-28T14:05:00+05:30",                         # ISO 8601 with offset
+  "delivery_date": "2026-12-30",                                    # a date, no time
+  "qty": 2
+}
+
+# and the check that catches a client breaking a big id in JavaScript
+# node -e 'const id = "9007199254740993"; console.log(Number(id))'
+# prints 9007199254740992: the id changed, and nothing in the response said so''',
+  'lang': 'json'},
+]
