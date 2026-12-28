@@ -17,147 +17,297 @@ PAGE = {
  },
  'concepts': [
   {'name': 'The data model: tables are queries',
-   'body': 'In Cassandra you design one table per query. A table is a partition key, then clustering columns that sort rows inside the partition, then regular columns. There is no join, so anything you would have joined is written twice, in two tables, kept in step by your application. That sounds wrong coming from a relational background and it is the whole design: a read either lands on one partition and is fast, or it scans and is not allowed.',
-   'lang': 'sql',
-   'code': """-- One table per access pattern. This one answers:
---   "the last 50 events for this user, newest first"
-CREATE TABLE events_by_user (
-  user_id    uuid,
-  event_time timestamp,
-  event_id   uuid,
-  kind       text,
-  payload    text,
-  PRIMARY KEY ((user_id), event_time, event_id)
-) WITH CLUSTERING ORDER BY (event_time DESC, event_id ASC);
+   'body': "In Cassandra you design one table per query, and the table is the query written down: the partition key says how the rows are distributed, the clustering columns say how they are sorted inside a partition, and the primary key is both. That is the opposite of a relational model, where a table is a fact and the queries come later. It means the same fact is stored several times, once per way it is read, and the write path updates every copy. It also means a new query is a new table and often a backfill, which is why the questions worth asking before the first table are the ones you expect to answer in a year. The unit that matters for performance is the partition, not the row: a query reads a whole partition efficiently, a query that scans a table does not exist in the API for a reason. Design from the access patterns, name the table after the query, and accept that the schema will change when the product does.",
+   'code': r'''-- three queries, three tables. The same fact, stored three ways.
+CREATE TABLE orders_by_customer (
+  customer_id  uuid,
+  placed_at    timestamp,
+  order_id     uuid,
+  total_minor  bigint,
+  PRIMARY KEY ((customer_id), placed_at, order_id)
+) WITH CLUSTERING ORDER BY (placed_at DESC);
 
--- A different question needs a different table, not a different query.
-CREATE TABLE events_by_kind (
-  kind       text,
-  event_time timestamp,
-  user_id    uuid,
-  event_id   uuid,
-  PRIMARY KEY ((kind), event_time, user_id, event_id)
-) WITH CLUSTERING ORDER BY (event_time DESC);"""},
+CREATE TABLE orders_by_day (
+  day         date,
+  placed_at   timestamp,
+  order_id    uuid,
+  customer_id uuid,
+  PRIMARY KEY ((day), placed_at, order_id)
+) WITH CLUSTERING ORDER BY (placed_at DESC);
+
+CREATE TABLE order_by_id (
+  order_id     uuid PRIMARY KEY,
+  customer_id  uuid,
+  placed_at    timestamp,
+  total_minor  bigint
+);
+
+-- each query is one partition: no scan, no filter, no ALLOW FILTERING
+SELECT order_id, total_minor FROM orders_by_customer
+WHERE customer_id = 5f1c2a44-0f0b-4a3a-9d3e-1b2c3d4e5f60
+LIMIT 20;''',
+   'lang': 'sql'},
   {'name': 'Partition keys: placement, and the hot key that hurts',
-   'body': 'The partition key is hashed to a token, and the token decides which nodes hold the row. Every row in a partition lives on the same replicas, in the same SSTables, and is read by one node. That makes a partition a unit of locality and a unit of failure: a partition with ten million rows is slow to read and slow to repair, and a key that every request uses sends all traffic to three nodes while the rest of the cluster idles. Bucketing is the usual fix: put a time bucket in the key so one logical stream becomes many partitions.',
-   'lang': 'sql',
-   'code': """-- Bad: one key for everything. Every write lands on three nodes.
-CREATE TABLE metrics (metric text, ts timestamp, value double,
-  PRIMARY KEY ((metric), ts));
+   'body': "The partition key is hashed to a token, and the token decides which nodes hold the row, which is why the key is a placement decision rather than a naming one. Every row in a partition lives on the same replicas, so the partition is the unit of distribution and the unit of a single read, which gives two limits: a partition should stay under a hundred megabytes and under a hundred thousand rows, and the keys should be numerous enough that the data spreads. A key with low cardinality concentrates everything on a few nodes, so a single node does the work of ten and the cluster looks idle while requests time out. Time is the usual culprit: a partition key of the day is fine at a thousand writes a day and a disaster at a million. The fix is a bucketed key, a synthetic column that combines the entity with a number, and a read that fans out over the buckets and merges.",
+   'code': r'''-- a key with a bucket: writes spread over 16 partitions, reads merge them
+CREATE TABLE events_by_user (
+  user_id  uuid,
+  bucket   tinyint,
+  ts       timestamp,
+  event_id uuid,
+  payload  text,
+  PRIMARY KEY ((user_id, bucket), ts, event_id)
+);
 
--- Better: bucket by day, so a partition is bounded and writes spread.
-CREATE TABLE metrics (metric text, day date, ts timestamp, value double,
-  PRIMARY KEY ((metric, day), ts));
+-- writes choose a bucket, which spreads the load across the cluster
+INSERT INTO events_by_user (user_id, bucket, ts, event_id, payload)
+VALUES (5f1c2a44-0f0b-4a3a-9d3e-1b2c3d4e5f60, 7, toTimestamp(now()), uuid(), 'view');
 
--- Watch partition size, not table size. This is the number that matters:
-SELECT table_name, partition_key, count(*) AS rows, max(column_count) AS widest
-FROM system_views.size_estimates_partitions
-WHERE keyspace_name = 'app' LIMIT 20;"""},
+-- and the reader fans out over the buckets and merges in the client
+import uuid
+from cassandra.cluster import Cluster
+
+session = Cluster(["10.0.1.11"]).connect("analytics")
+user = uuid.UUID("5f1c2a44-0f0b-4a3a-9d3e-1b2c3d4e5f60")
+rows = []
+for bucket in range(16):
+    rows += list(session.execute(
+        "SELECT ts, payload FROM events_by_user WHERE user_id=%s AND bucket=%s LIMIT 50",
+        (user, bucket)))
+rows.sort(key=lambda r: r.ts, reverse=True)
+print(len(rows), "events, newest first")''',
+   'lang': 'python'},
   {'name': 'Clustering columns: order, ranges and paging',
-   'body': 'Clustering columns are the sort key inside a partition. They are stored on disk in that order, so a range scan over them is a sequential read and a LIMIT is a stop, not a filter. The order of clustering columns defines what ranges you can ask for: with PRIMARY KEY ((user), year, month, day) you can query a year, a year and a month, or all three, but you cannot query by day alone. Paging is per partition, and a page that crosses partitions costs a coordinator round trip for each one.',
-   'lang': 'python',
-   'code': """from cassandra.cluster import Cluster
+   'body': "Clustering columns are the sort key inside a partition, stored on disk in that order, so a range scan over them reads contiguous data and a filter on them is cheap. That makes them the tool for the query shapes you actually have: newest first, between two timestamps, the last twenty for one entity. The order is fixed at table creation and changing it means a new table, which is why the first clustering column should be the one every query filters or sorts by. Paging follows the same structure: a SELECT over a large partition returns pages, and the client's fetch size decides how many rows come back at once, so a loop over pages is normal and a query that tries to read a million rows in one call is a timeout. The one thing clustering columns cannot do is search inside a value, which is what secondary indexes and SAI are for, and both are a different design with a different cost.",
+   'code': r'''-- clustering columns make the range query a contiguous read
+CREATE TABLE readings_by_sensor (
+  sensor_id   uuid,
+  recorded_at timestamp,
+  value       double,
+  PRIMARY KEY ((sensor_id), recorded_at)
+) WITH CLUSTERING ORDER BY (recorded_at DESC);
 
-cluster = Cluster(['10.0.1.11', '10.0.1.12'])
-session = cluster.connect('app')
+-- the last hour for one sensor: one partition, one contiguous slice
+SELECT recorded_at, value FROM readings_by_sensor
+WHERE sensor_id = 9a7f3c10-2b6e-4a51-8f2a-6c1d2e3f4a5b
+  AND recorded_at >= '2026-12-28T09:00:00Z'
+LIMIT 500;
 
-CQL = (
-    "SELECT event_time, kind, payload FROM events_by_user "
-    "WHERE user_id = ? AND event_time >= ? AND event_time < ? LIMIT ?"
-)
-stmt = session.prepare(CQL)
-# A range on a clustering column: sequential read inside one partition.
-rows = session.execute(stmt, (user_id, day_start, day_end, 200))
-for r in rows:
-    print(r.event_time, r.kind)
-
-# Paging: fetch 100 rows at a time without holding the whole result in memory.
-stmt.page_size = 100
-for page in session.execute(stmt, (user_id, day_start, day_end, 5000)):
-    pass"""},
+-- paging through a large partition in the driver, not in one call
+from cassandra.cluster import Cluster
+session = Cluster(["10.0.1.11"]).connect("metrics")
+session.default_fetch_size = 500                 # rows per page, not rows per query
+stmt = session.prepare("SELECT recorded_at, value FROM readings_by_sensor WHERE sensor_id = ?")
+seen = 0
+for row in session.execute(stmt, (sensor_id,)):
+    seen += 1
+    if seen > 100_000:
+        break
+print(seen, "rows paged")''',
+   'lang': 'python'},
   {'name': 'Consistency levels and quorum arithmetic',
-   'body': 'Every query names a consistency level: how many replicas must answer before the coordinator returns. ONE is fast and may return stale data. QUORUM needs a majority of replicas. The rule that matters is that reads and writes together must overlap: with replication factor 3, write at QUORUM and read at QUORUM, and the read set always intersects the write set, so you cannot read a value older than an acknowledged write. Write ONE and read ONE and nothing is guaranteed. LOCAL_QUORUM keeps the arithmetic inside one data centre, which is what you want for multi-region.',
-   'lang': 'python',
-   'code': """from cassandra import ConsistencyLevel
+   'body': "Every query names a consistency level: how many replicas must answer before the coordinator returns. ONE is fast and can return stale data, QUORUM needs a majority of the replicas, ALL needs every replica and fails if one is down. The arithmetic that matters is whether the read and write sets overlap: with a replication factor of three, a write at QUORUM and a read at QUORUM overlap in at least one node, so a read after a successful write sees it, which is the usual choice for anything a user just changed. Write at ONE and read at QUORUM does not overlap reliably, which is the configuration that produces read-your-writes bugs nobody can reproduce. The other half is failure behaviour: a QUORUM read with one replica down still works, an ALL read does not, and a consistency level chosen without thinking about which nodes can be lost is a consistency level chosen for the demo.",
+   'code': r'''from cassandra import ConsistencyLevel
+from cassandra.cluster import Cluster
 from cassandra.query import SimpleStatement
 
-# RF=3: QUORUM is 2. Write QUORUM + read QUORUM overlaps, so no stale read
-# of an acknowledged write. Read ONE could hit the one replica that missed it.
-w = SimpleStatement("INSERT INTO users (id, email) VALUES (%s, %s)")
-w.consistency_level = ConsistencyLevel.QUORUM
-session.execute(w, (user_id, email))
+cluster = Cluster(["10.0.1.11", "10.0.1.12", "10.0.1.13"])
+session = cluster.connect("orders")
 
-r = SimpleStatement("SELECT email FROM users WHERE id = %s")
-r.consistency_level = ConsistencyLevel.QUORUM
-print(session.execute(r, (user_id,)).one().email)
+# a write and a read that are guaranteed to overlap at RF=3
+write = SimpleStatement(
+    "INSERT INTO orders_by_customer (customer_id, placed_at, order_id, total_minor) "
+    "VALUES (%s, %s, %s, %s)",
+    consistency_level=ConsistencyLevel.QUORUM)
+session.execute(write, (customer_id, placed_at, order_id, 129900))
 
-# Multi-DC: keep quorum inside the local DC, not across the ocean.
-r.consistency_level = ConsistencyLevel.LOCAL_QUORUM"""},
+read = SimpleStatement(
+    "SELECT order_id, total_minor FROM orders_by_customer WHERE customer_id = %s LIMIT 10",
+    consistency_level=ConsistencyLevel.QUORUM)      # QUORUM + QUORUM > RF, so it sees the write
+for row in session.execute(read, (customer_id,)):
+    print(row.order_id, row.total_minor)
+
+# a dashboard can afford ONE: stale is acceptable there and the latency is lower
+report = SimpleStatement(
+    "SELECT count(*) FROM orders_by_day WHERE day = %s",
+    consistency_level=ConsistencyLevel.ONE)''',
+   'lang': 'python'},
   {'name': 'Denormalisation, secondary indexes and SAI',
-   'body': 'Because a table serves one query, the same fact lives in several tables and your write path updates all of them. Keeping that in step is your job: a logged batch for a small number of partitions, or an outbox if the tables can be written at different times. Secondary indexes are the tempting shortcut and they are local to each node, so a query on an indexed column fans out to every node and gets slower as the cluster grows. Storage-attached indexes, added in 5.0, are much better than the old ones for low-cardinality columns and range queries, but they are still not a substitute for a table designed for the query.',
-   'lang': 'sql',
-   'code': """-- Denormalised by design: two tables, one write path.
-BEGIN BATCH
-  INSERT INTO users_by_id (id, email, name) VALUES (?, ?, ?);
-  INSERT INTO users_by_email (email, id, name) VALUES (?, ?, ?);
-APPLY BATCH;   -- atomic within a partition, not across the cluster
+   'body': "Because one table serves one query, the same fact lives in several tables and the write path updates all of them, which is the price of fast reads. That price has to be paid in the application or in a batch job, and it has to be idempotent, because a partial write leaves two tables disagreeing and nothing in Cassandra will notice. Secondary indexes are the tempting shortcut and the usual mistake: a classic secondary index scans every node to answer a query, so its cost grows with the cluster rather than with the result, which makes it acceptable for a low-cardinality column on a small cluster and wrong for anything else. SAI, the newer index, is better behaved and still not a substitute for a table designed for the query. The rule that holds is to denormalise deliberately, write to every copy in one batch where possible, and keep a repair job that can rebuild a copy from the source of truth.",
+   'code': r'''from cassandra.cluster import Cluster
+from cassandra.query import BatchStatement, SimpleStatement
+from cassandra import ConsistencyLevel
 
--- An index on a low-cardinality column: every node must be asked.
-CREATE INDEX ON users_by_id (country);   -- avoid at scale
+cluster = Cluster(["10.0.1.11"])
+session = cluster.connect("orders")
 
--- 5.0 and later: a storage-attached index, cheaper and supports ranges.
-CREATE INDEX users_by_country ON users_by_id (country)
-  USING 'sai';"""},
+def place_order(order):
+    """Every copy written in one batch, so the tables cannot disagree for long."""
+    batch = BatchStatement(consistency_level=ConsistencyLevel.QUORUM)
+    batch.add(SimpleStatement(
+        "INSERT INTO order_by_id (order_id, customer_id, placed_at, total_minor) VALUES (%s,%s,%s,%s)"),
+        (order["id"], order["customer"], order["at"], order["total"]))
+    batch.add(SimpleStatement(
+        "INSERT INTO orders_by_customer (customer_id, placed_at, order_id, total_minor) VALUES (%s,%s,%s,%s)"),
+        (order["customer"], order["at"], order["id"], order["total"]))
+    batch.add(SimpleStatement(
+        "INSERT INTO orders_by_day (day, placed_at, order_id, customer_id) VALUES (%s,%s,%s,%s)"),
+        (order["at"].date(), order["at"], order["id"], order["customer"]))
+    session.execute(batch)
+
+# SAI when a lookup genuinely needs a different column, not a classic secondary index
+session.execute("""
+CREATE CUSTOM INDEX IF NOT EXISTS orders_by_email
+ON customers (email) USING 'StorageAttachedIndex'
+""")''',
+   'lang': 'python'},
   {'name': 'The write path: commitlog, memtable, SSTables',
-   'body': 'A write goes to the commitlog on disk for durability, then into an in-memory memtable, and only later is flushed to an immutable SSTable. That is why writes are fast and why they never fail on a read-modify-write conflict: an insert and an update are both just a new version of a cell with a timestamp, appended. Conflicts are resolved last-write-wins by that timestamp at read time. The cost moves to the background: memtables flush, SSTables accumulate, compaction merges them. A cluster that is fine on writes can still fall over when compaction cannot keep up.',
-   'lang': 'bash',
-   'code': """# What the write path looks like from the outside
-nodetool tablestats app.events_by_user | egrep 'SSTable count|Memtable|Compacted'
-nodetool compactionstats            # is compaction keeping up?
-nodetool tpstats | egrep 'Mutation|Compaction'   # dropped mutations = overload
+   'body': "A write goes to the commitlog on disk for durability, then into an in-memory memtable, and only later is flushed to an immutable SSTable on disk. That is why writes are fast and predictable: an append to a log and a memory write, with no read, no seek and no lock on a row someone else may hold. Reads have to look in the memtable and in every SSTable that might hold the key, which is why the read path needs the bloom filters and the key cache to stay fast, and why too many SSTables is a performance problem rather than a storage one. Compaction merges SSTables in the background, dropping overwritten values and expired tombstones, and it competes with reads and writes for disk, which is the tuning trade-off that matters: more compaction threads make reads faster and writes slower. The practical rule is to watch pending compactions, because a cluster with a growing backlog is a cluster whose reads are about to get slower.",
+   'code': r'''# the write path in one picture, then the counters that show it working
+# client -> coordinator -> commitlog (durable) -> memtable (memory) -> flush -> SSTable (immutable)
 
-# Flush a memtable to disk by hand (a restart does this anyway)
-nodetool flush app events_by_user
+from cassandra.cluster import Cluster
+cluster = Cluster(["10.0.1.11"])
+session = cluster.connect()
 
-# The commitlog is the durability guarantee; losing it loses unflushed writes
-grep -E 'commitlog|CommitLog' /etc/cassandra/cassandra.yaml | head"""},
+# per-table write and read behaviour, from the table's own metrics
+for row in session.execute("""
+    SELECT table_name,
+           writes, reads,
+           sstable_count,            -- too many means compaction is behind
+           compaction_bytes_written,
+           bloom_filter_false_positives / GREATEST(bloom_filter_false_ratio, 0.000001) AS approx_checks
+    FROM system_views.tables
+    WHERE keyspace_name = 'orders'
+"""):
+    print(row.table_name, "writes", row.writes, "sstables", row.sstable_count)
+
+# and the cluster-wide backlog that predicts a slow read path
+for row in session.execute("SELECT * FROM system_views.compaction_history LIMIT 5"):
+    print(row.id, row.bytes_in, row.bytes_out)''',
+   'lang': 'python'},
   {'name': 'Tombstones: the delete that never ends',
-   'body': 'A delete does not remove bytes. It writes a tombstone: a marker that says everything older than this is gone. Reads must scan tombstones and skip what they cover, so a partition full of them gets slower with every delete, and gc_grace_seconds is how long the tombstone stays before repair is trusted to have propagated it. Deleting a row and re-inserting the same key creates a tombstone plus a new version, and a queue-shaped table where you delete the head after reading it will eventually read slower and slower. Set a TTL instead, and the row expires without your application writing a tombstone per row.',
-   'lang': 'sql',
-   'code': """-- A delete writes a tombstone, not a hole.
-DELETE FROM events_by_user WHERE user_id = ? AND event_time = ?;
+   'body': "A delete does not remove bytes: it writes a tombstone, a marker saying everything older than this is gone, and the data stays on disk until compaction can safely drop both. Until then every read that touches the range has to skip the tombstone, and a partition with thousands of them makes a read that should take a millisecond take a second, which shows up as a warning in the log about tombstones scanned. The usual cause is a queue-shaped table: rows are written and deleted as work is processed, so the partition fills with tombstones and never compacts fast enough. The fixes are structural rather than tuning. Use a TTL instead of a delete when the data is temporary, so expiry is a single property rather than a marker per row. Delete whole partitions rather than individual rows where the model allows it. And keep partitions small, because compaction can drop a tombstone only once the whole partition is compacted, so a big partition holds its tombstones longer.",
+   'code': r'''-- a work queue with a TTL: expiry instead of a tombstone per row
+CREATE TABLE work_queue (
+  shard      tinyint,
+  task_id    timeuuid,
+  payload    text,
+  claimed_by text,
+  PRIMARY KEY ((shard), task_id)
+) WITH default_time_to_live = 86400          -- a day, then the row is gone without a delete
 
--- A TTL lets the row expire on its own, and the marker is written once
--- per SSTable at compaction rather than once per row by your app.
-INSERT INTO sessions (id, data) VALUES (?, ?) USING TTL 86400;
+-- the pattern that fills a partition with tombstones: insert, delete, insert, delete
+DELETE FROM work_queue WHERE shard = 3 AND task_id = 5a1b2c3d-0000-11ee-8000-000000000000;
 
--- See the damage: high tombstone counts mean reads scan dead rows.
-SELECT * FROM system_views.sstable_tasks LIMIT 10;
-nodetool tablestats app.events_by_user | grep -i tombstone"""},
+-- and the check: a read that has to scan too many tombstones logs a warning
+-- WARN Tombstones scanned: 100001, cells scanned: 120000, partition (shard=3)
+SELECT * FROM work_queue WHERE shard = 3 LIMIT 100;
+
+-- when a delete is genuinely needed, delete the partition, not the row
+DELETE FROM work_queue WHERE shard = 3;''',
+   'lang': 'sql'},
   {'name': 'Timeouts, retries and overload',
-   'body': 'Cassandra clients have a read timeout and a write timeout, and the coordinator has its own. When a node is slow, the coordinator times out, the client retries, and the retry arrives at a cluster that is already behind, which is how a small slowdown becomes an outage. Retries need a budget, backoff and jitter, and writes need to be idempotent so a retry that actually succeeded does not create a second row. The driver also tracks which nodes are down and avoids them, but it will still send a request to a node that is up and overloaded, so the timeout is your only defence.',
-   'lang': 'python',
-   'code': """from cassandra.cluster import Cluster, ExecutionProfile, EXEC_PROFILE_DEFAULT
-from cassandra.policies import ExponentialReconnectionPolicy, RoundRobinPolicy
+   'body': "Cassandra clients have a read timeout and a write timeout, and the coordinator has its own, so a slow request can time out at three different layers and each one means something different. A client read timeout usually means the coordinator is waiting on replicas; a write timeout means the write may have succeeded on some replicas and not others, which is why a blind retry of a write is how duplicates appear. The rule that keeps this survivable is to retry with backoff and jitter, and to make the write idempotent so a retry is harmless, which for Cassandra means writing the same primary key with the same values rather than appending. Overload has a signature worth recognising: latency rises, the coordinator's request queue fills, and retries multiply the load that caused the problem. The circuit breaker and the bounded retry budget are the answer, plus a driver-level token-aware policy so requests go to a replica that holds the data rather than to a random node.",
+   'code': r'''import random, time
+from cassandra import OperationTimedOut, WriteTimeout
+from cassandra.cluster import Cluster
+from cassandra.policies import (DCAwareRoundRobinPolicy, TokenAwarePolicy,
+                                ExponentialReconnectionPolicy, RetryPolicy)
 
-profile = ExecutionProfile(
-    load_balancing_policy=RoundRobinPolicy(),
-    request_timeout=5.0,             # fail fast, do not pile up
-    consistency_level=ConsistencyLevel.LOCAL_QUORUM,
+cluster = Cluster(
+    ["10.0.1.11", "10.0.1.12"],
+    load_balancing_policy=TokenAwarePolicy(DCAwareRoundRobinPolicy(local_dc="ap-south-1")),
+    reconnection_policy=ExponentialReconnectionPolicy(1.0, 60.0),
+    default_timeout=5.0,
 )
-cluster = Cluster(['10.0.1.11', '10.0.1.12'],
-                  execution_profiles={EXEC_PROFILE_DEFAULT: profile},
-                  reconnection_policy=ExponentialReconnectionPolicy(1.0, 60.0))
-session = cluster.connect('app')
+session = cluster.connect("orders")
 
-# A retry must be safe: same primary key, same timestamp, so it overwrites
-# rather than duplicating. Never retry a counter update blindly.
-try:
-    session.execute(stmt, params)
-except Exception as e:
-    # count it, back off, and give the caller a decision, not a loop
-    metrics.increment('cassandra.write_error')
-    raise"""},
+def write_idempotent(stmt, params, attempts=4):
+    """The same primary key and the same values, so a retry cannot duplicate anything."""
+    for i in range(attempts):
+        try:
+            return session.execute(stmt, params, timeout=5.0)
+        except (OperationTimedOut, WriteTimeout) as e:
+            if i == attempts - 1:
+                raise
+            time.sleep(min(8, 2 ** i) * (0.5 + random.random()))''',
+   'lang': 'python'},
+  {'name': 'Hinted handoff and read repair',
+   'body': "Two mechanisms make Cassandra eventually consistent without a coordinator that tracks state. Hinted handoff covers a write that reaches a replica which is down: the coordinator stores a hint and replays it when the node returns, so a short outage costs nothing visible, and a long one, past the hint window, costs a repair. Read repair runs on the read path: when a read at a consistency level that contacts several replicas finds them disagreeing, it returns the newest value and writes it back to the ones that were stale, which fixes the row that was read and nothing else. Together they mean a cluster converges on the rows people touch, and the rows nobody touches stay divergent until a full repair runs, which is why anti-entropy repair is a scheduled operation rather than a nice-to-have. Watch hinted handoff as a leading indicator: a growing hint count means a node has been unreachable long enough that the window is at risk.",
+   'code': r'''# what hinted handoff and repair are doing right now
+from cassandra.cluster import Cluster
+cluster = Cluster(["10.0.1.11"])
+session = cluster.connect()
+
+for row in session.execute("""
+    SELECT address, endpoints_hinted, hints_in_progress, total_hints
+    FROM system_views.hints
+"""):
+    print(row.address, "endpoints", row.endpoints_hinted,
+          "in progress", row.hints_in_progress, "total", row.total_hints)
+
+# anti-entropy repair is scheduled, not hoped for: per keyspace, in a window
+# nodetool repair -pr --full orders          # -pr: one replica per range, not all of them
+# nodetool repair_admin list                 # what is running and when it last completed
+for row in session.execute("SELECT * FROM system_views.repair_history LIMIT 10"):
+    print(row.keyspace_name, row.status, row.finished_at)''',
+   'lang': 'python'},
+  {'name': 'Capacity planning and monitoring',
+   'body': "Capacity in Cassandra is decided by three numbers: data size per node, read and write throughput per node, and the headroom to survive losing one. Start from the data, since the rule of thumb is to keep a node under about a terabyte and a cluster sized so that losing a node leaves every remaining node within its limits. Compaction needs disk too, so plan for the compaction working space on top of the data, which is the number that surprises teams during a repair. Then throughput, where the metrics that matter are read and write latency at the percentile rather than the mean, the pending compaction tasks, the number of SSTables per read, and the tombstone counts. The other half is the operational calendar: repair, snapshot and cleanup, each of which competes with production traffic, so they belong in a schedule with a window rather than in someone's memory. A cluster that is at sixty percent disk and has a repair that has never completed is a cluster with a date on it.",
+   'code': r'''# the four numbers that predict trouble, from the cluster itself
+from cassandra.cluster import Cluster
+cluster = Cluster(["10.0.1.11"])
+session = cluster.connect()
+
+# 1. disk headroom per node, including compaction working space
+for row in session.execute("SELECT * FROM system_views.disk_usage"):
+    used_pct = 100 * row.used_bytes / max(1, row.total_bytes)
+    print(row.address, f"{used_pct:.1f}% used, {row.total_bytes / 1e12:.2f} TB total")
+
+# 2. compaction backlog: a growing count is a read-latency problem in the making
+for row in session.execute("SELECT * FROM system_views.compaction_history LIMIT 5"):
+    print("compaction", row.id, row.bytes_in, "->", row.bytes_out)
+
+# 3. latency at the tail, not the mean
+for row in session.execute("""
+    SELECT keyspace_name, table_name, p99_read_latency, p99_write_latency
+    FROM system_views.tables WHERE keyspace_name = 'orders'
+"""):
+    print(row.table_name, "p99 read", row.p99_read_latency, "p99 write", row.p99_write_latency)
+
+# 4. tombstones, which are the usual cause of a slow read nobody can explain
+print(session.execute("SELECT * FROM system_views.sstable_tasks LIMIT 5").all())''',
+   'lang': 'python'},
+  {'name': 'Anti-patterns',
+   'body': "The failure modes in Cassandra are well documented and all of them come from treating it like a relational database. A queue built from a table with a delete per processed row fills the partition with tombstones until reads time out. A monotonically increasing partition key, a timestamp or a sequence, puts every write on one node and leaves the rest idle. ALLOW FILTERING in production is a scan of the whole cluster disguised as a query, and it works in staging because staging has a thousand rows. A large partition from a low-cardinality key, a boolean or a status, means one partition holds most of the data and one node serves most of the reads. A batch used to group unrelated writes is slower than separate writes and buys nothing, since a batch is atomic only within a partition. And modelling before knowing the queries produces a schema that needs a new table for every screen, which is a data migration per feature.",
+   'code': r'''-- each of these works on a small dataset and fails on a real one
+-- 1. ALLOW FILTERING: a full scan of every node
+SELECT * FROM orders_by_customer WHERE total_minor > 100000 ALLOW FILTERING;
+
+-- 2. a low-cardinality partition key: one partition holds everything
+CREATE TABLE events_by_status (
+  status varchar,        -- 'new', 'done': two partitions for millions of rows
+  ts     timestamp,
+  PRIMARY KEY ((status), ts)
+);
+
+-- 3. a monotonic key: every write lands on the same node
+CREATE TABLE events_by_time (
+  created_at timestamp PRIMARY KEY,     -- increasing, so the token increases too
+  payload    text
+);
+
+-- what to do instead: a bucketed, high-cardinality key, and one table per real query
+CREATE TABLE events_by_tenant_day (
+  tenant_id uuid,
+  day       date,
+  ts        timestamp,
+  event_id  uuid,
+  payload   text,
+  PRIMARY KEY ((tenant_id, day), ts, event_id)
+) WITH CLUSTERING ORDER BY (ts DESC);''',
+   'lang': 'sql'},
  ],
  'worked': [
   {'title': 'Modelling a chat app from the queries',
