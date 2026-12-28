@@ -94,7 +94,7 @@ function counts(cats) {
 function readCSV(url, bundled) {
   // a cache buster keeps a cell he just edited from being served from Google's cache
   var bust = url.indexOf("docs.google.com") > -1 ? (url + "&_=" + Date.now()) : url;
-  return fetch(bust, { cache: "no-store" })
+  var work = fetch(bust, { cache: "no-store" })
     .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.text(); })
     .then(function (txt) {
       if (!txt || txt.indexOf(",") === -1) throw new Error("not csv");
@@ -102,6 +102,10 @@ function readCSV(url, bundled) {
       if (!cats || !cats.length) throw new Error("empty");
       return cats;
     });
+  // a hung request must not hold up the page: fail after 3s so the fallback runs
+  return Promise.race([work, new Promise(function (_, reject) {
+    setTimeout(function () { reject(new Error("timeout")); }, 3000);
+  })]);
 }
 
 function getData() {
@@ -636,7 +640,7 @@ function viewDeep(slug) {
 function route() {
   main.classList.remove("deep-shell");
   var seg = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
-  getData().then(function (data) {
+  function paint(data) {
     if (document.body.dataset.skill) {
       if (window.DEEP && window.DEEP[document.body.dataset.skill]) return viewDeep(document.body.dataset.skill);
       return viewSkill(data, document.body.dataset.skill);
@@ -650,6 +654,13 @@ function route() {
     }
     if (seg[0] === "portfolio") return viewPortfolio(data);
     return viewHome(data);
+  }
+  getData().then(paint).catch(function () {
+    // a slow or failed sheet fetch must never leave the page blank
+    var b = window.SKILLS_DATA || { categories: [], stages: [] };
+    var d = { categories: b.categories, stages: b.stages, source: "built in" };
+    try { d.counts = counts(d.categories); paint(d); }
+    catch (e) { main.innerHTML = '<p class="empty">This page did not load. Reload to try again.</p>'; }
   });
   window.scrollTo(0, 0);
 }
