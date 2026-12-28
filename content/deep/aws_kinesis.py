@@ -17,110 +17,305 @@ PAGE = {
  },
  'concepts': [
   {'name': 'Streams, shards and the unit of parallelism',
-   'body': 'A stream is a set of shards. Each shard has an ingest limit and a read limit, so the number of shards is both your write capacity and the maximum number of consumers that can read in parallel without contending. More shards cost more and raise parallelism; fewer shards are cheaper and cap you. Records are ordered within a shard and not across shards, so any ordering guarantee you need has to fit inside one partition key.',
-   'lang': 'python',
-   'code': """import boto3
+   'body': "A stream is a set of shards, and the shard is the only unit that matters. Each shard accepts up to 1 MB or 1,000 records per second, and serves up to 2 MB per second of reads shared across every consumer reading it. Records are ordered inside a shard and not across shards, so any ordering guarantee you need has to fit within one partition key. The number of shards is therefore three things at once: your write capacity, your read capacity and your maximum consumer parallelism, since one shard can only be processed by one worker at a time in the shared model. Capacity comes in two modes. Provisioned mode has a fixed shard count you reshard by splitting or merging, which is a manual operation with a window where the parent shard stays open. On-demand mode scales with observed traffic and removes that operation, at a higher price per unit and with its own ramp limit, so a sudden tenfold spike still throttles briefly. Size from the write rate and the record size, then add shards for headroom rather than for the average.",
+   'code': r'''import boto3
+
 kinesis = boto3.client("kinesis", region_name="ap-south-1")
 
-# A shard is the unit: write capacity, read capacity, ordering, parallelism
-resp = kinesis.describe_stream_summary(StreamName="clicks")
-for s in resp["StreamDescriptionSummary"]["OpenShards"]:
-    print(s["ShardId"], s["HashKeyRange"])
+summary = kinesis.describe_stream_summary(StreamName="clicks")["StreamDescriptionSummary"]
+print(summary["StreamModeDetails"]["StreamMode"], summary["OpenShardCount"])
 
-# Sizing from the write rate, not from the record count
-# 1,000 records/s at 1 KB each = 1 MB/s = 1 shard of the 1 MB/s ingest limit"""},
+# sizing from bytes and records per second, the two limits a shard enforces
+RECORD_BYTES = 800
+PER_SECOND = 4_000
+shards_for_bytes = (RECORD_BYTES * PER_SECOND) / (1024 * 1024)     # 1 MB/s per shard
+shards_for_records = PER_SECOND / 1_000                            # 1,000 records/s per shard
+print("shards needed:", max(shards_for_bytes, shards_for_records))
+
+# provisioned mode: change the count, then wait for the stream to become active
+kinesis.update_shard_count(StreamName="clicks", TargetShardCount=8, ScalingType="UNIFORM_SCALING")
+waiter = kinesis.get_waiter("stream_exists")
+waiter.wait(StreamName="clicks")''',
+   'lang': 'python'},
   {'name': 'Partition keys and the hot shard',
-   'body': 'The partition key is hashed to a 128-bit value and mapped to a shard by range. A key that appears in almost every record, like a constant or a small set of device ids, concentrates traffic on one shard, and that shard throttles while the rest sit idle. The fix is a key with high cardinality that still preserves the ordering you need: session id, order id, or a synthetic key with a random suffix when ordering does not matter. Watch per-shard write rates, because the aggregate number hides a hot shard completely.',
-   'lang': 'python',
-   'code': """# Bad: a constant key puts every record on one shard
-kinesis.put_record(StreamName="clicks", PartitionKey="web", Data=payload)
+   'body': "The partition key is hashed with MD5 into a 128-bit value and mapped onto the shard whose hash key range contains it, so the key decides the shard for the life of the record. A key with low cardinality concentrates traffic: a constant key sends every record to one shard, which throttles at 1 MB per second while the other seven sit idle, and the stream-level metric looks healthy because it averages them. The fix depends on what you need to preserve. If ordering per session matters, use the session id: high cardinality and the ordering you actually want. If ordering does not matter, add a random suffix or use a synthetic key so the write spreads. If you must pin a record to a shard, the API takes an explicit hash key, which is a tool for special cases and a footgun for normal ones. Then watch the per-shard metrics, because the aggregate number cannot show you a hot shard, and the first symptom of one is throttling on writes that the overall throughput says should fit.",
+   'code': r'''import json, random, uuid
+import boto3
 
-# Good: high cardinality, and ordering per session is preserved
-kinesis.put_record(StreamName="clicks", PartitionKey=session_id, Data=payload)
+kinesis = boto3.client("kinesis", region_name="ap-south-1")
 
-# When ordering does not matter, spread deliberately
-import random
-kinesis.put_record(StreamName="clicks", PartitionKey=f"{shard_hint}-{random.randint(0, 9)}", Data=payload)"""},
+def put(record: dict, session_id: str, ordered: bool) -> None:
+    if ordered:
+        key = session_id                        # ordering per session, high cardinality
+    else:
+        key = f"{record['type']}-{random.randrange(16)}"   # spread when order is irrelevant
+    kinesis.put_record(StreamName="clicks", PartitionKey=key,
+                       Data=json.dumps(record).encode())
+
+put({"type": "view", "sku": "A1"}, session_id=str(uuid.uuid4()), ordered=True)
+put({"type": "ping"}, session_id="", ordered=False)
+
+# the per-shard view that shows a hot shard the stream average hides
+cw = boto3.client("cloudwatch", region_name="ap-south-1")
+for shard in kinesis.describe_stream(StreamName="clicks")["StreamDescription"]["Shards"]:
+    if shard["SequenceNumberRange"].get("EndingSequenceNumber"):
+        continue                            # closed shards keep their metrics forever
+    stats = cw.get_metric_statistics(
+        Namespace="AWS/Kinesis", MetricName="IncomingBytes", Period=300,
+        StartTime="2026-12-28T00:00:00Z", EndTime="2026-12-28T01:00:00Z",
+        Statistics=["Average"], Dimensions=[{"Name": "ShardId", "Value": shard["ShardId"]},
+                                            {"Name": "StreamName", "Value": "clicks"}])
+    print(shard["ShardId"], shard["HashKeyRange"], stats["Datapoints"])''',
+   'lang': 'python'},
   {'name': 'Producers: PutRecord, PutRecords and the KPL',
-   'body': 'PutRecord writes one record and returns the shard and sequence number. PutRecords writes up to five hundred in one call and returns a per-record result, where a partial failure is normal and must be retried individually. The Kinesis Producer Library batches, compresses and retries for you, at the cost of added latency and another component to run. Whichever you use, the producer must handle throttling with backoff and must not silently drop records on a partial failure. Throttling here is a per-shard condition, so a retry storm aimed at a hot shard makes it worse; jitter and a bounded budget are not optional.',
-   'lang': 'python',
-   'code': """# Batch writes: some records can fail while others succeed
-resp = kinesis.put_records(StreamName="clicks", Records=[
-    {"PartitionKey": k, "Data": v} for k, v in batch
-])
-failed = [r for r in resp["Records"] if "ErrorCode" in r]
-for i, r in enumerate(resp["Records"]):
-    if "ErrorCode" in r:
-        retry_later(batch[i])   # ProvisionedThroughputExceededException is per record
+   'body': "PutRecord writes one record and returns the shard id and a sequence number, which is the only durable receipt you get. PutRecords writes up to five hundred records or five megabytes in one call and returns one result per record, and a partial failure is normal: some records succeed while others come back with a throughput error, so a producer that checks only the HTTP status has silently dropped data. Retry exactly the failed entries, with jitter and a bounded attempt count, and never re-send the whole batch, because the successful records would be written twice. The Kinesis Producer Library sits in front of this with aggregation, compression and retries, at the cost of a Java process and added latency before a record is visible. Lambda and the SDK's own retries cover the small cases. Whatever the producer, records are bytes and Kinesis does not deduplicate them, so a retry after a timeout can write the same record twice and the consumer has to cope.",
+   'code': r'''import json, random, time
+import boto3
+from botocore.exceptions import ClientError
 
-# Never assume a 200 means every record landed"""},
+kinesis = boto3.client("kinesis", region_name="ap-south-1")
+
+def put_batch(records: list[dict], attempts: int = 5) -> list[dict]:
+    pending = records
+    for i in range(attempts):
+        resp = kinesis.put_records(StreamName="clicks", Records=[
+            {"PartitionKey": r["key"], "Data": json.dumps(r["body"]).encode()} for r in pending])
+        failed = [(pending[j], out["ErrorCode"])
+                  for j, out in enumerate(resp["Records"]) if "ErrorCode" in out]
+        if not failed:
+            return []
+        print(f"attempt {i + 1}: {len(failed)} of {len(pending)} failed, retrying")
+        pending = [rec for rec, _ in failed]        # retry only the failures
+        time.sleep(min(10, 2 ** i) * (0.5 + random.random()))
+    return pending                                   # hand the rest to a dead letter path
+
+left = put_batch([{"key": "s1", "body": {"type": "view"}} for _ in range(3)])
+print("unwritten:", left)''',
+   'lang': 'python'},
   {'name': 'Consumers: shared throughput and enhanced fan-out',
-   'body': 'By default all consumers of a shard share its read throughput, so a second consumer halves the first one speed. Enhanced fan-out gives each registered consumer its own dedicated throughput per shard, which is what you need when several services read the same stream at full speed. The cost is per consumer per shard, so it is a deliberate choice, not a default. With the shared model, adding a consumer is a capacity change, not a free addition.',
-   'lang': 'python',
-   'code': """# Shared throughput: two consumers split one shard read limit
-shard_iterator = kinesis.get_shard_iterator(
-    StreamName="clicks", ShardId=shard_id, ShardIteratorType="LATEST"
-)["ShardIterator"]
+   'body': "By default every consumer of a shard shares its 2 MB per second read allowance and its five GetRecords calls per second, so a second consumer does not get a second budget, it halves the first one. That is fine for one application and painful the moment a second team wants the same stream, because the two now compete and both see lag. Enhanced fan-out gives each registered consumer its own 2 MB per second per shard, pushed over HTTP/2 rather than polled, which removes the contention and the polling latency at a cost per consumer per shard. Lambda's event source mapping is the cheapest consumer to operate: it polls for you, batches records, retries a batch on failure and can bisect a batch to isolate a poison record. Its knobs matter, though, since batch size, the parallelisation factor and the on-failure destination decide both throughput and how much work a single bad record can destroy. Understand which model you are on before you add the third consumer.",
+   'code': r'''import boto3
 
-resp = kinesis.get_records(ShardIterator=shard_iterator, Limit=1000)
-for rec in resp["Records"]:
-    handle(rec["PartitionKey"], rec["Data"])
-shard_iterator = resp["NextShardIterator"]   # always advance, never reuse
+kinesis = boto3.client("kinesis", region_name="ap-south-1")
 
-# Enhanced fan-out: register a consumer, then subscribe over HTTP/2
-kinesis.register_stream_consumer(StreamARN=arn, ConsumerName="alerts")"""},
-  {'name': 'Checkpointing and at-least-once processing',
-   'body': 'Kinesis does not track what a consumer has read. You track it: store a checkpoint, usually a sequence number, in DynamoDB or a database, and resume from there after a restart. Because a crash can happen after processing and before checkpointing, delivery is at least once, so the consumer must be idempotent or deduplicate on a record id. The KCL does the checkpointing for you with a lease table per shard, which is the part worth understanding before you use it: two workers must never own the same shard.',
-   'lang': 'python',
-   'code': """# At-least-once: process, then checkpoint. A crash between the two replays the record.
-for rec in records:
-    process_once(rec)                 # idempotent: keyed on rec["SequenceNumber"]
-checkpoint_table.put_item(Item={"shard": shard_id, "seq": last_seq, "lease_until": ts + 30})
-
-# Resume from the stored position instead of LATEST or TRIM_HORIZON
+# shared throughput: read in a loop, always advance the iterator
+shard_id = kinesis.describe_stream(StreamName="clicks")["StreamDescription"]["Shards"][0]["ShardId"]
 it = kinesis.get_shard_iterator(StreamName="clicks", ShardId=shard_id,
-    ShardIteratorType="AFTER_SEQUENCE_NUMBER", StartingSequenceNumber=last_seq)["ShardIterator"]"""},
+                                ShardIteratorType="LATEST")["ShardIterator"]
+while it:
+    resp = kinesis.get_records(ShardIterator=it, Limit=1000)
+    for rec in resp["Records"]:
+        handle(rec["PartitionKey"], rec["Data"])
+    it = resp["NextShardIterator"]          # None after retention expires the iterator
+    if resp["MillisBehindLatest"] > 60_000:
+        print("falling behind:", resp["MillisBehindLatest"])
+
+# enhanced fan-out: register the consumer once, then subscribe per shard
+consumer = kinesis.register_stream_consumer(StreamName="clicks",
+                                            ConsumerName="search-indexer")["Consumer"]
+print(consumer["ConsumerARN"], consumer["ConsumerStatus"])
+# the consumer then reads with SubscribeToShard over HTTP/2, 2 MB/s per shard, per consumer''',
+   'lang': 'python'},
+  {'name': 'Checkpointing and at-least-once processing',
+   'body': "Kinesis does not track what a consumer has read. There is no committed offset on the broker, only a sequence number on each record and an iterator you hold, so the consumer owns its position and its duplicates. The usual pattern is a checkpoint table, keyed by shard, holding the last sequence number processed, written after the work is done rather than before. Because a crash can happen between processing and checkpointing, delivery is at least once: the record is replayed and processed twice, so every write must be idempotent or deduplicated on a record identifier. Checkpoint every batch or every few seconds, not every record, because the write is the expensive part, and accept a window of duplicates in exchange. The Kinesis Client Library does this for you with a DynamoDB lease table, one lease per shard, and the property worth understanding is that a lease has an owner and an expiry: two workers must never hold the same shard, and a worker that dies must lose its lease before another takes over.",
+   'code': r'''import boto3, time
+
+kinesis = boto3.client("kinesis", region_name="ap-south-1")
+ddb = boto3.resource("dynamodb", region_name="ap-south-1").Table("kinesis_checkpoints")
+
+def checkpoint(shard_id: str, seq: str, owner: str) -> None:
+    ddb.put_item(Item={"shard": shard_id, "seq": seq, "owner": owner,
+                       "lease_until": int(time.time()) + 30})
+
+def resume(shard_id: str):
+    row = ddb.get_item(Key={"shard": shard_id}).get("Item")
+    if row and row["lease_until"] > int(time.time()):
+        return kinesis.get_shard_iterator(StreamName="clicks", ShardId=shard_id,
+            ShardIteratorType="AFTER_SEQUENCE_NUMBER", StartingSequenceNumber=row["seq"])["ShardIterator"]
+    return kinesis.get_shard_iterator(StreamName="clicks", ShardId=shard_id,
+                                      ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
+
+def run(shard_id: str, owner: str) -> None:
+    it = resume(shard_id)
+    while it:
+        resp = kinesis.get_records(ShardIterator=it, Limit=500)
+        for rec in resp["Records"]:
+            write_once(rec["SequenceNumber"], rec["Data"])   # idempotent: same seq, same row
+        if resp["Records"]:
+            checkpoint(shard_id, resp["Records"][-1]["SequenceNumber"], owner)
+        it = resp["NextShardIterator"]''',
+   'lang': 'python'},
   {'name': 'Retention, replay and the 24 hour default',
-   'body': 'Records are retained for 24 hours by default, extendable to seven days and in some configurations longer, and then they are gone. That window is your replay budget: if a consumer has a bug, you have until the records expire to fix it and reprocess from an earlier iterator. A consumer that falls further behind than the retention window loses data permanently, which is why iterator age, not throughput, is the metric to alert on. Replay is also how you rebuild a derived table without re-ingesting from the source.',
-   'lang': 'python',
-   'code': """# Extend retention before you need it, not after
+   'body': "Records live in the stream for 24 hours by default, and the retention period can be raised to a week or, on current limits, to a year, at a cost. That window is your replay budget and nothing else. If a consumer has a bug, you have until the records expire to fix it and reprocess from an earlier iterator, and a consumer that falls further behind than the window loses data permanently with no error at all: the iterator simply expires. That is why iterator age, not throughput, is the metric to alarm on. Replay is also how a derived table gets rebuilt, a search index gets reindexed, or a new consumer gets a backfill without asking the source system for anything. Two constraints to plan around. Replay costs read throughput that live consumers are also using, so a large backfill competes with production unless the stream has spare shards or fan-out consumers. And Firehose is not replayable, so a pipeline that needs reprocessing has to keep the stream in front of it.",
+   'code': r'''import boto3
+from datetime import datetime, timedelta
+
+kinesis = boto3.client("kinesis", region_name="ap-south-1")
+
+# raise retention before you need it, and never above what you are willing to pay for
 kinesis.increase_stream_retention_period(StreamName="clicks", RetentionPeriodHours=168)  # 7 days
 
-# Replay from the beginning of the retention window
-it = kinesis.get_shard_iterator(StreamName="clicks", ShardId=shard_id,
-    ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
+def replay(shard_id: str, since: datetime, stop_at: datetime):
+    it = kinesis.get_shard_iterator(StreamName="clicks", ShardId=shard_id,
+                                    ShardIteratorType="AT_TIMESTAMP",
+                                    Timestamp=since)["ShardIterator"]
+    seen = 0
+    while it:
+        resp = kinesis.get_records(ShardIterator=it, Limit=1000)
+        for rec in resp["Records"]:
+            if rec["ApproximateArrivalTimestamp"] > stop_at:
+                print("reached the end of the replay window after", seen, "records")
+                return seen
+            handle(rec["Data"])
+            seen += 1
+        it = resp["NextShardIterator"]
 
-# Alert on this, per shard: milliseconds behind the tip of the stream
-cw = boto3.client("cloudwatch")
-cw.get_metric_statistics(Namespace="AWS/Kinesis", MetricName="GetRecords.IteratorAgeMilliseconds",
-    Dimensions=[{"Name": "StreamName", "Value": "clicks"}], Period=60, Statistics=["Maximum"],
-    StartTime=since, EndTime=now)"""},
+replay("shardId-000000000000", datetime.utcnow() - timedelta(days=6), datetime.utcnow())''',
+   'lang': 'python'},
   {'name': 'Firehose: buffering and delivery to S3',
-   'body': 'Kinesis Data Firehose is the delivery service next to the stream: it buffers records by size or time, optionally transforms them with a Lambda, and writes them to S3, Redshift or OpenSearch. The buffer hints decide your latency and your file count: a small buffer means many small objects and slow downstream queries, a large buffer means fresher data waits. Firehose is not a stream you can replay from, so anything that needs ordered per-key processing or replay belongs in Data Streams.',
-   'lang': 'python',
-   'code': """firehose = boto3.client("firehose", region_name="ap-south-1")
+   'body': "Firehose is the delivery service beside the stream: it takes records, buffers them by size or by time, optionally runs a Lambda transform or a format conversion, and writes them to S3, Redshift, OpenSearch or a third party. The buffer hints are the decision that shapes everything downstream. A small buffer flushes often, which gives you many small objects and a slow, expensive query layer. A large buffer gives fewer, larger objects and a delay before the data is queryable. Firehose also does the tedious parts well: dynamic partitioning into date or tenant prefixes, Parquet conversion so Athena reads a fraction of the bytes, and an error prefix where records that failed the transform are kept instead of dropped. The limits to design around are that it is at least once, so a destination can receive duplicates, and that it is not a stream you can replay, so anything needing ordered per-key processing or reprocessing belongs in Data Streams with Firehose as one consumer.",
+   'code': r'''import boto3
+
+firehose = boto3.client("firehose", region_name="ap-south-1")
+
 firehose.create_delivery_stream(
     DeliveryStreamName="clicks-to-s3",
     DeliveryStreamType="KinesisStreamAsSource",
-    KinesisStreamSourceConfiguration={"KinesisStreamARN": stream_arn, "RoleARN": role_arn},
-    S3DestinationConfiguration={
-        "RoleARN": role_arn, "BucketARN": bucket_arn, "Prefix": "clicks/dt=!{timestamp:yyyy-MM-dd}/",
-        "BufferingHints": {"SizeInMBs": 128, "IntervalInSeconds": 300},   # latency vs file count
-    })"""},
+    KinesisStreamSourceConfiguration={"KinesisStreamARN": STREAM_ARN, "RoleARN": ROLE_ARN},
+    ExtendedS3DestinationConfiguration={
+        "RoleARN": ROLE_ARN,
+        "BucketARN": BUCKET_ARN,
+        # partitioned output: one prefix per hour, so a query scans one hour not one month
+        "Prefix": "clicks/dt=!{timestamp:yyyy-MM-dd}/hour=!{timestamp:HH}/",
+        "ErrorOutputPrefix": "errors/!{firehose:error-output-type}/",
+        "BufferingHints": {"SizeInMBs": 128, "IntervalInSeconds": 300},
+        "CompressionFormat": "UNCOMPRESSED",
+        "DataFormatConversionConfiguration": {          # write Parquet, not JSON
+            "Enabled": True,
+            "OutputFormatConfiguration": {"Serializer": {"ParquetSerDe": {}}},
+            "SchemaConfiguration": {"DatabaseName": "analytics", "TableName": "clicks",
+                                    "RoleARN": ROLE_ARN, "Region": "ap-south-1"},
+        },
+    })''',
+   'lang': 'python'},
   {'name': 'Monitoring: iterator age and the shard-level view',
-   'body': 'The metric that matters is GetRecords.IteratorAgeMilliseconds, per shard: how far behind the tip of the stream a consumer is. A rising age means the consumer cannot keep up, and if it crosses the retention window the data is lost. Write throttling shows as WriteProvisionedThroughputExceeded, which is either too few shards or a hot partition key. Read throttling shows as ReadProvisionedThroughputExceeded on the consumer side. Alert on the age and the throttles, and look at the per-shard breakdown, because stream-level averages hide both problems.',
-   'lang': 'python',
-   'code': """# The three alarms worth having
-# 1. Iterator age rising: the consumer is falling behind the retention window
-#    GetRecords.IteratorAgeMilliseconds, Maximum, per shard, threshold in minutes
-# 2. Write throttling: hot shard or undersized stream
-#    WriteProvisionedThroughputExceeded, Sum, per shard
-# 3. Read throttling: too many consumers on shared throughput
-#    ReadProvisionedThroughputExceeded, Sum, per shard
-cw.put_metric_alarm(AlarmName="clicks-iterator-age", Namespace="AWS/Kinesis",
-    MetricName="GetRecords.IteratorAgeMilliseconds", Statistic="Maximum", Period=60,
-    EvaluationPeriods=5, Threshold=600000, ComparisonOperator="GreaterThanThreshold",
-    Dimensions=[{"Name": "StreamName", "Value": "clicks"}], AlarmActions=[topic_arn])"""},
+   'body': "Three metrics cover almost every Kinesis incident. GetRecords.IteratorAgeMilliseconds, per shard, is how far behind the tip of the stream a consumer is: rising age means the consumer cannot keep up, and once it passes the retention period the data is gone. WriteProvisionedThroughputExceeded means either too few shards or one hot partition key, and the two look identical at the stream level, so the per-shard breakdown is what tells them apart. ReadProvisionedThroughputExceeded means too many consumers sharing a shard, which is the signal to move to enhanced fan-out. Beyond those, watch IncomingRecords and IncomingBytes for the capacity you actually need, and the consumer's own lag in records rather than milliseconds if the consumer is a Lambda, because the event source mapping exposes an age metric too. Alarm on the age with a threshold that leaves time to act, not at the retention boundary, and put the per-shard dimension into the dashboard rather than the alarm, since one hot shard will page you about the wrong thing.",
+   'code': r'''# the three alarms worth having, plus the consumer-side age Lambda exposes
+import boto3
+
+cw = boto3.client("cloudwatch", region_name="ap-south-1")
+
+def alarm(name: str, metric: str, stat: str, threshold: float, compare: str = "GreaterThanThreshold"):
+    cw.put_metric_alarm(
+        AlarmName=name, Namespace="AWS/Kinesis", MetricName=metric, Statistic=stat,
+        Period=300, EvaluationPeriods=3, Threshold=threshold, ComparisonOperator=compare,
+        Dimensions=[{"Name": "StreamName", "Value": "clicks"}],
+        TreatMissingData="notBreaching")
+
+alarm("clicks-iterator-age", "GetRecords.IteratorAgeMilliseconds", "Maximum", 900_000)
+alarm("clicks-write-throttle", "WriteProvisionedThroughputExceeded", "Sum", 1)
+alarm("clicks-read-throttle", "ReadProvisionedThroughputExceeded", "Sum", 1)
+
+# per shard, for the dashboard: a hot shard hides behind the stream average
+cw.get_metric_data(MetricDataQueries=[{
+    "Id": "in", "MetricStat": {"Metric": {"Namespace": "AWS/Kinesis", "MetricName": "IncomingBytes",
+     "Dimensions": [{"Name": "StreamName", "Value": "clicks"}]},
+     "Period": 60, "Stat": "Sum"}, "ReturnData": True}],
+    StartTime="2026-12-28T00:00:00Z", EndTime="2026-12-28T02:00:00Z")''',
+   'lang': 'python'},
+  {'name': 'Encryption',
+   'body': "Kinesis encrypts server-side with a KMS key you choose, or with the AWS-managed key for the service if you do not, and traffic to it is over TLS. Server-side encryption covers the shard storage and the transport inside the service, which satisfies most compliance requirements without a line of code, but the key policy is the part people forget: the producer needs kms:GenerateDataKey and kms:Decrypt on the key, and every consumer needs kms:Decrypt, so a policy that grants the stream but not the key fails with an access error that names the wrong resource. A customer-managed key is worth the operational cost when you need to revoke access to historical data by disabling one key, when the audit needs key usage logged, or when the data crosses a regulatory boundary. What server-side encryption does not do is protect against a compromised consumer with read permission, so personal data that should not be readable in bulk is either not put in the stream or is encrypted client-side before it is written, with the key kept out of the consumer's reach.",
+   'code': r'''import json
+import boto3
+
+kinesis = boto3.client("kinesis", region_name="ap-south-1")
+kms = boto3.client("kms", region_name="ap-south-1")
+
+# a customer managed key, with the grants producers and consumers actually need
+key = kms.create_key(Description="kinesis clicks")["KeyMetadata"]["KeyId"]
+kms.create_alias(AliasName="alias/kinesis-clicks", TargetKeyId=key)
+
+for principal in (PRODUCER_ROLE_ARN, CONSUMER_ROLE_ARN):
+    kms.put_key_policy(KeyId=key, PolicyName="default", Policy=json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [
+            {"Sid": "Producer", "Effect": "Allow", "Principal": {"AWS": PRODUCER_ROLE_ARN},
+             "Action": ["kms:GenerateDataKey", "kms:Decrypt"], "Resource": "*"},
+            {"Sid": "Consumer", "Effect": "Allow", "Principal": {"AWS": CONSUMER_ROLE_ARN},
+             "Action": ["kms:Decrypt"], "Resource": "*"},
+        ]}))
+
+kinesis.start_stream_encryption(StreamName="clicks", EncryptionType="KMS", KeyId=key)
+print(kinesis.describe_stream_summary(StreamName="clicks")["StreamDescriptionSummary"]["EncryptionType"])''',
+   'lang': 'python'},
+  {'name': 'Schema and record format',
+   'body': "A Kinesis record is a partition key, a sequence number, an approximate arrival timestamp and a blob of bytes up to one megabyte. There is no schema, no content type and no validation, which is freedom for the producer and a decade of pain for the consumers. Two decisions fix that. Pick an encoding that carries its own structure: JSON for readability and small volume, Avro or Protobuf for compactness and a contract, with compression applied per record because you pay for bytes on the wire and the consumer pays to decompress. And register the schema somewhere both sides can see, such as the Glue Schema Registry, with a compatibility rule that rejects an incompatible change at publish time rather than at 3am in a consumer. Whatever the format, add the fields the consumer will otherwise have to guess: an event id for deduplication, an event type, a schema version, and the timestamp of the event itself, distinct from the arrival time, because a replay delivers yesterday's events with today's arrival timestamps.",
+   'code': r'''import json, uuid
+from datetime import datetime, timezone
+from io import BytesIO
+
+import boto3
+from fastavro import schemaless_writer, parse_schema
+
+SCHEMA = parse_schema({
+    "type": "record", "name": "OrderPlaced", "namespace": "acme.events",
+    "fields": [{"name": "event_id", "type": "string"},
+               {"name": "event_type", "type": "string"},
+               {"name": "schema_version", "type": "int"},
+               {"name": "occurred_at", "type": "string"},
+               {"name": "order_id", "type": "string"},
+               {"name": "total_minor", "type": "long"}]})
+
+def encode(order: dict) -> bytes:
+    buf = BytesIO()
+    schemaless_writer(buf, SCHEMA, {
+        "event_id": str(uuid.uuid4()),            # consumers dedupe on this
+        "event_type": "order.placed",
+        "schema_version": 3,
+        "occurred_at": datetime.now(timezone.utc).isoformat(),
+        "order_id": order["id"],
+        "total_minor": order["total_minor"],
+    })
+    return buf.getvalue()
+
+kinesis = boto3.client("kinesis", region_name="ap-south-1")
+payload = encode({"id": "ord_01J8X4", "total_minor": 129900})
+print(len(payload), "bytes, well under the 1 MiB per-record limit")
+kinesis.put_record(StreamName="orders", PartitionKey="ord_01J8X4", Data=payload)''',
+   'lang': 'python'},
+  {'name': 'Managed Flink and analytics',
+   'body': "Two services answer the question what do I do with the stream, and they sit at different levels of power. A Lambda consumer handles one record or one batch at a time with no state of its own, which is right for enrichment, validation and writing to a database, and wrong for anything that needs to remember the last ten minutes. Managed Service for Apache Flink, which is where Kinesis Data Analytics went, runs a Flink or SQL application with real state: windowed aggregations, joins between two streams, sessionisation, and checkpointing that gives exactly-once semantics into the sink when the sink supports it. Choose by the question being asked. How many orders in the last five minutes per city is a window, so it is Flink. Is this record valid and what should it look like in the warehouse is a per-record transform, so it is Lambda. Flink costs a running application with CPU and memory whether or not data is flowing, so a small stream with one aggregation does not justify it, and a Lambda doing windowed aggregation by reading a database on every record is the expensive way to discover the same thing.",
+   'code': r'''# Flink SQL over a Kinesis stream: a tumbling window, watermarked, written back out
+CREATE TABLE clicks (
+  event_id STRING,
+  sku STRING,
+  occurred_at TIMESTAMP(3),
+  WATERMARK FOR occurred_at AS occurred_at - INTERVAL '5' SECOND
+) WITH (
+  'connector' = 'kinesis',
+  'stream' = 'clicks',
+  'aws.region' = 'ap-south-1',
+  'format' = 'json',
+  'scan.stream.initpos' = 'LATEST'
+);
+
+CREATE TABLE sku_counts (
+  window_start TIMESTAMP(3),
+  window_end   TIMESTAMP(3),
+  sku          STRING,
+  views        BIGINT
+) WITH (
+  'connector' = 'kinesis',
+  'stream' = 'sku-counts',
+  'aws.region' = 'ap-south-1',
+  'format' = 'json'
+);
+
+INSERT INTO sku_counts
+SELECT window_start, window_end, sku, COUNT(*) AS views
+FROM TABLE(TUMBLE(TABLE clicks, DESCRIPTOR(occurred_at), INTERVAL '1' MINUTE))
+GROUP BY window_start, window_end, sku;''',
+   'lang': 'sql'},
  ],
  'worked': [
   {'title': 'Sizing a stream from a write rate',
