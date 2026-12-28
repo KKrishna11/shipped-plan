@@ -16,24 +16,44 @@ PAGE = {
   "before": "Before functions as a service, the answer was an autoscaling group of workers with a queue in front, which works well and needs someone to own the AMI, the scaling policy, the deploys and the idle capacity. Lambda moves all of that to the platform and keeps the queue, which is why the queue is still the part you design. What survives the move is the queue and the retry policy.",
   "aside": "The failure mode to name: using a function where a small always on service belongs. A high and steady request rate pays for cold starts and per request overhead that a container would not charge. Provisioned concurrency is a latency purchase, not a throughput one, and it is billed either way.",
  },
- "concepts": [
-  {"name": "What Lambda is and what it changes",
-   "body": "Lambda is a compute service with an event shaped interface: something invokes your function with a JSON payload, your handler returns or throws, and the platform records the result. What changes compared to a server is the unit of ownership. There is no host to patch, no port to listen on unless you choose a function URL, and no long lived process to keep warm on purpose. What does not change is everything about your code: it still has to be correct, it still has to be fast, and it still has to deal with the network failing. The three things that are genuinely new are the cold start, which is the cost of an environment that did not exist a moment ago, the concurrency model, which is many isolated environments rather than one process, and the timeout, which ends an invocation whether or not the work is done. The mental model that makes it click: a function is an event handler that happens to run on somebody else's computer, and the computer may not exist yet.",
-   "code": r"""# the whole contract: an event in, a return or an exception out
+ 'concepts': [
+  {'name': 'What Lambda is and what it changes',
+   'body': 'Lambda is a compute service with an event shaped interface: something invokes your function with a JSON payload, your handler returns or throws, and the platform records the result. What changes compared to a server is the unit of ownership. There is no host to patch, no port to listen on unless you choose a function URL, and no long lived process to keep warm on purpose. What does not change is everything about your code: it still has to be correct, it still has to be fast, and it still has to deal with the network failing. The three things that are genuinely new are the cold start, which is the cost of an environment that did not exist a moment ago, the concurrency model, which is many isolated environments rather than one process, and the timeout, which ends an invocation whether or not the work is done. The mental model that makes it click: a function is an event handler that happens to run on somebody else\'s computer, and the computer may not exist yet.',
+   'code': '''import json
+
+def process(order_id: str) -> dict:
+    """The work the function exists to do. A real one would hit a database."""
+    return {"order_id": order_id, "state": "accepted"}
+
 def handler(event, context):
+    """The whole contract: an event in, a return value or an exception out."""
     order_id = event["detail"]["order_id"]
     result = process(order_id)
-    return {"status": "ok", "order_id": order_id}
+    return {"statusCode": 200, "body": json.dumps(result)}
 
-# what the platform gives you
-# context.function_name, context.memory_limit_in_mb
-# context.get_remaining_time_in_millis()
-# an environment per concurrent invocation, reused if it can be
-# a hard stop at the configured timeout""",
-   "lang": "python"},
-  {"name": "The handler, the event and the context",
-   "body": "The event is whatever invoked you and its shape is defined by the source: an API Gateway proxy event carries headers, path and body as strings, an SQS record carries a body that is itself usually JSON, an S3 notification carries a bucket and a key. Most Lambda bugs at the start are a misread event shape, so log the event once and read the documentation for that source rather than guessing. The context object carries the function name, the memory limit, the request id and, most usefully, the remaining time, which is how a function stops starting work it cannot finish. The return value matters too: for a synchronous invocation it becomes the response, and for an event source mapping it is usually ignored, which is why partial batch failures need an explicit signal rather than a return value. Log the event once in development for every new trigger, because the shape is defined by the source and guessing it is the most common first hour.",
-   "code": r"""def handler(event, context):
+# what the platform gives you, per invocation
+#   context.function_name, context.memory_limit_in_mb
+#   context.aws_request_id                the correlation id for every log line
+#   context.get_remaining_time_in_millis() the only clock that matters
+# a fresh environment per concurrent invocation, reused if it survives
+# a hard stop at the configured timeout, and the caller sees a failure
+
+if __name__ == "__main__":
+    class Ctx:
+        aws_request_id = "req-1"
+        memory_limit_in_mb = 512
+        def get_remaining_time_in_millis(self): return 30000
+    print(handler({"detail": {"order_id": "o-1"}}, Ctx()))''',
+   'lang': 'python'},
+  {'name': 'The handler, the event and the context',
+   'body': 'The event is whatever invoked you and its shape is defined by the source: an API Gateway proxy event carries headers, path and body as strings, an SQS record carries a body that is itself usually JSON, an S3 notification carries a bucket and a key. Most Lambda bugs at the start are a misread event shape, so log the event once and read the documentation for that source rather than guessing. The context object carries the function name, the memory limit, the request id and, most usefully, the remaining time, which is how a function stops starting work it cannot finish. The return value matters too: for a synchronous invocation it becomes the response, and for an event source mapping it is usually ignored, which is why partial batch failures need an explicit signal rather than a return value. Log the event once in development for every new trigger, because the shape is defined by the source and guessing it is the most common first hour.',
+   'code': '''import json
+
+def process(body: dict, request_id: str) -> None:
+    """One message worth of work, tagged with the request id for the logs."""
+    print(request_id, body.get("order_id"))
+
+def handler(event, context):
     # the request id is the correlation id for everything downstream
     rid = context.aws_request_id
     budget_ms = context.get_remaining_time_in_millis()
@@ -43,28 +63,43 @@ def handler(event, context):
         raise TimeoutError("not enough time left to call the payment provider")
 
     for record in event.get("Records", []):
-        body = json.loads(record["body"])     # SQS body is a string, not an object
-        process(body, request_id=rid)""",
-   "lang": "python"},
-  {"name": "Cold starts and what actually helps",
-   "body": "A cold start is the time between an invocation arriving and your handler running when no warm environment is available: the platform has to find capacity, create the sandbox, download the code, start the runtime and run your initialisation. It is tens of milliseconds for a small Node or Python function and can be seconds for a JVM function with a large classpath, and it appears at the worst time, which is the first request after a quiet period or a scale out. What actually helps, in order: less code and fewer dependencies at init, lazy initialisation of clients you may not need, provisioned concurrency where a latency target demands it, and SnapStart for JVM functions. What does not help as much as people hope: a smaller memory setting, which usually slows the function down, and a scheduled ping, which keeps one environment warm while the other nine stay cold. The cheapest cold start is the one you do not pay for, and that is a package size decision more often than a configuration one.",
-   "code": r"""# initialise outside the handler: the platform reuses the environment
-client = boto3.client("dynamodb")          # module level, once per environment
+        body = json.loads(record["body"])     # an SQS body is a string, not an object
+        process(body, request_id=rid)
+    return {"batchItemFailures": []}
+
+if __name__ == "__main__":
+    class Ctx:
+        aws_request_id = "req-2"
+        def get_remaining_time_in_millis(self): return 800
+    event = {"Records": [{"body": '{"order_id": "o-1"}'}]}
+    try:
+        handler(event, Ctx())
+    except TimeoutError as exc:
+        print("refused early:", exc)''',
+   'lang': 'python'},
+  {'name': 'Cold starts and what actually helps',
+   'body': 'A cold start is the time between an invocation arriving and your handler running when no warm environment is available: the platform has to find capacity, create the sandbox, download the code, start the runtime and run your initialisation. It is tens of milliseconds for a small Node or Python function and can be seconds for a JVM function with a large classpath, and it appears at the worst time, which is the first request after a quiet period or a scale out. What actually helps, in order: less code and fewer dependencies at init, lazy initialisation of clients you may not need, provisioned concurrency where a latency target demands it, and SnapStart for JVM functions. What does not help as much as people hope: a smaller memory setting, which usually slows the function down, and a scheduled ping, which keeps one environment warm while the other nine stay cold. The cheapest cold start is the one you do not pay for, and that is a package size decision more often than a configuration one.',
+   'code': r'''import boto3
+
+# initialise outside the handler: the platform reuses the environment
+client = boto3.client("dynamodb", region_name="ap-south-1",
+                      aws_access_key_id="unused", aws_secret_access_key="unused")
 
 def handler(event, context):
-    # not here: a new client per invocation adds latency to every call
+    # not here: a new client per invocation pays connection setup on every call
     return client.get_item(TableName="orders", Key={"pk": {"S": event["id"]}})
 
-# provisioned concurrency: pay to have environments ready
-aws lambda put-provisioned-concurrency-config \
-  --function-name orders-api --qualifier live --provisioned-concurrent-executions 20
-
-# and the measurement that tells you whether any of it mattered
-# CloudWatch: Duration p99 with and without, and Init Duration for the cold ones""",
-   "lang": "python"},
-  {"name": "Concurrency: reserved, provisioned and throttling",
-   "body": "Concurrency is the number of invocations running at once, and every invocation gets its own environment, which is why a function can scale in a way a single process cannot. The account has a default regional quota, and each function can be capped with reserved concurrency, which is both a ceiling for that function and a guarantee that the rest of the account cannot eat it. Provisioned concurrency is the opposite purchase: environments kept initialised so a request never pays the cold start. When the limit is reached, the behaviour depends on the source. Synchronous callers get a throttle error and it is the caller's problem; asynchronous invocations and queue sources retry, which is how a throttle becomes a backlog and then a longer backlog. The practical rule is that a function calling another function synchronously in a fan out pattern should be designed so the second one has reserved capacity, or the first one will throttle the second at the worst moment. Reserved concurrency is the setting that stops one function from starving the rest of the account, and it is worth setting before an incident rather than after.",
-   "code": r"""# a ceiling that also guarantees capacity for this function
+if __name__ == "__main__":
+    print(type(client).__name__, client.meta.region_name)   # built once, reused
+# provisioned concurrency: pay to have environments ready before the request arrives
+#   aws lambda put-provisioned-concurrency-config --function-name orders-api \
+#     --qualifier live --provisioned-concurrent-executions 20
+# and the measurement that decides whether any of it mattered: Duration p99 with and
+# without, plus Init Duration for the cold ones, both in CloudWatch''',
+   'lang': 'python'},
+  {'name': 'Concurrency: reserved, provisioned and throttling',
+   'body': 'Concurrency is the number of invocations running at once, and every invocation gets its own environment, which is why a function can scale in a way a single process cannot. The account has a default regional quota, and each function can be capped with reserved concurrency, which is both a ceiling for that function and a guarantee that the rest of the account cannot eat it. Provisioned concurrency is the opposite purchase: environments kept initialised so a request never pays the cold start. When the limit is reached, the behaviour depends on the source. Synchronous callers get a throttle error and it is the caller\'s problem; asynchronous invocations and queue sources retry, which is how a throttle becomes a backlog and then a longer backlog. The practical rule is that a function calling another function synchronously in a fan out pattern should be designed so the second one has reserved capacity, or the first one will throttle the second at the worst moment. Reserved concurrency is the setting that stops one function from starving the rest of the account, and it is worth setting before an incident rather than after.',
+   'code': r'''# a ceiling that also guarantees capacity for this function
 aws lambda put-function-concurrency --function-name orders-api --reserved-concurrent-executions 200
 
 # provisioned concurrency on the alias that serves traffic
@@ -74,38 +109,89 @@ aws lambda put-provisioned-concurrency-config \
 # the signals
 # Throttles > 0 on the function
 # ConcurrentExecutions at the reserved limit
-# for a queue source: ApproximateAgeOfOldestMessage climbing""",
-   "lang": "bash"},
- ],
-}
+# for a queue source: ApproximateAgeOfOldestMessage climbing''',
+   'lang': 'bash'},
+  {'name': 'Account concurrency limits',
+   'body': 'Concurrency in Lambda has two layers, and the account layer is the one that causes surprises. An account has a regional limit on concurrent executions, a few hundred by default and raised by request, and every function in the region draws from the same pool. Reserved concurrency takes a slice of that pool and pins it to one function: it is a ceiling for that function and a guarantee for it at the same time, so a busy consumer cannot starve the API that shares the account. Provisioned concurrency is different and smaller: it pre-creates environments behind a version or alias so those requests skip the cold start, and it is counted inside the reserved amount rather than on top of it. Above the limit, invocations are throttled rather than queued by the service, and what happens next depends on the caller: a synchronous call returns a 429, an asynchronous call is retried and then sent to a dead letter destination, and a queue or stream source simply waits and the age of the oldest message climbs. \n\nThe arithmetic to do before an incident is the unreserved pool. If the account limit is a thousand and one function holds eight hundred reserved, every other function in that region shares two hundred, which is fine until a deploy fans out or a queue backs up. Leave headroom for the rest of the account, keep the numbers in code so a review sees them, and alert on Throttles above zero on the functions that matter rather than on the account total, because the total hides which function is being refused. Reserved concurrency set to zero is a supported way to switch a function off without deleting it, which is a useful brake during an incident. And because reserved concurrency also caps the number of simultaneous connections a function can open, it is the cheapest control you have over a downstream database.',
+   'code': '''import boto3
+from botocore.stub import Stubber
 
-MORE = [
-  {"name": "Timeouts, retries and idempotency",
-   "body": "A timeout is a hard stop: the platform ends the invocation at the configured number of seconds, the caller sees an error, and any work in flight is gone. That makes the timeout a design parameter rather than a safety net, and it should be set from the work the function actually does, not left at the default. Retries depend on the source. A synchronous call is not retried by the platform, so the caller decides. An asynchronous invocation is retried twice with a delay, and a queue or stream source retries according to its own policy, which means the same event can arrive more than once. The only way that is safe is idempotency: the function records that it has handled an event id before doing the work, in the same place it writes the result, so a duplicate becomes a no-op rather than a second charge. Everything else about retries is a matter of taste; this is not. Idempotency is the price of at least once delivery, and it is cheaper to build on the first day than to retrofit after a double charge.",
-   "code": r"""def handler(event, context):
-    event_id = event["Records"][0]["messageId"]
-    # conditional put: the second attempt fails and is treated as done
+def plan(account_limit: int, unreserved: int, reserved: int, provisioned: int) -> dict:
+    """The arithmetic that decides whether a busy function starves the others."""
+    if reserved > unreserved:
+        raise ValueError("reserved concurrency is taken out of the unreserved pool")
+    return {"account_limit": account_limit,
+            "left_for_everyone_else": unreserved - reserved,
+            "reserved": reserved,
+            "provisioned_counts_against_reserved": provisioned <= reserved,
+            "safe": (unreserved - reserved) >= 10}
+
+def read_limits(client) -> dict:
+    settings = client.get_account_settings()
+    return settings["AccountLimit"]
+
+client = boto3.client("lambda", region_name="ap-south-1",
+                      aws_access_key_id="unused", aws_secret_access_key="unused")
+stub = Stubber(client)
+stub.add_response("get_account_settings",
+                  {"AccountLimit": {"TotalCodeSize": 80530636800,
+                                    "ConcurrentExecutions": 1000,
+                                    "UnreservedConcurrentExecutions": 1000},
+                   "AccountUsage": {"TotalCodeSize": 1048576,
+                                    "FunctionCount": 12}}, {})
+stub.activate()
+limits = read_limits(client)
+print(limits, plan(limits["ConcurrentExecutions"],
+                   limits["UnreservedConcurrentExecutions"], 200, 50))''',
+   'lang': 'python'},
+  {'name': 'Timeouts, retries and idempotency',
+   'body': 'A timeout is a hard stop: the platform ends the invocation at the configured number of seconds, the caller sees an error, and any work in flight is gone. That makes the timeout a design parameter rather than a safety net, and it should be set from the work the function actually does, not left at the default. Retries depend on the source. A synchronous call is not retried by the platform, so the caller decides. An asynchronous invocation is retried twice with a delay, and a queue or stream source retries according to its own policy, which means the same event can arrive more than once. The only way that is safe is idempotency: the function records that it has handled an event id before doing the work, in the same place it writes the result, so a duplicate becomes a no-op rather than a second charge. Everything else about retries is a matter of taste; this is not. Idempotency is the price of at least once delivery, and it is cheaper to build on the first day than to retrofit after a double charge.',
+   'code': '''from datetime import datetime, timezone
+
+class ConditionalTable:
+    """Stands in for a DynamoDB table with a conditional put."""
+    def __init__(self): self.items = {}
+    def put_item(self, Item, ConditionExpression):
+        key = (Item["pk"], Item["sk"])
+        if key in self.items:
+            raise RuntimeError("ConditionalCheckFailedException")
+        self.items[key] = Item
+
+TABLE = ConditionalTable()
+
+def do_the_work(event): return {"order": event["order_id"]}
+
+def handler(event, context):
+    event_id = event["messageId"]
     try:
-        table.put_item(
-            Item={"pk": f"EVENT#{event_id}", "sk": "DONE", "at": now()},
+        TABLE.put_item(
+            Item={"pk": f"EVENT#{event_id}", "sk": "DONE",
+                  "at": datetime.now(timezone.utc).isoformat()},
             ConditionExpression="attribute_not_exists(pk)")
-    except table.meta.client.exceptions.ConditionalCheckFailedException:
-        return {"status": "already handled"}
-    do_the_work(event)
-    return {"status": "ok"}
+    except RuntimeError:
+        return {"status": "already handled"}     # the second attempt is a no-op
+    return {"status": "ok", "work": do_the_work(event)}
 
-# async invocations retry twice by default; a DLQ or a destination catches the rest
-aws lambda put-function-event-invoke-config --function-name orders-worker \
-  --maximum-retry-attempts 2 --destination-config \
-  '{"OnFailure":{"Destination":"arn:aws:sqs:ap-south-1:123456789012:orders-dlq"}}'""",
-   "lang": "python"},
-  {"name": "Event sources and the event source mapping",
-   "body": "Some triggers invoke the function directly and some go through an event source mapping, which is the piece that polls on your behalf. For SQS the mapping reads a batch of messages, invokes the function with them, and deletes them only when the invocation succeeds, so a failure returns the whole batch to the queue and a poison message can cycle forever without a redrive policy. For streams such as DynamoDB or Kinesis the mapping reads a shard in order and stops on failure to preserve ordering, which means one bad record blocks its shard until it is dealt with. Both can report partial batch failures, which is the setting that stops one bad message from redoing the whole batch, and both need the queue's visibility timeout to be longer than the function's timeout or the same message will be delivered again while the first attempt is still running. The mapping is where the retry policy actually lives, so read it before you debug a duplicate rather than after.",
-   "code": r"""aws lambda create-event-source-mapping \
-  --function-name orders-worker \
-  --event-source-arn arn:aws:sqs:ap-south-1:123456789012:orders \
-  --batch-size 10 --maximum-batching-window-in-seconds 5 \
-  --function-response-types ReportBatchItemFailures
+e = {"messageId": "m-1", "order_id": "o-1"}
+print(handler(e, None))
+print(handler(e, None))
+# an asynchronous invocation is retried twice by default; a destination or a DLQ catches
+# what is left, configured with put-function-event-invoke-config, and the retries are why
+# the conditional put above has to exist''',
+   'lang': 'python'},
+  {'name': 'Event sources and the event source mapping',
+   'body': 'Some triggers invoke the function directly and some go through an event source mapping, which is the piece that polls on your behalf. For SQS the mapping reads a batch of messages, invokes the function with them, and deletes them only when the invocation succeeds, so a failure returns the whole batch to the queue and a poison message can cycle forever without a redrive policy. For streams such as DynamoDB or Kinesis the mapping reads a shard in order and stops on failure to preserve ordering, which means one bad record blocks its shard until it is dealt with. Both can report partial batch failures, which is the setting that stops one bad message from redoing the whole batch, and both need the queue\'s visibility timeout to be longer than the function\'s timeout or the same message will be delivered again while the first attempt is still running. The mapping is where the retry policy actually lives, so read it before you debug a duplicate rather than after.',
+   'code': '''import json
+
+def mapping(function_name: str, queue_arn: str) -> dict:
+    """The event source mapping as data, so it can be reviewed like code."""
+    return {"FunctionName": function_name, "EventSourceArn": queue_arn,
+            "BatchSize": 10, "MaximumBatchingWindowInSeconds": 5,
+            "FunctionResponseTypes": ["ReportBatchItemFailures"]}
+
+def process(record: dict) -> None:
+    if "bad" in record.get("body", ""):
+        raise ValueError("poison record")
 
 def handler(event, context):
     failures = []
@@ -114,44 +200,189 @@ def handler(event, context):
             process(record)
         except Exception:
             failures.append({"itemIdentifier": record["messageId"]})
-    return {"batchItemFailures": failures}   # only the bad ones are retried
+    return {"batchItemFailures": failures}       # only the bad ones come back
 
-# SQS: set visibility timeout longer than the function timeout
-# streams: one bad record blocks its shard, so handle it or send it aside""",
-   "lang": "python"},
-  {"name": "Packaging, layers and the deployment shape",
-   "body": "A deployment package is your code plus its dependencies, zipped, with limits that shape how you build: the archive is small, the unzipped size larger, and a container image is the way past both when the dependencies are heavy. Layers exist to share dependencies between functions, and they are useful and overused: a layer is a versioned artifact with its own lifecycle, so a shared layer couples the functions that use it to its release schedule, which is the same trade as a shared library anywhere else. The parts that decide whether a deploy is safe are the alias and the version: publish an immutable version, point an alias at it, and move the alias for a deploy or a rollback, so the traffic shift is one operation rather than a code change. Environment variables and secrets come from configuration, and secrets come from a secrets service rather than a plain variable. A version and an alias turn a deploy into a traffic decision, which is the difference between a rollback and a rebuild.",
-   "code": r"""# publish a version, move the alias, roll back by moving it back
+if __name__ == "__main__":
+    print(json.dumps(mapping("orders-worker",
+                             "arn:aws:sqs:ap-south-1:123456789012:orders")))
+    ev = {"Records": [{"messageId": "m-1", "body": "ok"},
+                      {"messageId": "m-2", "body": "bad"}]}
+    print(handler(ev, None))
+# SQS: set the queue visibility timeout longer than the function timeout, or the message
+# returns while the first attempt is still running
+# streams: one bad record blocks its shard, so handle it, send it aside, or the shard stalls''',
+   'lang': 'python'},
+  {'name': 'Packaging, layers and the deployment shape',
+   'body': 'A deployment package is your code plus its dependencies, zipped, with limits that shape how you build: the archive is small, the unzipped size larger, and a container image is the way past both when the dependencies are heavy. Layers exist to share dependencies between functions, and they are useful and overused: a layer is a versioned artifact with its own lifecycle, so a shared layer couples the functions that use it to its release schedule, which is the same trade as a shared library anywhere else. The parts that decide whether a deploy is safe are the alias and the version: publish an immutable version, point an alias at it, and move the alias for a deploy or a rollback, so the traffic shift is one operation rather than a code change. Environment variables and secrets come from configuration, and secrets come from a secrets service rather than a plain variable. A version and an alias turn a deploy into a traffic decision, which is the difference between a rollback and a rebuild.',
+   'code': '''# publish an immutable version, then move the alias that traffic uses
 aws lambda publish-version --function-name orders-api
-aws lambda update-alias --function-name orders-api --name live \
-  --function-version 42 --routing-config AdditionalVersionWeights={"41"=0.1}
+aws lambda update-alias --function-name orders-api --name live --function-version 42
+
+# roll back by moving the alias back, which needs no deploy
+aws lambda update-alias --function-name orders-api --name live --function-version 41
 
 # secrets at runtime, not in the environment
-secret = json.loads(boto3.client("secretsmanager").get_secret_value(
-    SecretId="prod/orders/db")["SecretString"])
+aws secretsmanager get-secret-value --secret-id prod/orders/db --query SecretString --output text
 
-# package: code plus dependencies, and the size limits are the design constraint
-# zip 50 MB, unzipped 250 MB, container image 10 GB""",
-   "lang": "bash"},
-  {"name": "Cost: memory, duration and the free tier",
-   "body": "The bill is requests plus gigabytes per second, so the two numbers you control are the memory setting and the duration. Memory sets both the price per millisecond and, indirectly, the speed, which produces a non obvious optimum: a function that runs twice as fast at twice the memory costs the same per invocation and finishes sooner, and sometimes a larger memory is cheaper because it finishes in less than half the time. The levers, in order of effect: fix the code that waits on the network without needing to, right size the memory by measuring duration at several settings, keep the initialisation cheap because it is billed, and avoid an architecture where one function calls three others synchronously and pays four times for one request. The free tier covers a generous number of requests and gigabyte seconds, which is why a small project can run for nothing and a busy one can surprise you in a single afternoon. The bill rewards the same things a good design rewards: less waiting, less work, fewer hops.",
-   "code": r"""# cost = requests x price + (memory GB x duration seconds) x price
-# 512 MB for 200 ms, one million invocations a month:
-# 1,000,000 x 0.2s x 0.5 GB = 100,000 GB-seconds
+# the deployment shape is decided by the size limits
+#   zip 50 MB, unzipped 250 MB, container image 10 GB
+# and by what needs to be shared: a layer for a runtime, a container for a native binary''',
+   'lang': 'bash'},
+  {'name': 'Execution role and IAM',
+   'body': 'Every invocation runs with an execution role, and that role is the whole of what the function can touch. Two policies are involved and they are often confused. The trust policy says who may assume the role, which for a function is the Lambda service, and it is the part that makes the role usable at all. The permission policy says what the assumed role can do, and it is the part that decides whether a bug becomes an incident. Write it from the actions the code actually calls, on the resources it actually names, with the table and bucket ARNs passed in rather than composed by string concatenation that drifts. The managed basic execution role adds log permissions and nothing else, which is a reasonable start and a poor finish: a function that reads one table does not need dynamodb:Scan on every table in the account. \n\nOne role per function is the default worth defending. A shared role accumulates permissions as each new function needs one more action, until the least privileged function in the account can do everything the most privileged one can, and a dependency that is compromised inherits all of it. Keep the role in the same template as the function so the two are reviewed together, give it a name that says which function it belongs to, and audit for wildcards in actions and resources as a build check rather than a yearly review. Environment variables are configuration, not secrets: they are visible to anyone who can read the function configuration, so a database password belongs in Secrets Manager or Parameter Store, fetched at runtime and cached in the environment. Cross-account access goes through a resource policy on the other side, not by widening this role until it reaches.',
+   'code': '''import json
 
-# the experiment that finds the knee
-for mb in (256, 512, 1024, 2048):
-    run_benchmark(memory=mb)   # record duration p50 and p99 and cost per 1M
+def execution_policy(table_arn: str, bucket_arn: str) -> dict:
+    """Least privilege: the actions the function uses, on the resources it names."""
+    return {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:PutItem"],
+         "Resource": [table_arn]},
+        {"Effect": "Allow", "Action": ["s3:PutObject"], "Resource": [bucket_arn + "/*"]},
+        {"Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+         "Resource": ["arn:aws:logs:ap-south-1:123456789012:*"]},
+    ]}
 
-# the levers, in order
-# 1. remove waits the request does not need
-# 2. right size memory from measurements
-# 3. keep init small, it is billed
-# 4. do not chain four synchronous functions for one request""",
-   "lang": "python"},
-]
+def audit(policy: dict) -> list[str]:
+    problems = []
+    for s in policy["Statement"]:
+        if s["Effect"] != "Allow":
+            continue
+        if "*" in s["Action"] or any(a.endswith(":*") for a in s["Action"]):
+            problems.append(f"wildcard action in {s['Action']}")
+        if "*" in s.get("Resource", []):
+            problems.append(f"wildcard resource for {s['Action']}")
+    return problems
 
-PAGE["concepts"].extend(MORE)
+policy = execution_policy("arn:aws:dynamodb:ap-south-1:123456789012:table/orders",
+                          "arn:aws:s3:::orders-exports")
+print(json.dumps(policy["Statement"][0]))
+print(audit(policy))
+# the trust policy is the other half: lambda.amazonaws.com may assume the role, nothing else
+# does. One role per function beats one shared role, because a shared role means every
+# function can do everything the busiest one can, and the environment variables are the only
+# place a secret should never be: put them in Secrets Manager and read them at runtime''',
+   'lang': 'python'},
+  {'name': 'Performance tuning',
+   'body': 'Performance work on a function starts with knowing which part of the time is yours. An invocation is init plus handler, and the two have different fixes. Init is imports, client construction and anything at module level, and it is billed on a cold start, so a function that imports a heavy SDK to use one call pays for the whole SDK on every new environment. The handler is the work itself, and most of the wall clock in a badly performing function is not computation but waiting: four services called in series, a page of results fetched one row at a time, a retry that sleeps. Batch the reads, parallelise the independent calls, and remove the wait the request does not need to answer. \n\nMemory is the other lever, and it is not linear. More memory also buys more CPU, so doubling memory often more than halves the duration, and the cheapest configuration is frequently not the smallest one. Measure at three or four sizes under a realistic load, record duration p50 and p99 and the cost per million invocations at each, and pick the knee rather than the minimum. Keep the deployment small for the same reason: a lean zip or image starts faster, a layer shared by ten functions is built once, and a native binary belongs in a container image rather than a zip. Then check the shape of the workload itself, because the largest win is usually architectural: a synchronous chain of four functions is four cold starts and four failure points for one request, where a queue and one worker would be one.',
+   'code': '''import time
+
+def measure(fn, repeats: int = 5) -> float:
+    """Warm the environment first, then take the median of the runs that follow."""
+    fn()
+    samples = []
+    for _ in range(repeats):
+        started = time.perf_counter()
+        fn()
+        samples.append((time.perf_counter() - started) * 1000)
+    return round(sorted(samples)[len(samples) // 2], 2)
+
+def work() -> None:
+    sum(i * i for i in range(200_000))
+
+print("warm median ms:", measure(work))
+# what actually moves the number, in order of payoff:
+#   1. fewer round trips inside the request: batch the reads, do not call four services in series
+#   2. more memory, which is also more CPU: measure at 3 sizes and take the cheapest total
+#   3. smaller init: lazy import the SDK client that only some paths use, keep the zip lean
+#   4. fewer bytes over the wire: page the response, do not return a whole table
+# and what does not: micro-optimising a loop that takes 2 ms of a 400 ms request''',
+   'lang': 'python'},
+  {'name': 'Cost: memory, duration and the free tier',
+   'body': 'The bill is requests plus gigabytes per second, so the two numbers you control are the memory setting and the duration. Memory sets both the price per millisecond and, indirectly, the speed, which produces a non obvious optimum: a function that runs twice as fast at twice the memory costs the same per invocation and finishes sooner, and sometimes a larger memory is cheaper because it finishes in less than half the time. The levers, in order of effect: fix the code that waits on the network without needing to, right size the memory by measuring duration at several settings, keep the initialisation cheap because it is billed, and avoid an architecture where one function calls three others synchronously and pays four times for one request. The free tier covers a generous number of requests and gigabyte seconds, which is why a small project can run for nothing and a busy one can surprise you in a single afternoon. The bill rewards the same things a good design rewards: less waiting, less work, fewer hops.',
+   'code': '''def cost(requests: int, memory_mb: int, duration_ms: float,
+         price_per_million: float, price_per_gb_second: float) -> float:
+    """Prices are arguments, not constants: read them from the current price list."""
+    gb_seconds = requests * (duration_ms / 1000) * (memory_mb / 1024)
+    return round(requests / 1_000_000 * price_per_million + gb_seconds * price_per_gb_second, 4)
+
+def cheapest(samples: list[tuple[int, float]], requests: int,
+             price_per_million: float, price_per_gb_second: float) -> dict:
+    """samples: (memory_mb, measured p95 duration in ms) from a real load test."""
+    rows = [{"memory_mb": mb, "p95_ms": ms,
+             "cost": cost(requests, mb, ms, price_per_million, price_per_gb_second)}
+            for mb, ms in samples]
+    return min(rows, key=lambda r: r["cost"])
+
+# 512 MB at 200 ms, one million invocations: 1,000,000 x 0.2 s x 0.5 GB = 100,000 GB-s
+measured = [(256, 420), (512, 200), (1024, 180), (2048, 175)]
+print(cheapest(measured, 1_000_000, price_per_million=0.20, price_per_gb_second=0.0000166667))
+# the levers, in order: remove waits the request does not need, right size memory from
+# measurements, keep init small because it is billed, and stop chaining four synchronous
+# functions behind one request''',
+   'lang': 'python'},
+  {'name': 'Testing locally',
+   'body': 'A Lambda function is hard to test only if the test insists on the real runtime. The handler is a function that takes an event and a context and returns a value, so the first layer of tests calls it directly with a fixture event and a fake context object that carries a request id, a memory size and a remaining time that can be made to run out. That layer runs in milliseconds, needs no container, and catches the parsing, validation and branching that most bugs live in. Fixture events should come from the service that will send them: keep a real recorded event per source in the repository, because a hand-written one omits the field the code depends on and the difference is discovered in production. \n\nThe second layer runs the function in a runtime that resembles the service, through the local emulator in the SAM or serverless tooling, with the same template, the same environment variables and the same IAM shape. It is the layer that catches packaging mistakes, a missing dependency in the zip, an import that only works on the build machine, and the event envelope of an API Gateway proxy integration. It does not reproduce timeouts, concurrency or the real service behaviour under load, so keep a third, small layer that deploys to a test stage and invokes the deployed alias. Run the first layer on every commit, the second before merge, and the third on a schedule, and treat the fake context as a test double that needs the same care as any other: if it always reports thirty seconds remaining, the deadline logic is never exercised.',
+   'code': '''import json
+
+def handler(event, context):
+    order_id = event.get("detail", {}).get("order_id")
+    if not order_id:
+        raise ValueError("order_id is required")
+    return {"statusCode": 200, "body": json.dumps({"order_id": order_id})}
+
+class Ctx:
+    aws_request_id = "local-1"
+    function_name = "orders-api"
+    memory_limit_in_mb = 512
+    def get_remaining_time_in_millis(self): return 30000
+
+if __name__ == "__main__":
+    # the fastest test is the handler called as a function, with a fake context
+    assert handler({"detail": {"order_id": "o-1"}}, Ctx())["statusCode"] == 200
+    try:
+        handler({}, Ctx())
+    except ValueError as exc:
+        print("rejected as expected:", exc)
+    # then, when the integration is what matters, run the same handler in the real runtime
+    #   sam local invoke orders-api --event events/order.json
+    #   sam local start-api        for the HTTP shape
+    # and keep one test that runs against the deployed alias, because local emulation and
+    # the real service differ on timeouts, IAM and the event envelope''',
+   'lang': 'python'},
+  {'name': 'Canary deployments',
+   'body': 'A canary on Lambda is an alias with two versions behind it and a weight on the new one, which means the rollback is an alias update rather than a deploy. Publish an immutable version, point the alias at the new version with a small additional weight for the old one, and leave it there for a window long enough to see the failure you are worried about. The point of the version is that the code cannot change under you: an alias to an unqualified function moves on every deploy, so there is nothing stable to shift traffic between. \n\nWhat to watch during the window is the part that is usually done badly. Alias level metrics blend both versions and show nothing, so alarm on the version qualified metrics, Errors and Duration p99 for the new version against the old, and on the business metric the function feeds if it can be split by version. Roll forward by removing the weight and rolling back by moving the alias, both of which take seconds. Two practical limits: a weighted alias does not help an asynchronous or queue driven function, where the traffic is not routed by the alias at all, so for those the canary is a separate stage with its own queue or a percentage of events; and provisioned concurrency interacts with weights, because the new version needs its own allocation or the canary measures cold starts instead of the change.',
+   'code': r'''# a canary is a second version behind the same alias, weighted for a short window
+aws lambda update-alias --function-name orders-api --name live \
+  --function-version 42 --routing-config '{"AdditionalVersionWeights":{"41":0.1}}'
+
+# watch these for the window before the weight goes to zero
+#   Errors and Throttles for version 42 alone, not the alias total
+#   Duration p99 for version 42 against version 41
+#   the business metric the function feeds, if it can be split by version
+aws cloudwatch get-metric-statistics --namespace AWS/Lambda --metric-name Errors \
+  --dimensions Name=FunctionName,Value=orders-api Name=Resource,Value=orders-api:42 \
+  --start-time 2026-12-28T00:00:00Z --end-time 2026-12-28T00:30:00Z \
+  --period 60 --statistics Sum
+
+# then finish the shift, or move the alias back, which is the rollback
+aws lambda update-alias --function-name orders-api --name live --function-version 42
+aws lambda update-alias --function-name orders-api --name live --function-version 41''',
+   'lang': 'bash'},
+  {'name': 'Downstream connection limits',
+   'body': 'A function opens its connections per environment, not per account, so the database sees one pool for every environment the platform keeps warm. Two hundred concurrent invocations is two hundred environments, and if each opens a handful of connections the database refuses new ones long before the function is under real load. The failure looks like a database problem and is really a concurrency problem, and it arrives at the worst moment because it appears exactly when traffic is high. Do the arithmetic before the incident: usable connections after the database reserve, divided by the concurrent environments you allow, is the pool per environment, and if that number is below one you need a different design rather than a smaller pool. \n\nThe fixes are ordered by how much they change. A connection proxy in front of the database pools connections across environments, which is the standard answer for a relational database behind a bursty function. A smaller per environment pool, opened lazily and closed when the environment is frozen or shut down, buys time but does not change the shape. Reserved concurrency is the hard cap that keeps the function inside what the database can serve, with the queue absorbing the rest, and it is worth setting even when a proxy is in place. The last option is a different protocol: an HTTP data API that does not hold a connection, or a single writer behind a queue. What to avoid is the connection created at module level and never closed, multiplied by every warm environment, because it works in testing and fails at exactly the concurrency the design was built for.',
+   'code': '''def pool_size(invocations: int, db_max_connections: int, safety: float = 0.7) -> dict:
+    """Each warm environment holds its own connection, so concurrency decides the pool."""
+    usable = int(db_max_connections * safety)
+    per_environment = max(1, usable // max(1, invocations))
+    return {"concurrent_environments": invocations,
+            "usable_db_connections": usable,
+            "connections_per_environment": per_environment,
+            "over_limit": invocations * per_environment > db_max_connections}
+
+print(pool_size(invocations=200, db_max_connections=100))
+# the four ways out, in the order most teams should try them
+#   1. a proxy that pools: RDS Proxy in front of the database, so 200 environments do not
+#      become 200 database connections
+#   2. a smaller per-environment pool, opened lazily and closed by the runtime
+#   3. reserved concurrency, so the function cannot open more connections than the database
+#      can serve, and the queue absorbs the rest
+#   4. a different protocol: HTTP data APIs or a queue in front of a single writer
+# the failure to avoid: a connection created at module level and never closed, multiplied by
+# every environment the platform keeps warm, discovered when the database refuses new ones''',
+   'lang': 'python'},
+ ],
+}
+
 
 PAGE["worked"] = [
  {"title": "The function that processed the same order twice",
