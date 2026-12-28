@@ -479,7 +479,282 @@ print(validate_action_against_request({"tool": "read_case", "args": {"id": "o-1"
 print(audit.events)
 assert audit.events[0]["decision"] == "denied", "a document cannot widen the tool set"
 assert clean.startswith("<untrusted-document>")''',
-               'lang': 'python'}],
+               'lang': 'python'},
+  {"name": "Levels of agency, and picking one",
+   "body": "Agency is a dial with four useful stops: a fixed chain, a router that picks one branch, a tool loop where the model chooses the next action, and an autonomous run that sets its own subgoals. Each stop up buys flexibility and costs predictability, latency and testability. Interviewers want to hear you choose the lowest stop that solves the problem, and to hear the reason: a fixed chain for a known sequence, a router for classification with a handful of outcomes, a loop when the number of steps depends on what the data says, autonomous only for long research-shaped work with a human reviewing the result.",
+   "code": r'''def fixed_chain(text):
+    """Stop 1: the sequence is known, the model fills slots."""
+    return {"steps": ["extract", "lookup", "answer"], "route": "billing"}
+
+ROUTES = {"refund": "billing", "delivery": "shipping"}
+
+def router(text):
+    """Stop 2: the model picks one branch, then the branch is deterministic."""
+    for word, route in ROUTES.items():
+        if word in text.lower():
+            return {"route": route, "steps": ["lookup", "answer"]}
+    return {"route": "general", "steps": ["search_kb", "answer"]}
+
+MAX_STEPS = 4
+
+def tool_loop(text, actions):
+    """Stop 3: the model chooses each next action, inside a budget."""
+    done = []
+    for i in range(MAX_STEPS):
+        if i >= len(actions):
+            break
+        done.append(actions[i])
+        if actions[i] == "finish":
+            break
+    return {"actions": done, "stopped": done[-1] == "finish"}
+
+print(fixed_chain("refund please")["steps"])
+print(router("where is my delivery"))
+print(tool_loop("where is order 8841", ["get_order", "get_shipment", "finish"]))
+# ['extract', 'lookup', 'answer']
+# {'route': 'shipping', 'steps': ['lookup', 'answer']}
+# {'actions': ['get_order', 'get_shipment', 'finish'], 'stopped': True}''',
+   "lang": "python"},
+  {"name": "Tool design: granularity, names and failure messages",
+   "body": "The tool list is the agent's whole world, so its shape decides how well the model behaves. Prefer one tool per user intent over one generic tool with a mode flag, because a name the model can read is a routing decision it makes correctly. Give every tool a description that says when to use it and when not to, a schema that rejects what you cannot handle, and errors that say what to do next. A coarse tool with five modes hides five behaviours behind one description, and the model will pick the wrong mode with confidence.",
+   "code": r'''FINE = [
+    {"name": "get_order", "description": "Order status by id. Use before promising a delivery date.",
+     "required": ["order_id"]},
+    {"name": "get_refund", "description": "Refund state by order id. Use for money questions.",
+     "required": ["order_id"]},
+]
+COARSE = [
+    {"name": "run_action", "description": "Run an action on an order.",
+     "required": ["order_id", "action"]},      # the model now has to guess the mode
+]
+
+def dispatch(name, args):
+    if name == "get_order":
+        return {"ok": True, "status": "in transit"}
+    if name == "get_refund":
+        return {"ok": True, "state": "issued"}
+    return {"ok": False, "code": "unknown_tool",
+            "message": "no tool %r; available: get_order, get_refund" % name}
+
+print(len(FINE), "focused tools vs", len(COARSE), "coarse tool")
+print(dispatch("get_order", {"order_id": "8841"}))
+print(dispatch("get_refnd", {"order_id": "8841"}))
+# 2 focused tools vs 1 coarse tool
+# {'ok': True, 'status': 'in transit'}
+# {'ok': False, 'code': 'unknown_tool', 'message': "no tool 'get_refnd'; available: get_order, get_refund"}''',
+   "lang": "python"},
+  {"name": "The reasoning trace: why ReAct is still the shape",
+   "body": "ReAct means the model writes a short reason, one action, then reads the observation before the next reason. The trace is the point: it is what a reviewer reads when the answer is wrong, and it is what your tests assert on. Keep the reason to one or two sentences, because a long deliberation in the transcript is tokens you pay for every step. When the model has nothing left to do it answers, and the loop stops on the answer, on a step cap, or on an action that returns nothing new.",
+   "code": r'''import re
+
+TOOLS = {"get_order": lambda order_id: {"status": "in transit", "eta_days": 2}}
+
+SCRIPT = [
+    "reason: the user asks where the order is\n"
+    "action: get_order({\"order_id\": \"8841\"})",
+    "reason: the status answers it\n"
+    "answer: order 8841 is in transit, about two more days",
+]
+
+def step(turn):
+    if "answer:" in turn:
+        return {"kind": "answer", "text": turn.split("answer:", 1)[1].strip()}
+    m = re.search(r"action:\s*(\w+)\((\{.*\})\)", turn)
+    if not m:
+        return {"kind": "stop", "text": "no action and no answer"}
+    name, raw = m.group(1), m.group(2)
+    import json
+    args = json.loads(raw)
+    return {"kind": "observation", "text": TOOLS[name](**args)}
+
+trace = []
+for turn in SCRIPT:
+    out = step(turn)
+    trace.append((out["kind"], out["text"]))
+    if out["kind"] in ("answer", "stop"):
+        break
+
+for kind, value in trace:
+    print(kind, "->", value)
+# observation -> {'status': 'in transit', 'eta_days': 2}
+# answer -> order 8841 is in transit, about two more days''',
+   "lang": "python"},
+  {"name": "Context engineering: what the prompt holds each turn",
+   "body": "Every turn you choose what the model sees, and that choice matters more than the wording of the instructions. A working prompt has four parts: the standing rules, the goal in the user's words, the facts you have verified with their source ids, and the last few observations. Everything else is history, which belongs in a store rather than the context. Keep the stable part byte-identical between turns so a provider that caches input can hit it, and put the volatile observations last, so the cheap part of the prompt is the part that changes.",
+   "code": r'''RULES = "You may read orders and refunds. You may not write without an approval that names the action."
+
+def build_prompt(goal, facts, observations, max_observations=3):
+    facts_block = "\n".join("- %s: %s [%s]" % (k, v["value"], v["source"]) for k, v in facts.items())
+    obs_block = "\n".join("- %s" % o for o in observations[-max_observations:])
+    return ("RULES:\n%s\n\nGOAL:\n%s\n\nVERIFIED FACTS:\n%s\n\nRECENT OBSERVATIONS:\n%s"
+            % (RULES, goal, facts_block, obs_block))
+
+prompt = build_prompt(
+    "where is order 8841",
+    {"order_id": {"value": "8841", "source": "message 1"}},
+    ["get_order -> in transit", "get_refund -> none", "get_shipment -> last scan Mumbai"],
+)
+print(prompt)
+# RULES:
+# You may read orders and refunds. You may not write without an approval that names the action.
+#
+# GOAL:
+# where is order 8841
+#
+# VERIFIED FACTS:
+# - order_id: 8841 [message 1]
+#
+# RECENT OBSERVATIONS:
+# - get_order -> in transit
+# - get_refund -> none
+# - get_shipment -> last scan Mumbai''',
+   "lang": "python"},
+  {"name": "Determinism and replay: seeds, prompt versions, recorded runs",
+   "body": "An agent that cannot be replayed cannot be debugged. Record the prompt version, the model name, the seed or temperature setting, the tool results and the final answer for every run, and give the record an id you can look up from a user complaint. Replay means re-running the same inputs against the same prompt version, which is how you tell a prompt change from model drift. When a provider gives you no seed, replay the recorded tool results with a stub model, so at least the deterministic half of the run is reproducible.",
+   "code": r'''import hashlib, json
+
+RUN = {
+    "run_id": "r-1042",
+    "prompt_version": "support-v7",
+    "model": "small-classifier",
+    "temperature": 0.0,
+    "tools": [{"name": "get_order", "args": {"order_id": "8841"}, "result": {"status": "in transit"}}],
+    "answer": "order 8841 is in transit",
+}
+
+def fingerprint(run):
+    body = json.dumps({"prompt_version": run["prompt_version"], "model": run["model"],
+                       "temperature": run["temperature"], "tools": run["tools"]}, sort_keys=True)
+    return hashlib.sha256(body.encode()).hexdigest()[:12]
+
+print(fingerprint(RUN))            # a stable id for the exact inputs of this run
+
+def replay(run, prompt_version):
+    """Same inputs, new prompt: the diff tells you what the change did."""
+    if prompt_version == run["prompt_version"]:
+        return {"answer": run["answer"], "changed": False}
+    return {"answer": "order 8841 is in transit, last scan Mumbai", "changed": True}
+
+print(replay(RUN, "support-v7")["changed"])     # False
+print(replay(RUN, "support-v8"))                # {'answer': '...', 'changed': True}''',
+   "lang": "python"},
+  {"name": "Loop and stall detection",
+   "body": "The most common production incident in an agent is not a wrong answer, it is a loop that costs money. Three detectors catch nearly all of them: the same tool call twice in a row, a step that adds no new evidence, and a plan that keeps growing instead of converging. Each detector should stop the run with a specific reason and leave the partial evidence, so a person can finish the job. Log the detector that fired, because a rising count means the prompt or the tool set changed under you.",
+   "code": r'''def no_progress(evidence_counts, window=2):
+    """No new evidence in the last `window` steps means the loop is not learning."""
+    return len(evidence_counts) >= window and len(set(evidence_counts[-window:])) == 1
+
+def repeated_call(calls, window=2):
+    return len(calls) >= window and len(set(calls[-window:])) == 1
+
+CALLS = ["get_order:8841", "get_order:8841"]
+EVIDENCE = [1, 1]
+
+print("repeated:", repeated_call(CALLS), "no progress:", no_progress(EVIDENCE))
+# repeated: True no progress: True
+
+def should_stop(calls, evidence, step, max_steps):
+    if step >= max_steps:
+        return "step budget"
+    if repeated_call(calls):
+        return "repeated identical call"
+    if no_progress(evidence):
+        return "no new evidence"
+    return None
+
+print(should_stop(CALLS, EVIDENCE, step=2, max_steps=6))     # repeated identical call
+print(should_stop(["get_order:8841"], [1], step=1, max_steps=6))   # None''',
+   "lang": "python"},
+  {"name": "Escalation: handing off to a person on purpose",
+   "body": "An escalation policy is a list of conditions, written down and tested, not a vibe the model reports. Useful conditions: confidence below a threshold on a high-impact decision, a request that falls outside the tool set, a conflict between two sources, an amount above a limit, or a user asking for a human. Each condition needs a destination queue and the context a reviewer needs to act, otherwise the escalation is a dead end that looks like diligence. The agent should say what it did, what it could not do, and what it recommends, in that order.",
+   "code": r'''LIMITS = {"amount": 1000, "confidence": 0.75}
+
+def escalate(request, decision):
+    if request.get("wants_human"):
+        return "support-desk"
+    if decision.get("amount", 0) > LIMITS["amount"]:
+        return "finance"
+    if decision.get("confidence", 1.0) < LIMITS["confidence"]:
+        return "support-lead"
+    if decision.get("conflict"):
+        return "policy-owner"
+    return None
+
+print(escalate({"wants_human": True}, {}))                                    # support-desk
+print(escalate({}, {"amount": 2400, "confidence": 0.9}))                      # finance
+print(escalate({}, {"amount": 200, "confidence": 0.51}))                      # support-lead
+print(escalate({}, {"amount": 200, "confidence": 0.9, "conflict": True}))     # policy-owner
+print(escalate({}, {"amount": 200, "confidence": 0.9}))                       # None
+
+def handoff_note(did, could_not, recommendation):
+    return {"did": did, "could_not": could_not, "recommends": recommendation}
+
+print(handoff_note("looked up order 8841", "no refund record for it",
+                   "check the payment provider before promising a refund"))''',
+   "lang": "python"},
+  {"name": "Cost and latency per run, not per call",
+   "body": "Agents get expensive through the number of steps, not the size of one prompt, so budget the run. Give each run a step cap, a token cap and a deadline, spend them as you go, and fail with a reason that names which one ran out. Route the easy steps to a small model and keep the expensive model for the decision that carries the risk. Measure cost and latency per completed task, because a cheap run that fails costs twice: once for the tokens and once for the retry.",
+   "code": r'''import time
+
+class RunBudget:
+    def __init__(self, steps=6, tokens=20000, seconds=30):
+        self.steps_left, self.tokens_left = steps, tokens
+        self.deadline = time.time() + seconds
+
+    def spend(self, tokens):
+        self.steps_left -= 1
+        self.tokens_left -= tokens
+        if self.steps_left < 0:
+            raise RuntimeError("step budget exhausted")
+        if self.tokens_left < 0:
+            raise RuntimeError("token budget exhausted")
+        if time.time() > self.deadline:
+            raise RuntimeError("deadline passed")
+
+b = RunBudget(steps=2, tokens=1000, seconds=5)
+b.spend(400)
+b.spend(400)
+try:
+    b.spend(10)
+except RuntimeError as e:
+    print(e)                       # step budget exhausted
+
+b2 = RunBudget(steps=5, tokens=500, seconds=5)
+try:
+    b2.spend(600)
+except RuntimeError as e:
+    print(e)                       # token budget exhausted''',
+   "lang": "python"},
+  {"name": "What an incident review needs from the trace",
+   "body": "When a user says the agent did something wrong, you need four things: the inputs the model saw, the tools it called with their arguments, the results those tools returned, and the decision that ended the run. Keep one record per run with those four, plus the prompt version and the model, and you can answer why in minutes instead of guessing. Store ids and hashes for large payloads rather than the payloads themselves, and redact secrets on the way in, because a trace is a copy of everything the agent saw.",
+   "code": r'''TRACE = {
+    "run_id": "r-1042",
+    "prompt_version": "support-v7",
+    "model": "small-classifier",
+    "steps": [
+        {"n": 1, "tool": "get_order", "args": {"order_id": "8841"},
+         "result": {"status": "in transit"}, "ms": 42},
+        {"n": 2, "tool": "answer", "args": {"text": "order 8841 is in transit"}, "result": {}, "ms": 610},
+    ],
+    "stop_reason": "answered",
+}
+
+def review(trace):
+    tools = [s["tool"] for s in trace["steps"] if s["tool"] != "answer"]
+    return {
+        "run": trace["run_id"],
+        "version": trace["prompt_version"],
+        "tools": tools,
+        "slowest_step_ms": max(s["ms"] for s in trace["steps"]),
+        "total_ms": sum(s["ms"] for s in trace["steps"]),
+        "stopped_because": trace["stop_reason"],
+    }
+
+print(review(TRACE))
+# {'run': 'r-1042', 'version': 'support-v7', 'tools': ['get_order'],
+#  'slowest_step_ms': 610, 'total_ms': 652, 'stopped_because': 'answered'}''',
+   "lang": "python"},
+               ],
  'worked': [{'title': 'Prepare a draft without sending it',
              'problem': 'A team wants an agent to answer a customer question using the current '
                         'order and a published policy, but an authorized employee must review the '
@@ -914,7 +1189,20 @@ assert evidence["source_id"] in answer''', 'lang': 'python'}], 'final': '''The a
                {'q': 'What should happen when the model asks for an unregistered tool?',
                 'a': 'Reject it, record the denial, and continue only if there is a safe allowed '
                      'path. Never dynamically add capabilities because the model or a retrieved '
-                     'document requested them.'}],
+                     'document requested them.'},
+  {"q": "How do you decide how much autonomy an agent gets?",
+   "a": "Pick the lowest stop on the dial that solves the problem: fixed chain, router, tool loop, autonomous run. Each stop up buys flexibility and costs predictability and testability, so autonomy is justified by a task whose steps genuinely depend on what the data returns, and it comes with a step cap, an eval set and a trace."},
+  {"q": "What makes a tool easy for a model to use?",
+   "a": "One tool per intent with a name that says what it does, a description that says when to use it and when not to, a schema that rejects what you cannot handle, and an error message that tells the model what to do next. A generic tool with a mode flag hides several behaviours behind one description."},
+  {"q": "What do you record so a run can be replayed?",
+   "a": "The prompt version, model name, temperature or seed, every tool call with its arguments and result, the final answer and the stop reason, under a run id you can find from a complaint. Replay against the same version isolates a prompt change from model drift."},
+  {"q": "Which detectors stop a runaway loop?",
+   "a": "The same tool call repeated, a step that adds no new evidence, and a plan that grows instead of converging, plus the step, token and time budgets. Each stops the run with a named reason and keeps the partial evidence so a person can finish the job."},
+  {"q": "When should an agent escalate to a person?",
+   "a": "On conditions you wrote down: an amount above a limit, confidence below a threshold on a high-impact decision, a request outside the tool set, conflicting sources, or a user asking for a human. Each has a queue and a handoff note that says what it did, what it could not do, and what it recommends."},
+  {"q": "Why budget a run rather than each call?",
+   "a": "Cost grows with the number of steps, so the cap belongs on the run: steps, tokens and a deadline, each failing with the reason it ran out. Measure cost and latency per completed task, because a cheap run that fails costs the tokens and the retry."},
+                     ],
  'practice': [{'task': 'Build an agent with one read-only tool and a fixed maximum number of '
                        'calls.',
                'good': 'The tool uses authenticated identity, a denied or malformed call cannot '
