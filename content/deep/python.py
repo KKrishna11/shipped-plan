@@ -20,7 +20,7 @@ PAGE = {
    'code': 'a = [1, 2, 3]\nb = a\nb.append(4)\nprint(a)              # [1, 2, 3, 4]  same object\n\nc = a.copy()          # shallow copy\nimport copy\ncc = copy.deepcopy(a)  # nested objects copied too\n\n# the classic: a default argument is evaluated once, at definition\ndef add(item, bucket=[]):      # WRONG: shared across calls\n    bucket.append(item)\n    return bucket\n\ndef add(item, bucket=None):    # right\n    bucket = [] if bucket is None else bucket\n    bucket.append(item)\n    return bucket'},
   {'name': 'Functions, arguments and unpacking',
    'body': 'Positional and keyword arguments, defaults, *args and **kwargs are the whole of Python\'s calling convention, and they show up in every library signature. Keyword-only arguments (after a bare `*`) make call sites readable and stop a caller passing a boolean in the wrong position. Functions are objects, so they can be passed, returned and stored, which is what decorators exploit.',
-   'code': 'def fetch(url, *, timeout=5, retries=2):   # keyword-only after *\n    ...\n\nfetch("https://x", timeout=3)          # fine\n# fetch("https://x", 3)                # TypeError: good, it was a mistake\n\ndef log_calls(fn):                     # a decorator is a function of a function\n    def inner(*args, **kwargs):\n        print("calling", fn.__name__)\n        return fn(*args, **kwargs)\n    return inner\n\n@log_calls\ndef add(a, b): return a + b\n\nnums = [1, 2, 3]\nprint(*nums)                            # unpack into arguments\nconfig = {"timeout": 3}\nfetch("https://x", **config)            # unpack into keyword arguments'},
+   'code': 'def fetch(url, *, timeout=5, retries=2):   # keyword-only after *\n    return {"url": url, "timeout": timeout, "retries": retries}\n\nprint(fetch("https://x", timeout=3))\n# fetch("https://x", 3)                 # TypeError: it was a mistake, and Python says so\n\ndef log_calls(fn):                      # a decorator is a function of a function\n    def inner(*args, **kwargs):\n        print("calling", fn.__name__)\n        return fn(*args, **kwargs)\n    return inner\n\n@log_calls\ndef add(a, b):\n    return a + b\n\nprint(add(2, 3))                        # calling add, then 5\n\nnums = [1, 2, 3]\nprint(*nums)                            # unpack into positional arguments\n\nconfig = {"timeout": 3}\nprint(fetch("https://x", **config))     # unpack into keyword arguments\n\ndef report(title, *rows, **meta):       # everything left over is collected\n    return title, rows, meta\n\nprint(report("sales", 10, 20, region="west"))'},
   {'name': 'Comprehensions, iterators and generators',
    'body': 'A comprehension builds a list, dict or set in one expression, and is usually faster and clearer than append in a loop. A generator yields values one at a time, so a 400MB file can be processed in constant memory. `yield` turns a function into a generator; `for` consumes anything iterable. Reach for a generator whenever the data does not need to exist all at once.',
    'code': 'squares = [x * x for x in range(10) if x % 2 == 0]\nby_id = {o["id"]: o for o in orders}\n\n# a generator: one line at a time, constant memory\ndef rows(path):\n    with open(path) as f:\n        for line in f:\n            yield line.rstrip("\\n").split(",")\n\nfor row in rows("orders.csv"):      # never loads the file\n    process(row)\n\n# and the trap: a generator is exhausted after one pass\nrows_gen = rows("orders.csv")\nsum(1 for _ in rows_gen)            # counts\nsum(1 for _ in rows_gen)            # 0, it is empty now'},
@@ -38,7 +38,7 @@ PAGE = {
    'code': 'import asyncio, concurrent.futures as cf\n\n# I/O-bound, many at once: asyncio\nasync def main(urls):\n    async with httpx.AsyncClient() as client:\n        return await asyncio.gather(*(client.get(u) for u in urls))\n\n# I/O-bound, blocking library: a thread pool\nwith cf.ThreadPoolExecutor(max_workers=16) as pool:\n    results = list(pool.map(download, urls))\n\n# CPU-bound: processes, one interpreter per core\nwith cf.ProcessPoolExecutor() as pool:\n    results = list(pool.map(hash_password, passwords))\n\n# and the rule: never call a blocking function inside async code\n# asyncio.to_thread exists for exactly that'},
   {'name': 'Tests, types and making a codebase readable',
    'body': 'pytest runs functions whose names start with `test_`, and fixtures give them data. That is enough to test a parser, a retry and an API. Type hints do not change runtime behaviour, but they let editors and CI catch the wrong argument before it ships, and they document a function signature better than a docstring. Neither is optional once more than one person touches the code.',
-   'code': '# tests/test_parse.py\nimport pytest\nfrom app.parse import parse_amount\n\n@pytest.mark.parametrize("raw,expected", [\n    ("1,200.50", 1200.50),\n    ("₹900", 900.0),\n    ("", None),\n])\ndef test_parse_amount(raw, expected):\n    assert parse_amount(raw) == expected\n\ndef test_parse_rejects_letters():\n    with pytest.raises(ValueError):\n        parse_amount("abc")\n\n# types that pay for themselves\ndef parse_amount(raw: str) -> float | None: ...\n\n# and run them the same way every time: pytest -q in CI'}],
+   'code': '# app/parse.py\ndef parse_amount(raw: str) -> float | None:\n    cleaned = raw.replace(",", "").replace("\\u20b9", "").strip()\n    if not cleaned:\n        return None\n    try:\n        return float(cleaned)\n    except ValueError as e:\n        raise ValueError(f"not an amount: {raw!r}") from e\n\n# tests/test_parse.py\nimport pytest\nfrom app.parse import parse_amount\n\n@pytest.mark.parametrize("raw,expected", [\n    ("1,200.50", 1200.50),\n    ("\\u20b9900", 900.0),\n    ("", None),\n])\ndef test_parse_amount(raw, expected):\n    assert parse_amount(raw) == expected\n\ndef test_parse_rejects_letters():\n    with pytest.raises(ValueError):\n        parse_amount("abc")'}],
  'worked': [
   {'title': 'A messy CSV, parsed once and correctly',
    'problem': 'A partner sends a 400MB CSV of orders. Amounts arrive as "1,200.50", "₹900" and "". Dates are in two formats. Reading it with pandas on a small laptop kills the process, and a naive float() throws on the first row.',
@@ -146,3 +146,324 @@ PAGE = {
   ('Real Python, virtual environments', 'https://realpython.com/python-virtual-environments-a-primer/'),
  ],
 }
+
+# the standard interview concept set, filled in beyond the eight above
+MORE = [
+ {"name": "Classes, dunder methods and dataclasses",
+  "body": "A class is a namespace of attributes plus a recipe for instances. Calling the class runs __new__ to make the object and __init__ to fill it. The dunder methods are the language's hooks: __repr__ for debugging, __eq__ for comparison, __hash__ so instances can go in a set, __add__ for +, __enter__ and __exit__ for with. Define __eq__ and you lose the inherited __hash__, so a mutable object should not be hashable at all. A dataclass writes __init__, __repr__ and __eq__ from the field list, which removes the boilerplate that hides real bugs; frozen=True makes instances immutable and hashable.",
+  "code": r'''from dataclasses import dataclass
+from decimal import Decimal
+
+@dataclass(frozen=True)
+class Money:
+    amount: Decimal
+    currency: str = "INR"
+
+    def __add__(self, other):
+        if self.currency != other.currency:
+            raise ValueError("currency mismatch")
+        return Money(self.amount + other.amount, self.currency)
+
+    def __str__(self):
+        return f"{self.amount:.2f} {self.currency}"
+
+print(Money(Decimal("10.50")) + Money(Decimal("2.25")))   # 12.75 INR
+
+# the same thing by hand, to see what the decorator generates
+class Point:
+    __slots__ = ("x", "y")
+
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+    def __repr__(self):
+        return f"Point({self.x!r}, {self.y!r})"
+
+    def __eq__(self, other):
+        if not isinstance(other, Point):
+            return NotImplemented
+        return (self.x, self.y) == (other.x, other.y)
+
+    def __hash__(self):
+        return hash((self.x, self.y))
+
+print(Point(1, 2) == Point(1, 2))    # True
+print({Point(1, 2): "origin-ish"}[Point(1, 2)])'''},
+ {"name": "Decorators: a function that wraps a function",
+  "body": "A decorator is a callable that takes a function and returns something callable in its place. The @ syntax is just rebinding the name, so @timed above def f means f = timed(f). The wrapper closes over the original function, which is why it can call it, time it, retry it or log its arguments. Always copy the metadata with functools.wraps, or the wrapped function loses its name, docstring and signature, and every traceback and framework that inspects it sees wrapper. A decorator with arguments is one more layer: retry(times=3) returns the decorator. Order matters: the one closest to def runs first.",
+  "code": r'''import functools, time
+
+def timed(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        start = time.perf_counter()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            print(f"{fn.__name__} took {time.perf_counter() - start:.4f}s")
+    return wrapper
+
+def retry(times=3, delay=0.2):
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            for attempt in range(1, times + 1):
+                try:
+                    return fn(*args, **kwargs)
+                except ConnectionError:
+                    if attempt == times:
+                        raise
+                    time.sleep(delay * attempt)
+        return wrapper
+    return decorate
+
+@timed
+@retry(times=2)
+def fetch(url):
+    return url
+
+print(fetch("https://example.com"))'''},
+ {"name": "Scope, closures and late binding",
+  "body": "Names resolve in four places: the local function, the enclosing functions, the module globals, then the builtins. Assignment makes a name local for the whole function, which is why reading a global and then assigning to it raises UnboundLocalError unless you declare global. nonlocal rebinds a name in an enclosing function, which is how a closure keeps state between calls. The trap is late binding: a closure looks names up when it runs, not when it is created, so a lambda built in a loop sees the final value of the loop variable.",
+  "code": r'''count = 0
+
+def bump():
+    global count          # without this line, `count += 1` raises UnboundLocalError
+    count += 1
+
+def make_counter():
+    n = 0
+    def next_value():
+        nonlocal n        # rebinds the enclosing n, not a new local
+        n += 1
+        return n
+    return next_value
+
+c = make_counter()
+print(c(), c())           # 1 2
+
+# late binding: every lambda reads i when it is called
+bad = [lambda: i for i in range(3)]
+print([f() for f in bad])          # [2, 2, 2]
+
+good = [lambda i=i: i for i in range(3)]
+print([f() for f in good])         # [0, 1, 2]'''},
+ {"name": "The iteration protocol: iterables, iterators, generators",
+  "body": "A for loop calls iter() on the object, then next() until StopIteration. An iterable has __iter__; an iterator also has __next__ and returns itself from __iter__. A generator is a function with yield, and calling it returns an iterator without running the body: each next() runs to the next yield and pauses there. That is why a generator can stream a file bigger than memory, and why it can only be consumed once. itertools is the toolbox built on the same protocol: islice for a bounded window, chain, groupby, count. Anything you can loop over, a file, a query cursor, a socket, composes with it.",
+  "code": r'''class Countdown:
+    def __init__(self, start):
+        self.start = start
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.start <= 0:
+            raise StopIteration
+        self.start -= 1
+        return self.start + 1
+
+print(list(Countdown(3)))          # [3, 2, 1]
+
+def countdown(n):
+    while n > 0:
+        yield n
+        n -= 1
+
+g = countdown(3)
+print(next(g), next(g))            # 3 2
+print(list(g))                     # [1]  the rest of the same generator
+
+import itertools
+print(list(itertools.islice(countdown(1_000_000), 3)))   # [3, 2, 1]'''},
+ {"name": "Memory: reference counting, the collector and is versus ==",
+  "body": "CPython frees an object when its reference count reaches zero, and a generational garbage collector sweeps the cycles counting cannot free, a list that contains itself, two objects pointing at each other. That is why del rarely matters and why a cache holding objects keeps them alive. Every instance of a plain class carries a __dict__ of its attributes, which is convenient and expensive; __slots__ replaces it with fixed fields and cuts memory per object, at the cost of no dynamic attributes. `is` compares identity, `==` compares value. Use `is` for None and sentinels, `==` for everything else: CPython caches small integers and interns some strings, so `is` sometimes appears to work on values and then stops.",
+  "code": r'''import sys
+
+a = [1, 2, 3]
+b = a
+print(a is b)              # True, one object with two names
+print(a == [1, 2, 3])      # True, equal values, different objects
+print(sys.getrefcount(a))  # 3: a, b and the argument to getrefcount
+
+x = int("257")
+y = int("257")
+print(x is y)              # False: two objects
+print(x == y)              # True
+
+def f(value=None):
+    return value is None   # the correct test for None
+
+class Row:
+    __slots__ = ("id", "name")
+    def __init__(self, id, name):
+        self.id = id
+        self.name = name
+
+print(sys.getsizeof(Row(1, "asha")))   # smaller than an instance with __dict__'''},
+ {"name": "Sorting: keys, stability and the two-key trick",
+  "body": "sorted() and list.sort() take a key function and sort on its result, which is why you pass key=len or key=lambda r: r['total'] and never a comparison function. The sort is stable: equal keys keep their input order, so sorting by one key then another gives a two-level order. For a descending primary key with an ascending secondary one, negate the number in the tuple. sorted returns a new list, sort mutates in place and returns None, and sorting None values or mixed types raises TypeError. For anything expensive, precompute the key once with key= rather than inside a comparison.",
+  "code": r'''rows = [
+    {"name": "asha", "total": 900, "paid": True},
+    {"name": "ravi", "total": 1200, "paid": False},
+    {"name": "meera", "total": 1200, "paid": True},
+]
+
+print([r["name"] for r in sorted(rows, key=lambda r: r["total"], reverse=True)])
+# ['ravi', 'meera', 'asha']  the tie keeps input order: the sort is stable
+
+# total descending, paid first inside a tie
+print([r["name"] for r in sorted(rows, key=lambda r: (-r["total"], not r["paid"]))])
+# ['meera', 'ravi', 'asha']
+
+names = ["Asha", "ravi", "Meera"]
+print(sorted(names, key=str.lower))     # ['Asha', 'Meera', 'ravi']'''},
+ {"name": "async and await: tasks, gather and cancellation",
+  "body": "An async function returns a coroutine; nothing runs until something awaits it. The event loop runs one coroutine at a time and switches only at an await, which is why a blocking call inside async code stops everything. await runs a coroutine to completion; asyncio.create_task schedules it to run concurrently and gives you a handle; asyncio.gather waits for several and can return exceptions instead of raising the first. wait_for and asyncio.timeout put a limit on how long you will wait, and cancelling a task raises CancelledError inside it, which the coroutine must let propagate after cleaning up.",
+  "code": r'''import asyncio
+import httpx
+
+async def fetch(client, url):
+    r = await client.get(url, timeout=5)
+    return url, r.status_code
+
+async def main(urls):
+    async with httpx.AsyncClient() as client:
+        results = await asyncio.gather(
+            *(fetch(client, u) for u in urls),
+            return_exceptions=True,
+        )
+    for item in results:
+        if isinstance(item, Exception):
+            print("failed:", type(item).__name__)
+        else:
+            print(item)
+
+async def with_deadline(client, url):
+    try:
+        return await asyncio.wait_for(fetch(client, url), timeout=2)
+    except asyncio.TimeoutError:
+        return url, None
+
+asyncio.run(main(["https://example.com", "https://example.org"]))'''},
+ {"name": "Profiling before optimising",
+  "body": "Guesswork about Python performance is usually wrong, because the time is in the C code you did not write, in a query, or in an allocation inside a loop. timeit measures one expression honestly, with repetitions and a warm interpreter; cProfile records every call with its own overhead and tells you which function dominates cumulative time. Read cumtime for the path and tottime for the function itself. Then fix the shape: a set instead of a list for membership, a generator instead of a list, one query instead of a thousand, a compiled library for the numeric loop. Re-measure after each change, because the next bottleneck is somewhere else.",
+  "code": r'''import cProfile, pstats, timeit, random
+
+rows = [{"name": "asha", "total": random.randint(0, 500)} for _ in range(100_000)]
+
+def slow():
+    return [r for r in rows if r["total"] > 100 and r["name"].startswith("a")]
+
+cProfile.run("slow()", "prof.out")
+pstats.Stats("prof.out").sort_stats("cumtime").print_stats(5)
+
+print(timeit.timeit(slow, number=100))    # seconds for 100 runs
+
+# the same work with one pass and no repeated attribute lookups
+def faster():
+    out = []
+    for r in rows:
+        if r["total"] > 100 and r["name"].startswith("a"):
+            out.append(r)
+    return out
+
+print(timeit.timeit(faster, number=100))'''},
+ {"name": "Timezones and JSON: the data that breaks at the edges",
+  "body": "A naive datetime has no timezone and means whatever the reader assumes, so store UTC and convert for display. An aware datetime carries an offset; isoformat writes it, and fromisoformat reads it back. JSON has no date type and no decimal type: a datetime becomes a string by convention and money becomes a string or an integer of minor units, never a float. Pick one encoding for the API and keep it, or one service writes +05:30 and another writes a bare local time and nobody can tell which is which. For payloads, a custom default function or pydantic keeps the conversion in one place.",
+  "code": r'''from datetime import datetime, timezone, timedelta
+from decimal import Decimal
+import json
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+aware = datetime(2026, 12, 28, 9, 0, tzinfo=IST)
+print(aware.isoformat())                           # 2026-12-28T09:00:00+05:30
+print(aware.astimezone(timezone.utc).isoformat())  # 2026-12-28T03:30:00+00:00
+print(datetime.fromisoformat("2026-12-28T09:00:00+05:30") == aware)   # True
+
+def default(o):
+    if isinstance(o, Decimal):
+        return str(o)
+    if isinstance(o, datetime):
+        return o.isoformat()
+    raise TypeError(f"not serialisable: {type(o).__name__}")
+
+print(json.dumps({"total": Decimal("1200.50"), "paid_at": aware}, default=default))
+# {"total": "1200.50", "paid_at": "2026-12-28T09:00:00+05:30"}'''},
+ {"name": "Threads that share state: locks and queues",
+  "body": "A thread is a real OS thread, and the GIL makes each bytecode switch safe but not each statement: x += 1 is read, add, write, and the switch can land in the middle, so two threads lose an update. A Lock around the read-modify-write fixes it, and the lock must cover the whole operation, not part of it. The better design avoids shared state: put work on a queue.Queue and let workers take items, which gives you handover, backpressure and no lock of your own. A daemon thread dies with the process, so anything that must finish belongs in a thread you join or in a process you wait for.",
+  "code": r'''import threading, queue
+
+counter = 0
+lock = threading.Lock()
+
+def bump(n):
+    global counter
+    for _ in range(n):
+        with lock:
+            counter += 1
+
+threads = [threading.Thread(target=bump, args=(10_000,)) for _ in range(4)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print(counter)                     # 40000
+
+jobs = queue.Queue()
+for i in range(100):
+    jobs.put(i)
+
+def worker():
+    while True:
+        item = jobs.get()
+        try:
+            item * 2
+        finally:
+            jobs.task_done()
+
+w = threading.Thread(target=worker, daemon=True)
+w.start()
+jobs.join()
+print(jobs.unfinished_tasks)       # 0'''},
+]
+
+PAGE["concepts"].extend(MORE)
+
+PAGE["mistakes"].extend([
+ {"title": "Removing from a list while iterating it",
+  "wrong": "for row in rows:\n    if row[\"skip\"]:\n        rows.remove(row)",
+  "right": "rows = [r for r in rows if not r[\"skip\"]]",
+  "why": "The for loop walks an index while the remove shifts every later element down, so the item after a removed one is skipped and some are never visited. The same bug appears as a dict changed size during iteration error. Build a new list with a comprehension, or iterate over a copy when you must mutate the original."},
+ {"title": "A closure in a loop that captures the last value",
+  "wrong": "handlers = [lambda: print(i) for i in range(3)]\nfor h in handlers:\n    h()            # prints 2, 2, 2",
+  "right": "handlers = [lambda i=i: print(i) for i in range(3)]\nfor h in handlers:\n    h()            # prints 0, 1, 2",
+  "why": "A closure captures the variable, not its value at definition time, so every lambda reads i when it is called, after the loop has finished. Bind the current value as a default argument, or use functools.partial, which does the same thing explicitly. This is the classic bug behind every button in a loop that acts on the last row."},
+ {"title": "Comparing values with is",
+  "wrong": "if status is \"paid\":\n    ship()",
+  "right": "if status == \"paid\":\n    ship()",
+  "why": "`is` asks whether two names point at the same object, which is not the question for a string, a number or a status that came from a database. It appears to work because CPython caches small integers and interns some literals, and it fails as soon as the value is built at runtime. Use `==` for values and `is` only for None, True, False and your own sentinels."},
+])
+
+PAGE["interview"].extend([
+ {"q": "What does a decorator do, and how do you write one that takes arguments?",
+  "a": "It takes a function and returns a replacement, so @timed above def f rebinds f to timed(f). The wrapper closes over the original and calls it, adding timing, retries or logging. With arguments you add a layer: retry(times=3) returns the decorator that is then applied. Copy the metadata with functools.wraps so the name, docstring and signature survive."},
+ {"q": "What is the difference between is and ==?",
+  "a": "`is` compares identity, whether both names point at the same object; `==` calls __eq__ and compares value. Use `is` for None and sentinels and `==` for everything else. Small integers and some strings are cached, so `is` can look correct for values until one is built at runtime, which is why it is a bug and not a style choice."},
+ {"q": "What happens when you call a class?",
+  "a": "The metaclass __call__ runs __new__ to create the instance, then __init__ on that instance if it is an instance of the class, then returns it. __new__ is for immutable types and singletons, __init__ for filling attributes. Overriding __eq__ without __hash__ makes instances unhashable, which is deliberate: equal mutable objects cannot have a stable hash."},
+ {"q": "How does a for loop work on a custom object?",
+  "a": "It calls iter() on the object, which calls __iter__, then next() until StopIteration. An iterable returns a fresh iterator; an iterator returns itself and holds the position. A generator is the short way to write one: yield pauses the frame, and the state stays until the next call."},
+ {"q": "Why does a lambda in a loop capture the last value?",
+  "a": "Closures capture the variable, not the value, and they look it up when called. By then the loop has finished and the variable holds its final value. Bind the value with a default argument, lambda i=i: i, or use functools.partial."},
+ {"q": "How do you run twenty HTTP calls concurrently in Python?",
+  "a": "If the client is async, asyncio.gather over the coroutines, with return_exceptions=True so one failure does not cancel the rest, and wait_for or asyncio.timeout around each. If it is a blocking client, a ThreadPoolExecutor with about as many workers as you need concurrency: threads are fine because the time is spent waiting, and the GIL is released during the call."},
+ {"q": "A script takes four minutes. How do you find out why?",
+  "a": "Measure, do not guess: timeit for a suspicious expression, cProfile plus pstats sorted by cumulative time for the whole run, and the database log for query time. Then fix the shape of the hot path, a set for membership, a generator for a big file, one query instead of a query per row, and measure again."},
+ {"q": "How do you store and transmit timestamps?",
+  "a": "Store UTC in a timestamptz column or an aware datetime, convert to the user's timezone only for display, and transmit ISO 8601 with an offset. Never store a naive local time, because two services in different regions will disagree about what it means. In JSON a datetime is a string by convention, and money is a string or integer minor units, never a float."},
+ {"q": "Why does x += 1 lose updates across threads?",
+  "a": "It is three operations: read x, add one, write x. The GIL can switch between them, so two threads read the same value and both write the same result, and one increment disappears. A Lock around the whole read-modify-write fixes it. Sharing a queue and letting one worker own the value avoids the problem instead of guarding it."},
+])
