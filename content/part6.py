@@ -33,3 +33,12 @@ s("tokens-embeddings-and-context-windows",
   "The model reads integers, not text, and the window is a hard budget. Retrieval beats stuffing, and chunking decides whether retrieval can work at all.",
   "A retrieval index over your own documents with a measured recall@5 and citations that point at a real section and page.",
   "The failures are quiet: a character count standing in for a token count, chunks cut mid-clause, an index built with one embedding model and queried with another.")
+
+s("function-calling-and-structured-outputs",
+  "Tool schemas and JSON Schema, the call-execute-return loop, argument validation, parallel calls, strict structured output, permissions and idempotency for write tools, streaming, and evaluating tool choice.",
+  "Every agent is this loop with more tools. The engineering is in what the dispatcher refuses, not in what the prompt asks for.",
+  [("OpenAI function calling", "https://platform.openai.com/docs/guides/function-calling"),
+   ("Anthropic tool use", "https://docs.anthropic.com/en/docs/build-with-claude/tool-use/overview")],
+  "The model proposes, code acts. Tool arguments are untrusted input, write tools need approval and idempotency, and the loop needs a step cap.",
+  "An agent with three tools and a step budget: look up an order, read the policy, and issue a refund that cannot spend twice.",
+  "The failures are argument injection, loops with no cap, vague descriptions that pick the wrong tool, and a retry that refunds twice.")
