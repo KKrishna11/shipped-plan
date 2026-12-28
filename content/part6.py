@@ -145,3 +145,13 @@ s("cloud-run",
   "Scale to zero is a cost feature, not a performance feature. The moment latency matters more than the bill, you buy a warm floor, and the moment the work has no waiting user, it belongs in a job rather than a request.",
   "A canary deploy with a timed rollback, a concurrency measurement for a CPU-bound and an I/O-bound handler, and a long script moved into a Cloud Run job with retries and a schedule.",
   "The failures are leaving concurrency at 80 for a CPU-heavy service, putting secrets in environment variables, making an internal service public, and running a long job inside an HTTP request.")
+
+s("bigquery",
+  "Columnar storage and bytes billed, partitioning and clustering, dry runs and maximum bytes billed, batch versus streaming loads, nested and repeated data, slots and editions, scheduled queries, materialised views and incremental tables, and cost control.",
+  "BigQuery charges for the bytes a query reads, so the schema and the query are the engineering. Partitioning, clustering and the columns you select decide whether a dashboard costs rupees or lakhs.",
+  [("BigQuery documentation", "https://cloud.google.com/bigquery/docs"),
+   ("Partitioned tables", "https://cloud.google.com/bigquery/docs/partitioned-tables"),
+   ("Cost best practices", "https://cloud.google.com/bigquery/docs/best-practices-costs")],
+  "Every query is a file scan with a price. Partitioning and clustering choose which files it opens, SELECT * chooses how many columns it pays for, and a maximum bytes billed turns the next mistake into an error instead of an invoice.",
+  "A dashboard query cut from 4.1 TB to 92 GB with the dry runs to prove it, a daily load that survives being run twice with a dedupe key and a MERGE, and a nightly full rebuild converted into an incremental aggregate with a lookback window.",
+  "The failures are querying a partitioned table without a partition filter, streaming rows that should have been one load job, a SELECT * inside a view everyone uses, and joining two huge tables on keys that are not clustered.")
