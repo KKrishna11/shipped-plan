@@ -101,7 +101,7 @@ GET /prweb/api/application/v2/cases/DIS-1042
 {
   "data": { "caseInfo": { "ID": "DIS-1042", "status": "Open-Investigation" },
             "content": { "Amount": 8400, "ReasonCode": "FRAUD" } },
-  "uiResources": { "resources": { "views": [ ... ] } }
+  "uiResources": { "resources": { "views": [ { "type": "Form", "children": [] } ] } }
 }
 
 // classic: a section referenced by a harness
@@ -782,3 +782,143 @@ VIDEOS = {
 # keep the when-rule sample readable (the trailing quote must not be escaped)
 for _c in PAGE['concepts']:
     _c['code'] = _c['code'].replace('"INR\\"', '"INR"')
+BODIES = {
+ 0: "A Pega application is built from rules, and every rule has a name, a class it applies to, a ruleset and a version. Rules are not code files: they are rows in a database, edited in a designer, and assembled at runtime by rule resolution, which picks the most specific rule that matches the class and the circumstances. That is the whole architecture and it explains most of the behaviour people find strange. Changing behaviour is often adding a rule at a more specific class rather than editing an existing one, which is powerful and produces a system where the effective behaviour of a screen is the result of a chain of rules nobody can see in one place. The class hierarchy is the other half: a work class inherits from a parent, and an abstract class holds shared behaviour, so where a rule sits in the hierarchy decides who gets it. Rulesets are the unit of packaging and versioning, and an application is a stack of rulesets with versions pinned, which is how the same platform holds several applications that share a foundation. The mistake people make is editing a rule in a production ruleset to fix one screen, when the same rule is inherited by twenty case types and the change is invisible until a different team reports it.",
+ 1: "A case is the unit of work, and its life is a set of stages, each with steps, each with an assignment to a user or a service. The stages are the visible phases, intake, verification, fulfilment and so on, and they appear in the case life cycle that the business reviews, so they should be named in the language of the business rather than the system. The steps are the work inside a stage, and an assignment is the thing that creates a task in someone's worklist or calls an automation. Then the parts that decide whether a case design survives contact with operations. A stage can be optional, can be revisited, can have an alternate path for an exception, and can run a process at entry or exit, which is where a case type turns into a flow chart nobody can follow if it is overused. The case data lives in the case, so a stage transition is a change of state and an audit point, and the history is what the business asks for when a case is late. Service level agreements are attached at the case and at the step, which is how a deadline becomes a visible escalation rather than a report. The mistake people make is modelling every variation as its own case type, so the business ends up with forty case types that differ in one step and a support team that cannot tell which one to use.",
+ 2: "A Pega data model is a set of properties, and the properties live on classes rather than on tables, with a persistence mapping underneath that decides where the value is stored. That abstraction is convenient and it hides the cost: a property that is not exposed and not persisted looks free, and a data page that is loaded per case is a query per case. Data pages are the caching and access layer, configured with a scope that decides how long they live, requestor, thread, or node, and with a source that can be a connector, a report definition or a lookup. The scope is the decision that matters, because a requestor scoped page is per session and a thread scoped one is per interaction, and a page with the wrong scope either refetches constantly or serves stale data to the wrong person. Then the integration side, where a data page is also the shape you expose to the rest of the system, so the property names become an API contract whether you meant them to or not. The mistake people make is a data page with node scope holding customer data, which every requestor on that node then shares, and the first symptom is a customer seeing someone else's details.",
+ 3: "A flow is the executable part of a case, and in modern Pega most of the case is a stage with steps while flows handle the parts that need branching, looping and sub processes. A flow action is the screen and the processing for one assignment, and the flow decides what happens after it, which is why the flow action and the flow are edited together or the case ends in a shape nobody planned. Then the rules that keep a flow maintainable. Keep the flow to the decisions and put the work in activities, data transforms and decision rules, because a flow with thirty shapes is a diagram that only its author can read. Use sub processes for a piece that is reused, and a case wide flow for the parts that must run regardless of the stage path. Route assignments to a workbasket or a work group rather than to a named person, since a named person is a holiday away from a stalled case. Then the debugging reality: a case that will not move is usually a flow action with a validation error, an assignment routed to nobody, or a decision rule returning a shape that does not exist. The mistake people make is putting business logic in the flow shape rather than in a decision rule, which makes it untestable and invisible to the business analyst who owns the rule.",
+ 4: "Decisioning is where the business rules live, and Pega gives you several forms for different shapes of decision. A when rule is a single condition, and it is the right tool when the answer is yes or no and the expression is short. A decision table is a list of rows with conditions and results, evaluated in order, which is the right tool for a rate, a limit or an eligibility list, because the business can read and change it. A decision tree is a nested set of branches, which is the right tool when the decision is genuinely hierarchical and the table would be sparse. Then the parts that decide whether the business can own it: the rules should be in a ruleset the business can change without a deploy, the values should be data rather than literals in an expression, and every rule should have a test case that shows what it returns for the inputs that matter. The trap is a decision table with overlapping rows, where the first match wins and the business believes the later row applies, which is the most common source of a wrong price. The mistake people make is encoding a policy as a long when expression, which nobody can review, instead of a table with one row per policy clause.",
+ 5: "The UI in Pega is sections and harnesses, and the split is the thing to understand. A harness is the frame of a case screen, the header, the navigation and the layout, and a section is a piece of content that can be reused inside it. The same section can appear in a harness, in a flow action and in a portal, which is what makes reuse possible and what makes a change to a section ripple through every screen that uses it. Then the modern shift, since Constellation moves the rendering to a React based front end and the platform serves a page definition rather than generated HTML. That changes the skill set: the layout is no longer pixel controlled in the same way, custom components are built as DX components and registered with the platform, and a lot of the old tricks with sections and custom styles stop being available. The behaviour that still matters is the same: keep the section small, keep the validation in the rule rather than in the field, and use the standard harness for the standard case so the accessibility and the mobile behaviour come for free. The mistake people make is building a bespoke harness for every case type, so a platform upgrade becomes a rewrite of screens that never needed to be custom.",
+ 6: "Pega security is layered, and the layers are easy to confuse. Authentication decides who you are, through an access group that names an authentication service, which can be SAML, OIDC, LDAP or the platform's own. The access group also names the application, the ruleset stack and the portal, so it is the object that ties a user to a way of working rather than just a set of permissions. Authorisation is roles and privileges: a role grants access to a class or a set of rules, and a privilege is a named check that a flow or a button can test, which is how a specific action is gated without a whole role. Then the data level, which is where the leaks live, since attribute based access control can filter rows by property, and a report or a data page that bypasses it returns everything. The auditing is the last layer, and it is the one an auditor asks for: who changed which case, who opened which record, and what the access group was at the time. The mistake people make is granting a role at the application level because the screen needed it, which gives every user of that application the capability rather than the handful who needed it.",
+ 7: "Deployment in Pega is about rule resolution and application versions rather than about compiling and shipping files. A ruleset has versions, an application has a version that pins the rulesets, and a change moves through a pipeline as a product file that is imported into the next environment. The mechanics that matter: a rule that exists in a higher ruleset version wins, so the same rule name can exist in several versions and only one is effective; a data transform or a section that is overridden at a more specific class wins for that class; and a ruleset that is not in the application's stack is not used at all, however present it looks in the designer. That is why a change that works in development can do nothing in production, because the production application pins an earlier ruleset version. Then the operational side: a product file that is imported idempotently, a rollback that is a version change rather than a file restore, and a smoke test of the case types that matter after each import. The mistake people make is editing a rule directly in production to fix an incident, which creates a difference between the repository and the running system that the next deployment silently overwrites.",
+}
+
+for index, body in BODIES.items():
+    PAGE["concepts"][index]["body"] = body
+
+C = []
+
+C.append({
+ "name": "Performance and guardrails",
+ "lang": "text",
+ "body": "Pega performance problems are almost always one of four things, and the platform's guardrails exist to keep you away from all four. A data page with the wrong scope, which either refetches on every interaction or holds data for the whole node. A flow that loads a list by iterating and reading per row, which is the N+1 in a platform that will happily do it. A report definition over a class hierarchy that scans every subclass because the filter is on a property that lives on the parent. And a UI section that renders a repeating grid with a when rule per cell, so a hundred rows become thousands of rule evaluations. The guardrails are the platform's own warnings on these: a warning on a data page scope, a warning on a long running activity, a warning on a flow with too many shapes, and a performance report from the designer that lists the rules taking the most time. Then the measurement, because a Pega case is a chain of rule evaluations and the useful profile is per rule rather than per request, which is what the alert log and the performance tooling give you. The mistake people make is tuning the database when the case is slow because of a data page that reloads on every assignment, which is a configuration change rather than a query change.",
+ "code": """# where the time actually goes, in a Pega application
+# 1. the alert log, per requestor, for the slow interactions
+grep -i "PEGA00" prpc.log | awk '{print $NF}' | sort | uniq -c | sort -rn | head
+
+# 2. the guardrail warnings on the rules that are used most
+#    Designer > Dev Studio > Tools > Guardrails, filtered to the application ruleset
+#    look for: data page scope warnings, long running activities, flow complexity
+
+# 3. a data page with the wrong scope, which is the most common cause
+#    Thread  -> reloaded every interaction, correct for per interaction data
+#    Requestor -> per session, correct for the logged in user
+#    Node  -> shared by everyone on the node, correct only for reference data
+SELECT pzPVStream FROM pr_data_admin WHERE pyRuleName = 'D_CustomerList';
+
+# 4. the report definition that scans the hierarchy
+#    filter on a property that lives on the parent class, so every subclass is read
+#    fix: move the property down, or use a dedicated reporting class
+
+# 5. the query behind it, from the database rather than from the platform
+SELECT sql_id, executions, ROUND(elapsed_time/1e6, 1) AS seconds, sql_text
+FROM v$sql
+WHERE sql_text LIKE '%PR_DATA%'
+ORDER BY elapsed_time DESC FETCH FIRST 10 ROWS ONLY;""",
+})
+
+C.append({
+ "name": "Upgrade paths",
+ "lang": "text",
+ "body": "A Pega upgrade is a project with three separate risks: the platform version, the application's own customisations, and the data. The platform upgrade itself is a documented procedure, usually a new installation with the database migrated and the rules imported, rather than an in place patch, and the version you are going to has a supported path from the version you are on, which is the first thing to check because skipping major versions is often not supported. The customisation risk is the one that surprises teams: a rule that overrode a standard rule may now conflict with a new standard rule, and the guardrails that list overridden and deprecated rules are the work list. The data risk is the schema, since the platform's own tables change between versions and the application's custom tables do not, so a custom table that joined a platform table needs checking. Then the process that makes it survivable: a copy of production restored into a staging environment, the upgrade applied there, the case types smoke tested end to end, and the overridden rules reviewed one by one. Do it on a cadence rather than as a one off, because the cost grows with the gap. The mistake people make is postponing the upgrade for years and then discovering that the supported path requires two intermediate upgrades and that half the customisations are on rules the platform has since replaced.",
+ "code": """# the checks that make an upgrade a project rather than a gamble
+# 1. the supported path from the current version, from the platform's own guide
+#    going 8.4 -> 8.8 usually means 8.4 -> 8.6 -> 8.8, not a direct jump
+
+# 2. the rules that override a standard rule, which is the real work list
+#    Designer > Configure > Application > Inventory, or the guardrail report:
+SELECT pyRuleName, pyClassName, pxInsName
+FROM pr4_rule_vw
+WHERE pyRulesetName NOT LIKE 'Pega-%'
+  AND pyRuleName IN (SELECT pyRuleName FROM pr4_rule_vw WHERE pyRulesetName LIKE 'Pega-%');
+
+# 3. custom tables that reference platform tables, which change between versions
+SELECT table_name, column_name, referenced_table_name
+FROM all_constraints
+WHERE constraint_type = 'R' AND referenced_table_name LIKE 'PR_%';
+
+# 4. the data migration, rehearsed on a restored copy
+#    pg_restore / RMAN restore into staging, then run the upgrade there first
+#    and record the duration, because the production window depends on it
+
+# 5. the smoke test that has to pass before the window closes
+#    create a case, move it through every stage, run one report, one integration""",
+})
+
+C.append({
+ "name": "Cloud and cost",
+ "lang": "text",
+ "body": "Pega is priced by named users and by capacity, and the shape of the bill follows the shape of the deployment rather than the amount of code. On Pega Cloud the platform runs as a managed service with a fixed number of environments, a background processing tier and a database tier, and the costs that grow are the number of environments, the storage of the case data and the volume of the background jobs. The decisions that move the number are the ones to make early: how many environments the pipeline needs, since a full stack per developer is the largest single line, how long case history is retained, since Pega keeps a lot of history and every case is a row plus attachments, and how much of the work runs in the background tier rather than in the request. Then the architectural choices that show up in the bill months later: a data page that reloads on every interaction is CPU, an attachment stored in the database is storage and backup time, and a report definition run on demand by fifty users is the background tier doing the same query fifty times. The licensed user count is the other axis, and it is a commercial decision, so the useful engineering contribution is a clear picture of who actually needs a named user versus who could use a case portal or an integration account. The mistake people make is sizing for the pilot, then discovering that the production case volume, the history retention and the background jobs multiply the cost in a way no code change can undo.",
+ "code": """# where a Pega Cloud bill actually goes, and the levers on each line
+# licensed users        named user count, by persona and by access group
+SELECT pyAccessGroupName, COUNT(*) AS users
+FROM data_admin_operator
+GROUP BY pyAccessGroupName
+ORDER BY users DESC;
+
+# environments          a full stack per developer is the largest single line
+#                       share one dev environment, keep staging and production separate
+
+# case data and storage: every case is a row, and every attachment is bytes
+SELECT COUNT(*) AS cases,
+       ROUND(SUM(pzPVSize) / 1024 / 1024, 1) AS case_data_mb
+FROM pc_work;
+
+SELECT ROUND(SUM(pzPVSize) / 1024 / 1024 / 1024, 2) AS attachments_gb
+FROM pc_data_workattach;
+
+# background processing: the jobs that run when nobody is watching
+SELECT pyJobName, pyNextRunTime, pySchedule
+FROM pr_sys_appschedule
+WHERE pyEnabled = 'true';
+
+# and the retention policy, which is the cheapest lever on the storage line
+#    case type by case type: resolved cases older than N months purged
+SELECT pxObjClass, COUNT(*) AS resolved
+FROM pc_work
+WHERE pyStatusWork = 'Resolved-Completed'
+GROUP BY pxObjClass
+ORDER BY resolved DESC;""",
+})
+
+PAGE["concepts"].extend(C)
+
+PAGE["mistakes"].extend([
+ {
+  "title": "A node scoped data page holding customer data",
+  "wrong": "The data page that loads a customer record is left at node scope, so every requestor on that node shares one copy and a customer sees the previous customer's details.",
+  "right": "Requestor or thread scope for anything that belongs to a person, and node scope only for reference data that is identical for everyone.",
+  "why": "Scope is the lifetime and the audience of the cache. A page scoped to the node is shared by every session on it, which is a data leak rather than a performance setting.",
+ },
+ {
+  "title": "Editing a rule directly in production",
+  "wrong": "A rule is changed in the production designer to fix an incident, so the running system differs from the repository and the next deployment overwrites the fix.",
+  "right": "Fix it in the development ruleset, move it through the pipeline as a product file, and keep the production system read only for rules.",
+  "why": "Rule resolution reads from the database, so an edit in production takes effect immediately and leaves no record in version control. The next import silently reverts it.",
+ },
+])
+
+PAGE["interview"].extend([
+ {"q": "What decides which rule Pega actually uses?",
+  "a": "Rule resolution: the most specific match on the class hierarchy, then the ruleset and version in the application's stack, then the circumstances. A rule that is present in the designer but not in the application's ruleset stack is never used, which is why a change can work in development and do nothing in production when the application pins an earlier version."},
+ {"q": "How do you keep a case type maintainable as it grows?",
+  "a": "Name the stages in the language of the business, keep the work in decision rules and data transforms rather than in flow shapes, route assignments to workbaskets or work groups rather than to named people, and model a variation as a condition rather than as a new case type, so the business is not choosing between forty near identical case types."},
+ {"q": "Where do Pega performance problems usually come from?",
+  "a": "A data page with the wrong scope, a per row read inside a flow, a report definition that scans a whole class hierarchy because the filter is on a parent property, and a repeating grid with a when rule per cell. The guardrail report points at all four, and the alert log tells you which interaction is slow."},
+ {"q": "What is the real work in a Pega upgrade?",
+  "a": "The overridden rules. The platform upgrade is a documented procedure, but every rule that overrides a standard rule is a potential conflict with the new version, and the guardrail inventory is the list. Add the supported version path, a restored production copy, and an end to end smoke test of the case types that matter."},
+ {"q": "What drives a Pega Cloud bill?",
+  "a": "Licensed users, the number of environments, case data and attachment storage, and background processing volume. The engineering levers are environment consolidation, a retention policy per case type, data pages with the right scope, and attachments stored outside the case database. The user count is commercial, so the engineering job is a clear picture of who needs a named user."},
+])
+
+INTERVIEW_KINDS.extend(["fundamentals", "practical", "debugging", "practical", "practical"])
