@@ -694,3 +694,205 @@ VIDEOS = {
     'why': 'A practical modeling walkthrough in an automation tool. Validate tool-specific steps against the current product and keep model semantics separate.',
   },
 }
+
+# the eight standard interview concepts the page does not cover
+PAGE['concepts'] += [
+ {'name': 'Simulation and bottlenecks',
+  'body': "A model is a description; a simulation is a prediction, and the difference is the arrival rate and the service time on each activity. Once those two numbers exist, the arithmetic that matters becomes available. Utilisation is arrival rate times service time divided by capacity, and a resource above about eighty percent utilisation produces a queue that grows faster than the extra work suggests, which is the counter-intuitive part interviewers probe. Little's law connects the three numbers: work in progress equals arrival rate times cycle time, so a team holding forty cases at four arrivals a day is looking at a ten day cycle time whether or not anyone is slow. The bottleneck is the activity with the highest utilisation, and improving anything else moves the queue rather than the throughput. Run the simulation before the change, with the arrival rate of the busiest hour rather than the daily average, because an average hides the peak that decides the experience.",
+  'code': r'''# utilisation, queue growth and the bottleneck, from arrival rate and service time
+RESOURCES = {
+    "intake":     {"capacity": 4, "service_min": 25, "arrivals_per_hour": 8},
+    "assessment": {"capacity": 2, "service_min": 45, "arrivals_per_hour": 8},
+    "approval":   {"capacity": 1, "service_min": 15, "arrivals_per_hour": 8},
+}
+
+for name, r in RESOURCES.items():
+    offered = r["arrivals_per_hour"] * r["service_min"] / 60      # work arriving, in staff-hours
+    utilisation = offered / r["capacity"]
+    # M/M/1 waiting time, for a sense of how the queue grows near saturation
+    wait_min = (utilisation / (1 - utilisation)) * r["service_min"] if utilisation < 1 else float("inf")
+    print(f"{name:11} utilisation {utilisation:5.0%}  expected wait {wait_min:6.1f} min")
+
+bottleneck = max(RESOURCES.items(), key=lambda kv: kv[1]["arrivals_per_hour"] * kv[1]["service_min"]
+                 / (60 * kv[1]["capacity"]))
+print("bottleneck:", bottleneck[0], "- adding capacity anywhere else moves the queue")''',
+  'lang': 'python'},
+ {'name': 'RPA versus workflow versus BPM suite',
+  'body': "Three tools that all claim to automate a process, and the difference is where the logic lives. RPA drives a user interface: a bot clicks the same buttons a person clicks, which is the fastest way to automate a process with no API and the most brittle thing you can build, because every redesign breaks it. A workflow engine calls services: the steps are activities with typed inputs and outputs, the state is durable, and the process is expressed in code or a DSL. A BPM suite adds the layer above the engine, a model a business analyst can read, a task list for people, forms, rules and monitoring. The selection question is not which is more modern. It is how the work is reachable: no API and no budget for one, RPA. APIs and a developer-owned process, a workflow engine. A process with human approvals, many roles and a business that wants to change the flow without a release, a BPM suite, accepting the licence and the vendor's model. Most large organisations end up with all three, and the failure is running the same process through two of them.",
+  'code': r'''# the same step, three ways: the choice is about how the work is reachable
+STEP = "check the customer's credit limit"
+
+# 1. RPA: drives the screen, breaks when the screen moves
+#    bot.click("#customer-search"); bot.type("#id", customer_id); bot.read("#limit")
+
+# 2. workflow engine: a typed activity, retried, with durable state
+@activity.defn
+async def check_credit_limit(customer_id: str) -> dict:
+    return await credit_service.get_limit(customer_id)          # an API, not a screen
+
+# 3. BPM suite: a modelled task with a role, a form and an SLA
+TASK = {"id": "check-credit", "assignee_role": "credit-analyst",
+        "form": "credit-check-v3", "sla_hours": 4, "escalate_to": "credit-lead"}
+
+def choose(has_api: bool, human_decision: bool, business_edits_flow: bool) -> str:
+    if not has_api: return "rpa"
+    if human_decision and business_edits_flow: return "bpm-suite"
+    return "workflow-engine"''',
+  'lang': 'python'},
+ {'name': 'Automation readiness',
+  'body': "Before automating a process, four questions decide whether the automation will survive. Is the process stable, meaning it has not changed in three months and is not about to be replaced, because automating a moving target bakes in the current mess. Is the input standard, because a process fed by scanned faxes and free-text emails will spend its budget on exception handling rather than on the happy path. Is the volume worth it, since a task done twice a week by five minutes is four hours a year and a project to save it costs more than it returns. And is there an owner who will maintain it, because an automation without an owner decays into a bot nobody dares turn off. The fifth question is the one teams skip: what happens to the exceptions, since the happy path is usually eighty percent and the remaining twenty is where the people are. A process with a well-understood exception path automates well; one where every case is a judgement call automates the easy part and leaves the queue.",
+  'code': r'''# a readiness score that says no, which is the useful output
+def readiness(process: dict) -> tuple[int, list[str]]:
+    score, notes = 0, []
+    if process["months_unchanged"] >= 3: score += 25
+    else: notes.append("process changed recently: automate after it settles")
+    if process["structured_input_pct"] >= 80: score += 25
+    else: notes.append(f"{100 - process['structured_input_pct']}% of inputs are unstructured")
+    if process["hours_per_month"] >= 20: score += 25
+    else: notes.append(f"only {process['hours_per_month']} hours a month: the return is thin")
+    if process.get("owner") and process.get("exception_runbook"): score += 25
+    else: notes.append("no owner or no exception runbook: it will decay")
+    return score, notes
+
+p = {"months_unchanged": 7, "structured_input_pct": 92, "hours_per_month": 140,
+     "owner": "ops-lead", "exception_runbook": None}
+score, notes = readiness(p)
+print(score, "of 100", "ready" if score >= 75 else "not ready", notes)''',
+  'lang': 'python'},
+ {'name': 'Human tasks and SLAs',
+  'body': "A human task is a work item in a queue with a due date, and the design decisions are about what happens when the date passes. The task needs a role rather than a named person, so absence does not stall the process, and a candidate group with a claim step so two people do not work the same case. It needs a priority that reflects the consequence rather than the arrival order, because a first-in-first-out queue puts the urgent case behind forty routine ones. The SLA is a target with three behaviours attached: a warning before the deadline, an escalation at it, and a recorded breach when it passes, since an SLA nobody measures is a wish. Two failure modes are worth naming. The queue that is measured on average hides the case that waited nine days while the average stayed at two, so measure the tail. And escalation that goes to a person with no capacity adds a second late task to the first, so the escalation target should be someone who can change the priority, not just read it.",
+  'code': r'''# a work queue with a due date, a claim step and an escalation that goes somewhere useful
+from datetime import datetime, timedelta, timezone
+
+def create_task(case_id: str, role: str, priority: int, sla_hours: int) -> dict:
+    now = datetime.now(timezone.utc)
+    return {"case_id": case_id, "role": role, "priority": priority,
+            "state": "unclaimed", "claimed_by": None,
+            "due_at": now + timedelta(hours=sla_hours),
+            "warn_at": now + timedelta(hours=sla_hours * 0.75),
+            "escalate_to": "duty-manager"}          # someone who can change the priority
+
+def next_task(tasks: list[dict], role: str) -> dict | None:
+    mine = [t for t in tasks if t["role"] == role and t["state"] == "unclaimed"]
+    # consequence first, arrival second: FIFO puts the urgent case behind forty routine ones
+    return min(mine, key=lambda t: (-t["priority"], t["due_at"]), default=None)
+
+def breaches(tasks: list[dict], now: datetime) -> dict:
+    late = [t for t in tasks if t["due_at"] < now and t["state"] != "done"]
+    waits = sorted((now - t["due_at"]).total_seconds() / 3600 for t in late)
+    return {"count": len(late), "worst_hours": round(waits[-1], 1) if waits else 0,
+            "median_hours": round(waits[len(waits) // 2], 1) if waits else 0}''',
+  'lang': 'python'},
+ {'name': 'Lean and six sigma',
+  'body': "Lean and Six Sigma are two diagnoses that get applied to the same process and answer different questions. Lean asks where the waste is: waiting, over-processing, rework, handoffs, approvals that change nothing. Its instrument is a value stream map with the process time and the wait time on every step, and the ratio between them is usually the finding, since a process with two hours of work and nine days of elapsed time has a queue problem, not a work problem. Six Sigma asks how much the process varies, because a step that averages four days but ranges from one to twenty cannot be promised to anyone. Its instruments are the control chart and the capability measure, and the target is a defect rate, not a speed. Applied together the sequence matters: reduce the waiting first with Lean, because a process with a huge queue cannot be measured meaningfully, then reduce variation with Six Sigma, then automate the result. Automating before either is the expensive way to make the waste faster.",
+  'code': r'''# value stream map: process time against elapsed time, the ratio is the finding
+STEPS = [
+    {"step": "intake",        "process_h": 0.5, "wait_h": 4},
+    {"step": "credit check",  "process_h": 0.25, "wait_h": 26},
+    {"step": "underwriting",  "process_h": 1.5, "wait_h": 48},
+    {"step": "documentation", "process_h": 0.75, "wait_h": 18},
+    {"step": "disbursement",  "process_h": 0.25, "wait_h": 6},
+]
+
+process = sum(s["process_h"] for s in STEPS)
+elapsed = process + sum(s["wait_h"] for s in STEPS)
+print(f"work {process:.2f}h, elapsed {elapsed:.2f}h, flow efficiency {process / elapsed:.1%}")
+
+# and variation, which is the other question: a promise needs a range, not an average
+import statistics
+durations = [1.0, 1.2, 0.9, 12.0, 1.1, 0.8, 20.0, 1.0]          # days, per case
+print("median", statistics.median(durations), "mean", round(statistics.mean(durations), 2),
+      "p90", sorted(durations)[int(len(durations) * 0.9) - 1])''',
+  'lang': 'python'},
+ {'name': 'Case management',
+  'body': "Not every process is a route. A case is a piece of work with a goal, a history and an unpredictable path: a claim with an injury, a dispute with three parties, an onboarding with a missing document. Modelling it as a flow chart produces a chart with forty branches that nobody maintains, which is why case management exists as a separate style. The model instead defines the case file, the milestones that must be reached, the tasks that can be raised at any time, and the rules that decide what is allowed next. The person handling it chooses the path, which is the point. What the system provides is the state, the documents, the deadlines and the audit, not the sequence. The design question that decides whether this works is what counts as done: a case with milestones and a closure decision can be managed, and a case with no definition of finished becomes a folder that is never closed and a queue nobody can size.",
+  'code': r'''# a case: milestones and allowed actions, not a fixed route
+CASE = {
+    "id": "claim-2026-00814",
+    "goal": "settle or decline the claim",
+    "milestones": {
+        "reported":        {"done": True,  "at": "2026-12-20T09:12:00+05:30"},
+        "assessed":        {"done": False, "due": "2026-12-29"},
+        "decision":        {"done": False, "due": "2027-01-05"},
+        "paid_or_closed":  {"done": False, "due": "2027-01-10"},
+    },
+    "documents": ["claim_form.pdf", "photos.zip"],
+    "missing": ["repair_quote"],
+    "history": [],
+}
+
+ALLOWED = {
+    "assessed":       ["request_document", "assign_assessor", "escalate"],
+    "decision":       ["approve", "decline", "request_second_opinion"],
+    "paid_or_closed": ["pay", "close_no_fault"],
+}
+
+def allowed_actions(case: dict) -> list[str]:
+    current = next((m for m, v in case["milestones"].items() if not v["done"]), None)
+    if current is None:
+        return []
+    if case["missing"]:
+        return ["request_document"]                 # blocked on an input, and it says so
+    return ALLOWED.get(current, [])
+
+print(allowed_actions(CASE))''',
+  'lang': 'python'},
+ {'name': 'RACI and responsibility',
+  'body': "Every process has a decision that two roles believe they own, and RACI is the cheapest way to find it before it becomes an argument. Responsible does the work, accountable answers for the outcome and is exactly one person per activity, consulted gives input before the decision, informed hears after it. The discipline is in the two constraints: one accountable per row, and no row where everyone is informed and nobody is accountable. In process terms the matrix maps onto the model, so every activity, gateway and human task has a named role, and every handoff between lanes has an accountable owner on each side. Two failure patterns are worth recognising. A matrix with eleven consulted roles is a decision that will take a week. And a matrix that describes the organisation chart rather than the work produces a process where every step crosses three departments, which is a design problem the matrix has merely documented.",
+  'code': r'''# one accountable per activity, and the check that catches the matrix nobody owns
+RACI = {
+    "assess claim":        {"claims-officer": "R", "claims-lead": "A", "finance": "I"},
+    "approve settlement":  {"claims-lead": "R", "head-of-claims": "A", "finance": "C", "legal": "C"},
+    "pay":                 {"finance": "R", "finance-controller": "A", "claims-officer": "I"},
+    "notify customer":     {"claims-officer": "R", "claims-lead": "A"},
+}
+
+def audit(raci: dict) -> list[str]:
+    problems = []
+    for activity, roles in raci.items():
+        accountable = [r for r, v in roles.items() if v == "A"]
+        if len(accountable) != 1:
+            problems.append(f"{activity}: {len(accountable)} accountable, needs exactly 1")
+        consulted = [r for r, v in roles.items() if v == "C"]
+        if len(consulted) > 3:
+            problems.append(f"{activity}: {len(consulted)} consulted, the decision will stall")
+    return problems
+
+for p in audit(RACI):
+    print("problem:", p)''',
+  'lang': 'python'},
+ {'name': 'Audit and compliance',
+  'body': "A process that touches money, health or personal data has to answer three questions years later: what happened, who decided, and on what evidence. The design decision that makes that possible is to record the events rather than the current state, because a status field tells you where a case is and not how it got there. Each event carries the case id, the actor, the timestamp, the action and the input the decision used, and it is append-only, so a correction is another event rather than an edit. Two further properties make it evidence rather than logging. The record has to be complete for the decisions that matter, which means the model itself names which activities are auditable, since a process that logs everything produces a haystack. And it has to be tamper-evident, with a hash chain or a write-once store, because an audit trail that an administrator can edit answers nothing. Retention follows the regulation, not the storage budget, and a personal data purge has to leave the audit record intact without the personal data in it.",
+  'code': r'''# an append-only decision log with a hash chain: evidence, not a status column
+import hashlib, json
+from datetime import datetime, timezone
+
+class DecisionLog:
+    def __init__(self):
+        self.events, self.prev = [], "0" * 64
+
+    def record(self, case_id: str, actor: str, action: str, inputs: dict) -> dict:
+        event = {"case_id": case_id, "actor": actor, "action": action,
+                 "inputs": inputs,                            # what the decision was based on
+                 "at": datetime.now(timezone.utc).isoformat(),
+                 "prev": self.prev}
+        digest = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+        event["hash"] = digest
+        self.prev = digest
+        self.events.append(event)
+        return event
+
+    def verify(self) -> bool:
+        prev = "0" * 64
+        for e in self.events:
+            body = {k: v for k, v in e.items() if k != "hash"}
+            if body["prev"] != prev or hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest() != e["hash"]:
+                return False
+            prev = e["hash"]
+        return True
+
+log = DecisionLog()
+log.record("claim-2026-00814", "claims-lead", "approve", {"amount": 42000, "rule": "policy-7.2"})
+print("chain intact:", log.verify())''',
+  'lang': 'python'},
+]
