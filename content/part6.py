@@ -69,3 +69,12 @@ s("model-selection-and-inference-optimization",
   "Pick the cheapest model that clears your bar, then buy throughput with batching and caching. The tail is what users feel, so p95 is the number to hold.",
   "A table of three models on your own eval set with accuracy, p95 and cost per thousand, and a cascade that beats picking one.",
   "The failures are choosing on a leaderboard, optimising the average while the tail explodes, quantising without a per-field check, and a semantic cache answering somebody else question.")
+
+s("supervised-and-unsupervised-learning",
+  "Labelled versus unlabelled problems, the supervised workflow in order, metrics that match the decision, class imbalance, overfitting and cross-validation, k-means and DBSCAN, PCA as a diagnostic, and clustering embeddings for discovery.",
+  "Most shipped ML is supervised, most of the work is the dataset and the baseline, and most unsupervised work is discovery that needs a human to confirm it.",
+  [("scikit-learn supervised guide", "https://scikit-learn.org/stable/supervised_learning.html"),
+   ("Rules of Machine Learning", "https://developers.google.com/machine-learning/guides/rules-of-ml")],
+  "Split before anything, baseline before the model, errors before the score. A 0.99 model usually means leakage, not skill.",
+  "A churn model with a defined label, a time split, a baseline, a threshold chosen from costs, and a reason beside every row.",
+  "The failures are accuracy on imbalanced data, leaking the future, treating clusters as findings, and choosing k by inertia.")
