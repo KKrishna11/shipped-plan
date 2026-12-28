@@ -16,7 +16,11 @@ PAGE = {
   'concepts': [
     {
       'name': 'Mockito and the test double taxonomy',
-      'body': 'A dummy is passed but never used. A stub returns canned answers. A spy wraps a real object and records calls while keeping its behaviour. A mock is a stub that also lets you assert on interactions. Mockito blurs the last three on purpose: mock() gives a blank object, spy() gives a wrapper around a real one, and verification works on both. The distinction that matters in review is what a test asserts. If it asserts a return value, the double is a stub and could be a hand-written fake. If it asserts a call, the double is a mock and the test is coupled to the interaction, which is only acceptable when the interaction is the requirement.',
+      'body': r"""A dummy is passed but never used. A stub returns canned answers. A fake is a working but simplified implementation. A spy wraps a real object and records calls while keeping its behaviour. A mock is a stub that also lets you assert on interactions. Mockito blurs the last three on purpose: mock() gives a blank object, spy() wraps a real one, and verification works on both, so the class name in the test tells you nothing about which kind of double you have.
+
+The distinction that matters in review is what the test asserts. If it asserts a return value, the double is a stub, and a hand-written fake would often be clearer and more reusable. If it asserts a call, the double is a mock, and the test is now coupled to the interaction, which is only acceptable when the interaction is the requirement: an email sent, a charge attempted, a message published. A test that asserts a call because the call was convenient is a test that will fail on the next refactor without a bug existing.
+
+A worked case: one PaymentGateway double used three ways in three tests, as a stub that returns a captured charge, as a spy that keeps the real validation and stubs only the network call, and as a mock whose call count is the assertion. The mistake this prevents: calling every double a mock and then asserting interactions everywhere, so the suite tests the shape of the code rather than its behaviour and every refactor is expensive.""",
       'code': r"""// stub: only the return value matters
 var repo = mock(OrderRepository.class);
 when(repo.find("o-9")).thenReturn(new Order("o-9", 125000));
@@ -29,7 +33,11 @@ verify(gateway).charge(argThat(req -> req.amount() == 125000));""",
     },
     {
       'name': 'Stubbing with when, thenReturn, and argument matchers',
-      'body': 'when(mock.method(args)).thenReturn(value) programs a response. thenThrow, thenAnswer and thenCallRealMethod cover errors, computed answers and partial behaviour. Chained thenReturn values are consumed in order, which is how a test models "fails once, succeeds on retry". Argument matchers replace literal arguments: any(), eq(), anyString(), argThat(predicate). The rule that trips everyone: if one argument uses a matcher, every argument must, or Mockito throws InvalidUseOfMatchersException. Stub the calls the test actually makes, and no more: an unused stub is a lie about what the code needs.',
+      'body': r"""when(mock.method(args)).thenReturn(value) programs a response. thenThrow, thenAnswer and thenCallRealMethod cover errors, computed answers and partial behaviour. Chained values are consumed in order, which is how a test models "fails once, then succeeds" without a state machine. Argument matchers replace literals: any(), eq(), anyString(), anyList(), argThat(predicate), with eq() needed for a literal that sits beside a matcher.
+
+The rule that trips everyone: if one argument uses a matcher, every argument must. Mixing a raw value with any() throws InvalidUseOfMatchersException, and the message points at the last call rather than the mistake. For spies and void methods, doReturn(value).when(spy).method() is the form that does not invoke the real method while the stub is being set up. Stub only the calls the test actually makes: an unused stub is a lie about what the code needs, and with strict stubs it is also a failure.
+
+A worked case: a retry path where the first call throws and the second returns, written as a chained thenThrow().thenReturn(), with a captor on the argument to prove the second attempt carried the same idempotency key. The mistake this prevents: stubbing the method the code calls internally instead of the collaborator it calls, which leaves the real network call in place and turns a unit test into a flaky integration test.""",
       'code': r"""when(gateway.charge(any())).thenThrow(new GatewayTimeout())
                               .thenReturn(new Capture("pay_2"));
 
@@ -43,7 +51,11 @@ when(gateway.charge(any(), eq("INR"))).thenReturn(capture);""",
     },
     {
       'name': 'Verification: times, never, and order',
-      'body': 'verify(mock).method(args) asserts exactly one call with those arguments. times(n), never(), atLeastOnce() and atMost(n) adjust the count; inOrder(a, b) asserts sequence across mocks. Verification is the right assertion when the requirement is about an effect you cannot observe: an email sent, a queue published, a charge attempted. It is the wrong assertion when a return value would prove the same thing, because a value assertion survives refactoring and a call assertion does not. verifyNoMoreInteractions is a strictness trap: it fails on any unverified call, including calls that are harmless, so use verifyNoUnverifiedInteractions only where the interaction set is genuinely part of the contract.',
+      'body': r"""verify(mock).method(args) asserts exactly one call with those arguments. times(n), never(), atLeast(n), atMost(n) and only() adjust the count; inOrder(first, second) asserts a sequence across several mocks; timeout(ms) and after(ms) exist for asynchronous code that calls back on another thread. Verification is the right assertion when the requirement is an effect you cannot observe through a return value: an email queued, a message published, a charge attempted.
+
+It is the wrong assertion when a return value would prove the same thing, because a value assertion survives a refactor and a call assertion does not. The two strictness tools deserve care as well: verifyNoInteractions(mock) asserts the collaborator was never touched, and verifyNoMoreInteractions(mock) asserts that everything it did was already verified, which fails on any incidental call and makes a test brittle for no benefit. Use the first freely, the second only where the whole interaction set is genuinely part of the contract.
+
+A worked case: a service that should send exactly one email, verified with times(1) on the mailer and never() on the SMS sender, with the argument checked by a captor so the test proves who the mail went to rather than only that something happened. The mistake this prevents: verifying every call a collaborator received, which turns an implementation detail into a requirement and breaks the test on the next harmless change.""",
       'code': r"""verify(gateway, times(1)).charge(any());
 verify(gateway, never()).refund(any());
 verify(mailer, timeout(500)).send(argThat(m -> m.to().equals("a@example.com")));
@@ -55,7 +67,11 @@ order.verify(gateway).charge(any());""",
     },
     {
       'name': 'Spies, partial mocks, and when not to use them',
-      'body': 'A spy calls the real method unless you stub it, which makes it useful for legacy classes where you want one method real and another controlled. It is also the double most likely to mislead: a spy on a class with side effects runs them, and a spy on a final class or a class with constructor dependencies needs care. Partial mocks with doReturn().when(spy) exist because when(spy.method()) would call the real method while setting up the stub. My rule is that a spy is a signal: the class is doing two things and one of them should be extracted. Use it as a temporary measure while refactoring, not as a permanent design.',
+      'body': r"""A spy wraps a real object: unstubbed methods run their real implementation, and stubbed ones return what you programmed. That makes a spy the tool for a legacy class where one method does real work and another reaches the network. Partial mocks with doReturn(value).when(spy) exist because when(spy.method()) would call the real method while the stub is being set up, which for a method with side effects means the side effect happens before the test begins.
+
+A spy is also the double most likely to mislead. It runs real code, so a spy on a class that writes files, sends mail or mutates a shared cache does all of that during the test. It needs the inline mock maker to spy on final classes and final methods, and it hides the fact that the class has two responsibilities. My rule is that a spy is a signal: the class is doing two things and one of them should be extracted, so use the spy as a temporary measure while refactoring rather than as the permanent design.
+
+A worked case: a report builder that formats and also writes to S3, spied so formatting stays real and the write is stubbed, with a comment naming the extraction that will remove the spy. The mistake this prevents: a suite full of spies on classes that touch the world, which passes locally, fails in CI when the credentials are absent, and never gets refactored because the tests depend on the current shape.""",
       'code': r"""var repo = spy(new InMemoryOrders());
 doReturn(0).when(repo).count();        // doReturn first: when() would call it
 
@@ -66,7 +82,11 @@ doNothing().when(service).send(any());   // service is doing rendering AND sendi
     },
     {
       'name': 'Argument captors and asserting on captured values',
-      'body': 'An ArgumentCaptor records the argument a mock received so the test can assert on it after the fact. That matters when the value is built inside the code under test: a request object with an idempotency key, a timestamp, a computed total. Capture once, assert the fields that carry meaning, and avoid capturing to re-verify what a matcher could have asserted inline. Captors are also the clean way to assert on a collection argument, where the ordering or the count is part of the requirement.',
+      'body': r"""An ArgumentCaptor records the argument a mock received so the test can assert on it afterwards. That matters when the value is built inside the code under test: a request object carrying an idempotency key, a timestamp, a computed total, an audit entry. You declare a captor for the type, pass capture() where the argument goes, call verify, then read getValue() or getAllValues() and assert the fields that carry meaning.
+
+Use a captor when the assertion is about the content of a constructed object, and an inline matcher when the assertion is about one property that eq() or argThat() can express. Capturing to re-verify what a matcher could have asserted adds two lines and hides the intent. Captors are also the clean way to assert on a collection argument, where the count and the order are part of the requirement, and to assert that a value is not null before reading a field from it, which is where a bare matcher gives a NullPointerException instead of a useful failure.
+
+A worked case: a payment call whose argument is a request object, captured so the test can assert the amount in minor units, the currency and the idempotency key, rather than only that some object was passed. The mistake this prevents: asserting that the method was called with any() and calling the test done, which passes when the amount is wrong, when the currency is missing and when the idempotency key changes on every retry.""",
       'code': r"""var captor = ArgumentCaptor.forClass(ChargeRequest.class);
 verify(gateway).charge(captor.capture());
 
@@ -78,7 +98,11 @@ assertThat(sent.idempotencyKey()).isEqualTo("o-9");   // built inside the servic
     },
     {
       'name': 'Mocking static methods and constructors',
-      'body': 'Mockito 5 mocks static methods through mockStatic, scoped to a try-with-resources block so the mock is closed and the real behaviour restored. Constructors are mocked with mockConstruction, which intercepts new and returns a controllable instance. Both are legitimate for third-party code you cannot inject, such as a static utility that reads a system clock or a client built with new inside a method. Both are a smell in your own code: a static call you need to mock is a dependency you could have passed in. The scoping matters in parallel test runs, because a static mock is global to the JVM while it is open.',
+      'body': r"""Static methods and constructors are mocked through the inline mock maker, which is the default from Mockito 5 and available earlier through the mockito-inline artifact. mockStatic(Foo.class) returns a MockedStatic scoped to a try-with-resources block, so the mock is closed and the real behaviour restored when the block exits; mockConstruction(Foo.class) intercepts new inside the block and hands back a controllable instance. Both are legitimate for code you cannot inject: a static utility that reads a clock, a client constructed with new inside a method, a vendor SDK with a static singleton.
+
+Both are a smell in your own code. A static call you need to mock is a dependency you could have passed in, and a constructor you need to intercept is usually a factory you could have injected. The scoping matters in more than style: a static mock is global to the JVM while it is open, so a parallel test run in the same JVM can see it, and an unclosed MockedStatic leaks into the next test in the class.
+
+A worked case: a service that calls Instant.now() through a static utility, with a static mock that fixes the clock to one instant so the test can assert the expiry it writes. The mistake this prevents: mocking your own static helper because it was quicker than adding a constructor parameter, and then having a test suite that cannot run in parallel and a class that cannot be tested without the mock maker.""",
       'code': r"""try (var clock = mockStatic(Instant.class)) {
     clock.when(Instant::now).thenReturn(Instant.parse("2026-03-01T10:00:00Z"));
     assertThat(service.expiresAt()).isEqualTo(Instant.parse("2026-03-01T10:30:00Z"));
@@ -92,7 +116,11 @@ try (var construction = mockConstruction(HttpClient.class,
     },
     {
       'name': 'Common Mockito errors: unnecessary stubbing and strictness',
-      'body': 'Mockito’s default strictness catches stubs the test never uses (UnnecessaryStubbingException) and stubs that would fail if called (PotentialStubbingProblem). Both are helpful and both are frequently silenced instead of fixed. An unnecessary stub usually means the test asserts a different path than it thinks, or the stub was left over from a copy-paste. An unfinished stubbing exception means when() was called with a mock inside its argument list, which is a real bug in the test. Fix the test; do not add lenient() to make it pass, because lenient() turns a check into a habit.',
+      'body': r"""Mockito's default strictness, applied by the Mockito extension, catches two things: a stub the test never uses (UnnecessaryStubbingException) and a stub that would fail if the code called it (PotentialStubbingProblem). Both are useful signals and both get silenced instead of fixed. An unnecessary stub usually means the test asserts a different path than its author believed, or the stub is left over from a copy of another test. A stubbing problem usually means the code calls the mock with arguments the stub did not expect, which is a real difference in behaviour rather than a test annoyance.
+
+The third error is UnfinishedStubbingException, and its cause is a bug in the test: when() was called with a mock method inside its argument list, so Mockito saw a nested stubbing call and lost track of the outer one. The fix is to compute the argument before the when() call. lenient() exists for genuine cases, such as a shared setup method that stubs for several tests, and using it to silence a warning turns a check into a habit.
+
+A worked case: a test with three stubs where the code path uses one, so two are unnecessary; the correct response is to delete them, and the deletion reveals that the test never exercised the branch it claims. The mistake this prevents: adding lenient() at the class level after the first failure, which disables the check for every test in the file and hides the next real problem.""",
       'code': r"""// UnnecessaryStubbingException: this stub is never used by the code path under test
 when(repo.find(any())).thenReturn(order);       // remove it, or assert the path that uses it
 
@@ -105,7 +133,11 @@ lenient().when(repo.count()).thenReturn(0);""",
     },
     {
       'name': 'Mockito in a Spring Boot test suite',
-      'body': 'In Spring Boot there are two different jobs and they use different tools. A unit test of a service uses @ExtendWith(MockitoExtension.class) with @Mock fields and @InjectMocks, no Spring context, and runs in milliseconds. A slice test of a controller uses @WebMvcTest with @MockitoBean (formerly @MockBean) and starts a thin context to prove the HTTP layer. Mixing them is how suites become slow: a @SpringBootTest with five mocks usually wanted to be a plain unit test. Use the unit test for logic, the slice for serialisation and routing, and one full-context test for wiring.',
+      'body': r"""Spring Boot has two different jobs and they want different tools. A unit test of a service uses @ExtendWith(MockitoExtension.class) with @Mock fields and @InjectMocks, starts no Spring context, and runs in milliseconds. A slice test of a controller uses @WebMvcTest with @MockitoBean (the current name; older code uses @MockBean) and starts a thin context to prove routing, serialisation and validation. A full @SpringBootTest is for wiring: does the context start, does the bean graph resolve.
+
+Mixing them is how suites become slow. A @SpringBootTest with five mocks usually wanted to be a plain unit test, and the context it starts costs seconds per test class whether or not the test needs it. The practical split is one full-context test per application, slices for the web and persistence layers, and unit tests for everything with logic. The other mistake is injecting mocks into a context test and then asserting on the mock, which tests the test rather than the wiring.
+
+A worked case: an order service tested with a mocked repository and clock as a plain unit test, the controller tested with @WebMvcTest and a mocked service, and one context test that proves the application starts with the real beans. The mistake this prevents: a suite that takes twenty minutes because every logic test boots Spring, so developers stop running it before pushing.""",
       'code': r"""@ExtendWith(MockitoExtension.class)
 class PaymentServiceTest {
   @Mock OrderRepository repo;
@@ -119,6 +151,98 @@ class PaymentControllerTest {
   @Autowired MockMvc mvc;
 }""",
       'lang': 'java',
+    },
+    {
+              'name': "Resetting and lifecycle",
+              'body': r"""With the Mockito extension, mocks declared with @Mock are created fresh for each test method: call history, stubs and recorded interactions do not survive into the next test, and there is nothing to reset. That default is why reset() is rarely needed and why seeing it in a @BeforeEach is a signal rather than a routine. A reset in setup usually means the mock is shared: a field on a base class, a static, or a mock created in @BeforeAll, and a shared mock carries one test's stubs into another.
+
+JUnit's lifecycle changes the picture. Under the default per-method lifecycle the extension rebuilds the mocks; with PER_CLASS and a @BeforeAll the same instance serves every test, so state leaks and reset() becomes necessary rather than decorative. A MockedStatic or MockedConstruction block is a different case again: it must be closed, and a try-with-resources is what guarantees the real behaviour comes back even when the test fails.
+
+A worked case: a base test class holding a mocked mailer, where the first test's stub silently satisfied the second test's call so the second passed without its own setup, and the fix was to move the mock to each test class rather than reset it in setup. The mistake this prevents: reset() used to paper over a shared mock, which removes the symptom and leaves the design that produced it, so the next test to depend on order fails somewhere else.""",
+              'code': r"""// the default: fresh mocks per test, nothing to reset
+@ExtendWith(MockitoExtension.class)
+class OrderServiceTest {
+
+    @Mock Mailer mailer;            // new instance for every @Test
+    @InjectMocks OrderService service;
+
+    @Test void sendsOneReceipt() {
+        service.place(order);
+        verify(mailer, times(1)).send(any());
+    }
+    // the next test starts with zero recorded interactions, no reset() needed
+}
+
+// the shape that does need care: one instance shared across the class
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+class SharedMockTest {
+    @Mock Mailer mailer;
+
+    @BeforeEach void clear() { Mockito.reset(mailer); }   // a signal: the mock is shared
+}
+
+// a scoped static mock closes itself, even when the test fails
+try (MockedStatic<Clock> fixed = mockStatic(Clock.class)) {
+    fixed.when(Clock::instant).thenReturn(Instant.parse("2026-12-28T00:00:00Z"));
+    service.expireStaleOrders();
+}""",
+              'lang': "java",
+    },
+    {
+              'name': "Over-mocking and test design",
+              'body': r"""Every mock is a claim about how the code collaborates, so a test that mocks three internal collaborators is a test that the algorithm is shaped the way it is today. Mock the boundaries you do not own: the network, the database driver, the clock, the message broker, a third-party SDK. Let the domain objects run for real, because they are the thing whose behaviour you are trying to pin down, and use a hand-written fake for a collaborator with interesting behaviour, so several tests share one believable implementation instead of three stubs that disagree.
+
+The classic over-mocking failure is a test that passes while the feature is broken. Every layer is mocked, each mock returns what the layer above expects, and nobody has run the real call, so a wrong field name in a JSON payload or a changed API path is invisible. The other failure is a suite that cannot survive a refactor: rename a private method or extract a class and twenty tests fail with no bug in the code. Both come from the same cause, which is asserting the structure instead of the behaviour.
+
+A worked case: a service that talks to a payment provider through a small adapter interface of your own. The adapter is mocked in the service's unit tests, and one integration test runs the real adapter against the provider's sandbox, so the payload is proven in one place and the logic is tested in isolation. The mistake this prevents: mocking the provider's SDK directly in ten tests, which couples every test to a vendor API and still never proves the request was valid.""",
+              'code': r"""// over-mocked: three internal collaborators, and the real request is never built
+@Mock Pricing pricing;
+@Mock TaxTable taxes;
+@Mock PaymentClient payments;     // the vendor SDK, mocked in every test
+
+// better: one boundary you own, plus one integration test for the adapter
+interface PaymentGateway {                 // your interface, not the vendor's
+    Charge charge(Money amount, IdempotencyKey key);
+}
+
+class CheckoutService {
+    private final PaymentGateway gateway;  // mocked in the unit test
+    private final Pricing pricing;         // real: it is the logic under test
+}
+
+// the adapter is proven once, against the sandbox, with a real payload
+@Test void adapterSendsTheDocumentedPayload() {
+    var gateway = new StripeGateway(sandboxClient);
+    Charge charge = gateway.charge(Money.inr(1250), IdempotencyKey.of("o-9"));
+    assertThat(charge.status()).isEqualTo("captured");
+}""",
+              'lang': "java",
+    },
+    {
+              'name': "Performance of mocks",
+              'body': r"""Mocks are cheap individually and expensive in aggregate. Each mock() generates a subclass of the target type at runtime, which means class generation and a class loader cache entry per type; the inline mock maker goes further and instruments the class under test so that statics and constructors can be intercepted, which slows class loading for that class. None of this shows up in one test. In a suite of several thousand tests, a meaningful share of the wall clock can be class generation and context startup rather than assertions.
+
+The costs are unevenly distributed. Static and construction mocking are the most expensive per use. A @SpringBootTest per test class is usually the largest cost in the suite and has nothing to do with Mockito at all. Creating a mock inside a loop, or a mock per iteration of a parameterised test, multiplies the generation cost for no benefit. And the inline mock maker conflicts with some JVM optimisations, which is why a suite that switched mock makers can change its runtime without changing a single assertion.
+
+A worked case: a suite that took minutes because every logic test booted Spring, where moving the logic tests to plain Mockito tests cut the time without touching a single assertion. The mistake this prevents: optimising the mock framework. Measure first: the surefire or Gradle report per class shows whether the time is in context startup, class generation or the code under test, and only one of those is worth changing.""",
+              'code': r"""// three costs, in the order they usually matter
+// 1. a Spring context per test class - the biggest cost, and not Mockito's
+@SpringBootTest                      // seconds, per class
+@ExtendWith(MockitoExtension.class)  // milliseconds, no context
+
+// 2. static and construction mocking - the most expensive per use
+try (MockedStatic<Clock> c = mockStatic(Clock.class)) { /* inline instrumentation */ }
+
+// 3. mocks created inside a loop or per parameterised case
+@ParameterizedTest @ValueSource(ints = {1, 2, 3, 4, 5})
+void slow(int n) {
+    Mailer mailer = mock(Mailer.class);   // a generated class per invocation
+}
+
+// measure before changing anything: the per-class time is already reported
+// mvn test   -> target/surefire-reports/*.txt, one line per class
+// gradle test -> build/reports/tests/test/index.html, sorted by duration""",
+              'lang': "java",
     },
   ],
   'worked': [
@@ -317,7 +441,7 @@ verify(mailer, never()).send(any());""",
     },
     {
       'q': 'Explain the difference between when(...).thenReturn and doReturn(...).when(...).',
-      'a': 'when(mock.method()) actually calls the method to record the stub, which is fine on a mock and dangerous on a spy because the real method runs. doReturn(...).when(spy).method() records the stub without invoking the method, so it is the safe form for spies and for stubbing void methods you cannot call in an expression.',
+      'a': 'when(mock.method()) actually calls the method to record the stub, which is fine on a mock and dangerous on a spy because the real method runs. doReturn(value).when(spy).method() records the stub without invoking the method, so it is the safe form for spies and for stubbing void methods you cannot call in an expression.',
     },
     {
       'q': 'A test fails with UnnecessaryStubbingException. What do you do?',
