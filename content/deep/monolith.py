@@ -18,7 +18,11 @@ PAGE = {
  },
  "concepts": [
   {"name": "What a monolith is, and what it is not",
-   "body": "A monolith is a single deployable artefact containing multiple bounded contexts. It is not a synonym for bad code, a single file, or a lack of structure. Plenty of monoliths are well factored, with modules, clear interfaces and tests per module; plenty of microservice estates are distributed spaghetti where every service reaches into three others. The useful distinction is not size but coupling: can you change the pricing rules without touching checkout, and can you tell whether you broke it? A monolith where the answer is yes is a good system with a single deployment, which is a perfectly respectable engineering choice.",
+   "body": r"""A monolith is a single deployable artefact that contains more than one bounded context. It is not a synonym for bad code, a single file, or a lack of structure. Plenty of monoliths are well factored, with modules, interfaces and tests per module; plenty of microservice estates are distributed spaghetti where every service reaches into three others.
+
+The useful distinction is coupling, not size. Can you change the pricing rules without touching checkout, and can you tell whether you broke it? A monolith where both answers are yes is a good system with a single deployment, which is a respectable engineering choice and the default most products should start from. The size of the codebase tells you almost nothing: a 200,000-line monolith with real module boundaries is easier to change than twelve services that share a database.
+
+A worked case: two systems of similar size, one where a pricing change touches three files and runs a module's tests in seconds, and one where the same change requires a full build, a shared staging slot and a release train. The difference is the boundary discipline, not the deployment unit. The mistake this prevents: reading "monolith" as a diagnosis and starting a rewrite when the actual problem was that nobody had drawn a boundary.""",
    "code": r'''# a monolith with real modules: one deploy, explicit boundaries
 app/
   catalog/          # public interface: catalog/api.py
@@ -34,7 +38,11 @@ app/
 # the rule: checkout imports catalog.api, never catalog._internal''',
    "lang": "bash"},
   {"name": "The deployment unit is the real difference",
-   "body": "The one property that separates a monolith from a service architecture is what has to be released together. In a monolith, a change to the pricing rules and a change to the checkout flow ship in the same release, which means one rollback undoes both and one bad commit blocks both. That is the cost, and it is a coordination cost rather than a technical one: it appears when more than one team needs to ship on its own schedule. Everything else people attribute to monoliths, such as scaling, language choice and reliability, is either solvable inside one deploy or a consequence of this one fact.",
+   "body": r"""The one property that separates a monolith from a service architecture is what must be released together. In a monolith, a change to pricing and a change to checkout ship in the same release, so one rollback undoes both and one bad commit blocks both. That is the cost, and it is a coordination cost rather than a technical one: it appears when more than one team needs to ship on its own schedule.
+
+Everything else people attribute to monoliths is either solvable inside one deploy or a consequence of this single fact. Scaling is solvable by running more copies of the same artefact; language choice is a real constraint but rarely the binding one; reliability is a function of how the process fails, not of how many processes there are.
+
+A worked case: three teams on one deploy, where the release train waits for the slowest team every Thursday. The measurable symptom is lead time, not latency: a one-line change waits days for a slot. The mistake this prevents: arguing about architecture in the abstract when the concrete question is whether a team can ship without asking another team's permission, and whether that is worth the cost of splitting.""",
    "code": r'''# the monolith's release: everything, together
 git tag v2026.12.20 && ./deploy.sh v2026.12.20
 # pricing fix + checkout feature + a schema migration in one artefact
@@ -45,7 +53,11 @@ kubectl set image deploy/pricing pricing:v1.4.2
 kubectl set image deploy/checkout checkout:v2.9.0''',
    "lang": "bash"},
   {"name": "Modular monolith: boundaries without a network",
-   "body": "A modular monolith keeps one deployment and makes the modules real: each module has a public interface and private internals, modules communicate through those interfaces rather than through each other's tables, and the build enforces it. The enforcement is the part that distinguishes it from a well intentioned folder structure. In Java that is a module system or an architecture test; in Python it is an import linter; in TypeScript it is a path restriction in the compiler or an eslint rule. Without enforcement, the modular monolith decays into a monolith with folders, which is what most people mean when they say the approach does not work.",
+   "body": r"""A modular monolith keeps one deployment and makes the modules real: each has a public interface and private internals, modules talk through those interfaces rather than through each other's tables, and the build enforces it. The enforcement is what distinguishes it from a well-intentioned folder structure, because a boundary that is not checked is a boundary that will be crossed on the first deadline.
+
+The tools exist in every ecosystem: a module system or an architecture test in Java, an import linter in Python, a path restriction in the TypeScript compiler or a lint rule, a package boundary with a private visibility in Go. The rule they enforce is the same: module A may import module B's public surface and nothing else, and no module reads another's tables.
+
+A worked case: an orders module that exposes a service interface and a published view, a billing module that calls the interface, and a build step that fails when billing imports anything from orders' internal namespace. The mistake this prevents: the folder structure that looks modular and is not, which is what most people mean when they say the modular monolith approach did not work for them.""",
    "code": r'''# Python: enforce the boundary with an import linter in CI
 # .importlinter
 [importlinter]
@@ -58,14 +70,22 @@ source_modules = app.checkout
 forbidden_modules = app.pricing._internal, app.catalog._internal''',
    "lang": "ini"},
   {"name": "The same app built both ways, and what actually changed",
-   "body": "Building one application as a monolith and as a modular monolith is a useful exercise because it isolates what the boundary work buys. The application logic does not change. What changes is where the seams are: the modular version has an explicit interface per module, a rule that nobody reaches into another module's tables, and a test that fails when someone does. The measured difference is usually in change cost rather than runtime: how many files a typical feature touches, and how often a change to one module breaks a test in another. That is the number to bring to the argument, because it is the thing the architecture is supposed to improve.",
+   "body": r"""Building one application as a plain monolith and as a modular monolith isolates what the boundary work buys, because the application logic does not change. What changes is where the seams are: an explicit interface per module, a rule that nobody reaches into another module's tables, and a test that fails when someone does.
+
+The measured difference is in change cost rather than runtime. How many files does a typical feature touch, how many tests run, how often does a change in one module break a test in another, and how long does a new engineer take to find where a behaviour lives. Those numbers are the ones to bring to an architecture argument, because they are what the design is supposed to improve and they can be counted before and after.
+
+A worked case: the same feature implemented both ways, where the modular version touched four files in one module and the plain version touched eleven across three, with no difference in response time. The mistake this prevents: arguing from benchmarks. Runtime differences between the two shapes are usually noise, and the argument that wins is about how many people have to agree before a change ships.""",
    "code": r'''# the measurement that decides the argument
 # files touched per feature (last 20 features): monolith 7.4, modular 3.1
 # cross module test failures per week: 11 -> 2
 # deploy frequency and lead time: unchanged, which is the point''',
    "lang": "bash"},
   {"name": "Why a large company rejects microservices",
-   "body": "The interesting case is not a small team choosing a monolith. It is a company with the engineering budget for anything choosing one, and the reason is usually the same: their scaling problem was never the application. Shopify, and similar companies, run very large systems as a modular monolith because the cost they were optimising was coordination and operational surface, not compute. A monolith on a modern runtime with a shared-nothing database layer and good caching handles enormous traffic, and the team keeps one deployment, one debugger and one trace. The trade they accept is that the boundaries must be enforced in code rather than by a network.",
+   "body": r"""The interesting case is not a small team choosing a monolith; it is a company with the engineering budget for anything choosing one. The reason is usually the same: their scaling problem was never the application. A modular monolith on a modern runtime, with a shared-nothing database layer and good caching, handles enormous traffic, and the team keeps one deployment, one debugger and one trace.
+
+What such a company optimises is coordination and operational surface, which are the costs that grow with the number of deployables rather than with request volume. The trade they accept is that boundaries must be enforced in code rather than by a network, and that a genuinely independent scaling need has to be handled inside the process or extracted deliberately.
+
+A worked case: a retailer running its storefront as one deployable with enforced modules, extracting only the search index and the media pipeline, because those two had a different scaling curve and different failure modes. The mistake this prevents: copying a large company's public architecture story without its headcount. The pattern that works at three hundred engineers is often the one that sinks a team of eight.""",
    "code": r'''# the shape that scales inside one deploy
 # 1. stateless application processes, many of them, behind a load balancer
 # 2. a database per module inside one cluster, or schemas with no cross access
@@ -76,7 +96,11 @@ forbidden_modules = app.pricing._internal, app.catalog._internal''',
 # per team, and a monolith can do many if the pipeline is good''',
    "lang": "bash"},
   {"name": "When the monolith becomes the problem",
-   "body": "A monolith is the problem when the deployment unit becomes a coordination unit that people cannot work around. The symptoms are specific: two teams block each other on a release, a change to one area requires the whole test suite and a shared release train, a single failing test in an unrelated module stops everyone, and the rollback of one team's change reverts another's. None of those is about code size or request volume. They are about how many people have to agree before anything ships, and the answer is either to fix the pipeline and the module boundaries or to split the deployment, and splitting is the more expensive of the two to try first.",
+   "body": r"""A monolith is the problem when the deployment unit becomes a coordination unit that people cannot work around. The symptoms are specific and none of them is code size: two teams block each other on a release, a change to one area requires the whole test suite and a shared release train, a single failing test in an unrelated module stops everyone, and rolling back one team's change reverts another's.
+
+Those symptoms point at two possible fixes, and their order matters. The cheaper one is to fix the pipeline and the boundaries: per-module test selection, a faster build, enforced module interfaces, feature flags so a half-finished change can ship dark. The expensive one is to split the deployment. Splitting first, before the pipeline and boundaries are healthy, produces the same coordination problems plus a network.
+
+A worked case: a team that reduced a 40-minute suite to 6 minutes with affected-module test selection and shipped independently the same week, without splitting anything. The mistake this prevents: treating a split as the fix for a slow pipeline, when the split multiplies the pipeline by the number of services.""",
    "code": r'''# the symptoms, as measurements rather than opinions
 # lead time for a one line change: 3 days (target 1 day)
 # deploys per week per team: 0.4, blocked on a shared release train
@@ -84,18 +108,28 @@ forbidden_modules = app.pricing._internal, app.catalog._internal''',
 # rollbacks that reverted another team's change: 3 last quarter''',
    "lang": "bash"},
   {"name": "Making the modules real: enforcement and the database",
-   "body": "The boundary that survives is the one the build checks and the database respects. Two rules do most of the work. No module reads another module's tables: it calls the interface, or it reads a view the owning module publishes, which is how a modular monolith keeps the option of separating later without a data migration. And no module imports another's internals: enforced by an architecture test that runs on every pull request, so the boundary is a failing build rather than a code review comment. The third rule is about transactions, because a monolith tempts you to wrap two modules in one transaction, and that coupling is what makes a later split painful.",
-   "code": r'''-- each module owns its schema; other modules read a published view
-create schema pricing;
-create table pricing.rule (...);
+   "body": r"""The boundary that survives is the one the build checks and the database respects. Two rules do most of the work. No module reads another module's tables: it calls the interface, or it reads a view the owning module publishes, which keeps the option of a later split without a data migration. And no module imports another's internals: enforced by an architecture test that runs on every pull request, so the boundary is a failing build rather than a review comment.
 
-create view catalog.public_price as
-  select sku, amount, currency from pricing.rule where active;
+The third rule is about transactions. A monolith tempts you to wrap two modules in one transaction, and that coupling is exactly what makes a later split painful, because the two modules now share an atomicity requirement that a network cannot provide. Keep a transaction inside one module's aggregate, and let cross-module effects go through an event or a compensating step.
 
--- and catalog's code may only select from catalog.public_price
--- not from pricing.rule, which is enforced by a grant, not a comment
-grant select on catalog.public_price to app_catalog;
-revoke all on pricing.rule from app_catalog;''',
+A worked case: a billing module that reads orders through a published view and never joins to the orders tables, so the day it moved out, the data came with it and nothing else changed. The mistake this prevents: a shared schema with joins across modules, which is the single thing most likely to turn a planned extraction into a rewrite.""",
+   "code": r"""-- the rule: a module reads its own tables, or a view its owner publishes
+CREATE SCHEMA orders;
+CREATE SCHEMA billing;
+
+CREATE VIEW billing.order_totals AS          -- the published surface, owned by orders
+  SELECT id, total_cents, currency FROM orders.orders WHERE status = 'paid';
+
+GRANT USAGE ON SCHEMA billing TO app_billing;
+GRANT SELECT ON billing.order_totals TO app_billing;
+-- and nothing on orders.orders: a query against it fails in CI, not in review
+
+-- the architecture test that keeps it true (Python: import-linter)
+-- [importlinter:contract:modules]
+-- name = modules do not reach into each other
+-- type = forbidden
+-- source_modules = billing
+-- forbidden_modules = orders.internal""",
    "lang": "sql"},
   {"name": "The honest comparison: performance, cost and team shape",
    "body": "The performance argument is usually weaker than people assume. A monolith avoids network hops and serialisation, so a request that would cross three services is one function call, and a benchmark of the same logic in both shapes typically shows the monolith faster at the median and dramatically simpler at the tail, because there is no partial failure to reason about. What microservices buy is independent scaling of one hot component, independent deploys, and a hard boundary that a team cannot accidentally cross. What they cost is a network, a deployment pipeline per service, versioning between services, distributed tracing, and an on call rotation that now includes the mesh. Both are legitimate, and the deciding inputs are team count, deploy frequency and whether one component genuinely needs different scaling.",
@@ -107,6 +141,152 @@ revoke all on pricing.rule from app_catalog;''',
 # operations:   monolith 1 pipeline; services N pipelines + discovery + mesh
 # the input that decides: how many teams need to ship independently''',
    "lang": "bash"},
+  {
+           'name': "The big ball of mud failure mode",
+           'body': r"""The big ball of mud is what a monolith becomes when no boundary is ever enforced: every module can reach every table, every class can call every other class, and the dependency graph has cycles in it. The symptoms are recognisable long before anyone reads the code. A small change requires reading five unrelated areas. Two features in different parts of the product cannot be worked on at the same time because they touch the same class. Nobody can say which code owns a rule, so it exists in three places and they disagree. The build takes long enough that people batch changes.
+
+The cause is never a single decision. It is a series of reasonable ones: a deadline met by calling into another module's internals, a query written against a table because the interface did not exist yet, a shared "utils" package that grows without limit. Each one is cheaper than the alternative at the moment it is made, which is why the failure mode is so common and why it needs an automated check rather than good intentions.
+
+A worked case: a codebase where the orders table was read by six modules, so the first extraction attempt needed a data migration and a rewrite of all six. The mistake this prevents: concluding that monoliths are the problem. The problem is unenforced boundaries, and a microservice estate with the same habits is harder to fix, not easier.""",
+           'code': r"""# the symptoms are measurable before anyone refactors
+$ find . -name '*.py' | xargs grep -l "from utils" | wc -l        # 61 files, one shared blob
+$ python -m importlinter                                          # 0 contracts, so 0 boundaries
+$ ls app/modules                                                   # folders, not modules
+
+# the cycles, which are the part that makes change expensive
+orders.service -> billing.service -> orders.service
+
+# the first three contracts, added in this order
+[importlinter:contract:1]
+name = no module imports another module's internals
+type = forbidden
+source_modules = orders, billing, catalog
+forbidden_modules = orders.internal, billing.internal, catalog.internal
+
+# then: no shared "utils" as a dependency of everything
+# then: no module reads another module's tables (checked in CI against the database)""",
+           'lang': "bash",
+  },
+  {
+           'name': "Internal events for decoupling",
+           'body': r"""An internal event is a way for one module to announce that something happened without knowing who cares. Orders publishes OrderPlaced, billing listens and creates an invoice, notifications listens and sends a receipt. The modules do not import each other, the dependency points at the event rather than at the handler, and adding a fourth listener requires no change to orders.
+
+Inside one process the event is a function call with a small dispatcher, which is the cheapest possible decoupling: no network, no serialisation, no partial failure. The two disciplines that keep it from becoming a hidden dependency graph are a naming rule and a transaction rule. Events are named in the past tense for facts that already happened, not in the imperative for commands, because a command sent through an event bus is a call with extra steps. And the event is published after the write commits, or dispatched in a way that a rollback cancels it, otherwise a listener acts on an order that never existed.
+
+A worked case: OrderPlaced published after the transaction commits, three listeners in three modules, and a test per listener that constructs the event directly. The mistake this prevents: using events to avoid defining an interface. When every module both publishes and listens, nobody can answer "what happens when an order is placed" without searching the whole codebase.""",
+           'code': r"""# orders module: publish a fact, after the commit, and know nothing about listeners
+def place_order(cmd) -> OrderId:
+    with uow.transaction():
+        order = Order.create(cmd)
+        uow.orders.add(order)
+    uow.commit()
+    events.publish(OrderPlaced(order_id=order.id, total_cents=order.total_cents))
+    return order.id
+
+# billing module: listens, and never imports orders
+@events.on(OrderPlaced)
+def create_invoice(event: OrderPlaced) -> None:
+    invoices.create(order_ref=event.order_id, amount_minor=event.total_cents)
+
+# notifications module: the same event, no change to orders
+@events.on(OrderPlaced)
+def send_receipt(event: OrderPlaced) -> None:
+    mailer.send_receipt(event.order_id)
+
+# past tense for facts. An event named CreateInvoice is a command wearing a hat,
+# and a command through a bus is a direct call with extra steps.""",
+           'lang': "py",
+  },
+  {
+           'name': "Monolith-first approach",
+           'body': r"""Monolith-first means starting with one deployable and one database, with modules drawn inside it, and extracting a service only when a specific pressure justifies it. The pressures are few and recognisable: a component needs a different scaling curve, a different release cadence, a different runtime or language, or a compliance boundary that requires separation. Anything else is usually a coordination problem that a better pipeline and clearer modules fix more cheaply.
+
+The extraction is cheap when the module was already a module. If the code was reachable only through an interface and read data only through a published view, moving it out is a deployment change plus a call across a network. If it reached into tables and internals, the extraction is a rewrite with a data migration, which is the cost people discover halfway through.
+
+A worked case: an image pipeline extracted because it needed GPUs and a queue, while the checkout stayed in the monolith because its scaling matched the rest. The mistake this prevents: starting with services because the team expects to grow. The architecture you need at eight engineers is usually not the one you would design for eighty, and the one for eighty is expensive to carry at eight.""",
+           'code': r"""# the decision, written down per candidate, not as a principle
+component        pressure                                   decision
+checkout         same scaling as the rest, one team         stays in the monolith
+image pipeline   GPU workers, queue, different runtime      extract (already a module)
+search           different scaling curve, own index         extract
+pricing          one team, high change rate                 stays; enforce the module boundary
+reporting        read-only, different SLA                   read replica first, extract only if that fails
+
+# the precondition for a cheap extraction, checked before deciding:
+#   reachable only through an interface        yes / no
+#   reads data only through a published view   yes / no
+#   no shared transaction with another module  yes / no""",
+           'lang': "text",
+  },
+  {
+           'name': "The distributed monolith anti-pattern",
+           'body': r"""A distributed monolith has the deployment shape of microservices and the coupling of a monolith, which is the worst combination available: you pay for the network, the pipelines and the distributed tracing, and you keep the coordination. The signs are specific. Several services must be deployed together for any change to work. They share a database or a schema, so a column rename is a multi-service migration. A request crosses five services synchronously, so the p99 is the sum of five p99s and any one of them can fail the whole call.
+
+The usual cause is splitting by layer rather than by capability: an orders service, a payments service and a notifications service that all need the same order data, so each reads the same tables and each must change when the order changes. Splitting by capability would have put the order, its payment state and its notification preferences in one place, with one owner.
+
+A worked case: three services sharing one schema, a release train that deployed all three together, and a rollback that had to be done in a fixed order. The mistake this prevents: measuring the architecture by the number of services. A distributed monolith has more services than a modular monolith and less ability to change.""",
+           'code': r"""# the signs, from the outside
+deploy:        orders, billing, notify  -> released together, every time
+database:      one schema, three services with write access
+call graph:    api -> orders -> billing -> ledger -> notify   (all synchronous)
+rollback:      reverse order, or the data is inconsistent
+
+# what it costs, in one number
+p99(api) = p99(orders) + p99(billing) + p99(ledger) + p99(notify)   # 40 + 60 + 50 + 30 ms
+# and any one of the four failing fails the request
+
+# the split that would have avoided it: by capability, not by layer
+#   ordering   (order + its payment state + its notification preferences)
+#   ledger     (the money, its own data, no shared tables)
+#   delivery   (notifications, fed by events, never called synchronously)""",
+           'lang': "text",
+  },
+  {
+           'name': "Deployment risk and blast radius",
+           'body': r"""In a monolith every deploy carries every team's change, so the blast radius of one bad commit is the whole product. That is not a reason to split; it is a reason to make the deploy small and reversible. The practices that do it are unglamorous and they compound: trunk-based development with short-lived branches, so a release is a handful of changes rather than forty; feature flags, so code can ship dark and be enabled separately from the deploy; a canary instance or a small traffic slice, so a bad change is seen by one percent before everyone; and a rollback that is a single command and has been rehearsed.
+
+Database changes need their own discipline because they are the part a rollback cannot undo. Expand and contract: add the new column nullable and dual-write, migrate reads, then remove the old column in a later release. A migration that drops or renames in the same release as the code change makes the rollback impossible at exactly the moment you need it.
+
+A worked case: a release train of forty changes replaced by daily deploys of one or two, with flags for anything user-visible, and a rollback that took ninety seconds. The mistake this prevents: a Thursday release of everything, where a regression is unattributable because forty changes went out together and the fastest fix is another deploy of unknown effect.""",
+           'code': r"""# the deploy, in the order that keeps the rollback possible
+1. migration: add the new column, nullable, no default rewrite
+2. deploy:    code writes both columns, reads the old one
+3. backfill:  batches, resumable, idempotent
+4. deploy:    code reads the new column
+5. later:     drop the old column, in its own release
+
+# the flags that decouple shipping from enabling
+if (flags.enabled('new-pricing-engine', tenant)) { total = pricingV2(order); }  # dark until enabled
+# and a canary that takes 1% before the rest
+# rollback: one command, rehearsed, and never blocked by a migration in the same release""",
+           'lang': "text",
+  },
+  {
+           'name': "Observability",
+           'body': r"""One process makes observability cheap, and most monoliths waste it. A single request produces one trace with every module's span in it, one log line can carry the request id and the user id, and there is no context propagation to configure. The gap is usually attribution: the metrics are per endpoint and nobody can say which module got slower, so a regression in pricing looks like "the API is slow".
+
+The fix is naming discipline. Log with the module as the logger name, so a log query can isolate one module. Emit metrics per route and per module operation, not only per endpoint. Record the time spent in each module's handler on the trace, so a slow request shows which of the five calls inside it was the slow one. None of this needs new infrastructure; it needs the names to be consistent.
+
+A worked case: an endpoint whose p99 doubled, where the trace showed the time was in the tax module's calculation and not in the database, which turned a week of guessing into an afternoon's fix. The mistake this prevents: logging everything at info level so the useful line is buried, and measuring only the outer endpoint so the slow module is invisible until someone reads the code.""",
+           'code': r"""# the names that make a monolith observable
+logger:   "app.pricing.rules"        # module path, so one query isolates a module
+span:     "pricing.calculate"        # a span per module operation, nested in the request
+metric:   http_request_duration{route="/checkout", module="pricing"}
+
+# one request, one trace, five spans, and the slow one is visible
+POST /checkout                       420 ms
+ |- orders.validate                   12 ms
+ |- pricing.calculate                310 ms   <- the regression
+ |- billing.reserve                   40 ms
+ |- notify.queue                       3 ms
+
+# and the log line that makes it searchable
+# {"level":"warn","logger":"app.pricing.rules","request_id":"r-8f2","ms":310,"rule":"tiered"}
+
+# the rule: every module logs under its own name and traces its own operation
+# otherwise "the API is slow" is the only question the system can answer""",
+           'lang': "text",
+  },
  ],
  "worked": [
   {"title": "The shared database that made every change a negotiation",
