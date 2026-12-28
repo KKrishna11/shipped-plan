@@ -42,3 +42,5 @@ KINDS["neural-networks-and-backpropagation"] = ["fundamentals", "fundamentals", 
 KINDS["pytorch"] = ["fundamentals", "fundamentals", "fundamentals", "fundamentals", "debugging", "practical", "system design", "practical", "debugging", "debugging"]
 
 KINDS["agent-frameworks"] = ["fundamentals", "fundamentals", "fundamentals", "system design", "debugging", "system design", "practical", "debugging", "debugging", "fundamentals"]
+
+KINDS["vertex-ai"] = ["fundamentals", "practical", "fundamentals", "practical", "system design", "practical", "system design", "system design", "debugging", "practical"]

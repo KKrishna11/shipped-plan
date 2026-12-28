@@ -698,3 +698,40 @@ DIAGRAMS["agent-frameworks"] = {"concept": {
     ),
   },
 }}
+
+DIAGRAMS["vertex-ai"] = {"concept": {
+  "Endpoints: deploy, autoscale, split traffic": {
+    "svg": chain([
+      {"t": "Model artifact in Cloud Storage", "s": "weights plus the serving container tag", "f": "fails here: the container is not pinned, so a redeploy silently changes the runtime"},
+      {"t": "Deploy at zero traffic", "s": "the version is live but serves nothing", "f": "fails here: deployed straight to 100 percent, so a broken model meets every user at once"},
+      {"t": "Canary split", "s": "10 percent of requests to the new version", "f": "fails here: no monitoring on the canary, so the split runs blind"},
+      {"t": "Watch error rate and p95", "s": "the numbers that decide promotion", "f": "fails here: watching accuracy, which has no labels for hours, instead of latency and drift"},
+      {"t": "Promote or roll back", "s": "one traffic call, either way", "f": "fails here: the old version was undeployed, so rollback means a redeploy and a cold start"},
+    ]),
+    "caption": "A canary deploy on Vertex, and the five points where it goes wrong.",
+    "steps": steps(
+      ("Model artifact in Cloud Storage", "is what the endpoint actually serves", "a versioned artifact and a pinned container", "an unpinned container tag means the same model name serves different code next month: pin the digest"),
+      ("Deploy at zero traffic", "proves the artifact and container", "a deployed model with no traffic", "deploying straight to full traffic exposes every user to the first bug: deploy at zero, then move traffic deliberately"),
+      ("Canary split", "puts the new version in front of a slice", "traffic_split percentages", "a canary without monitoring is just a slower rollout: wire the alerts before the split"),
+      ("Watch error rate and p95", "measures what you can see now", "error rate, latency, prediction drift", "accuracy has no labels for hours or days, so it cannot gate a deploy: use the metrics that exist immediately"),
+      ("Promote or roll back", "ends the deploy", "100 percent on one version", "keeping the old version deployed is what makes rollback one call instead of a redeploy and a cold start"),
+    ),
+  },
+  "Evaluation before promotion, not after": {
+    "svg": chain([
+      {"t": "Training run", "s": "the job succeeded, which proves only that the code ran", "f": "fails here: success treated as quality, so whatever the data produced that week ships"},
+      {"t": "Held-out evaluation", "s": "the same slice for every candidate", "f": "fails here: evaluating on data the model saw, or on a slice that changes between runs"},
+      {"t": "Gate against production", "s": "worse than the serving model means stop", "f": "fails here: no production baseline recorded, so there is nothing to compare against"},
+      {"t": "Canary", "s": "10 percent of real traffic", "f": "fails here: promoting on offline numbers alone, with no serving-skew check"},
+      {"t": "Record and promote", "s": "metrics, artifact and approver written down", "f": "fails here: the decision lives in a chat message rather than the run record"},
+    ]),
+    "caption": "The gate that keeps a worse model out of production, and where each step leaks.",
+    "steps": steps(
+      ("Training run", "produces an artifact and a metric", "a model artifact and its training metrics", "a successful job is not a good model: the gate exists because the job will succeed on bad data"),
+      ("Held-out evaluation", "measures the candidate on data it has not seen", "a metric on a fixed slice", "a slice that changes between runs makes versions incomparable: freeze it and version it"),
+      ("Gate against production", "compares the candidate to what is serving", "a pass or a failed run", "without a recorded production baseline the comparison is against a memory: store the serving metric with the model"),
+      ("Canary", "checks the serving path, not just the model", "traffic split plus live metrics", "offline metrics cannot see feature skew between training and serving, which is the failure a canary catches"),
+      ("Record and promote", "leaves the trail", "run record with metrics and the decision", "a decision made in chat is not auditable: write it into the pipeline run"),
+    ),
+  },
+}}
