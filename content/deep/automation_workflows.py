@@ -624,3 +624,102 @@ PROJECTS = [
 ]
 
 INTERVIEW_KINDS = ["fundamentals", "fundamentals", "practical", "practical", "practical", "debugging", "system design", "system design", "debugging", "fundamentals"]
+
+# the four standard interview concepts the page does not cover
+PAGE['concepts'] += [
+ {'name': 'Concurrency and locking',
+  'body': "Two runs of the same workflow touching the same record is the most common way an automation corrupts data, and it usually arrives through retries rather than through volume: the first attempt is slow, a second starts, and both write. The defences are layered. Make every action idempotent with a key derived from the event, so a duplicate run writes the same result instead of a second one. Serialise per entity, by partitioning the queue on the customer or order id so one entity never has two workers, which is the cheapest fix and the one most platforms support. Where serialisation is not possible, take a lock: a row in the database with a unique constraint on the entity and an expiry, or a Redis key with a short TTL, acquired before the read and released after the write. Then set the platform's own concurrency limit per workflow, because a burst of five hundred events is a burst of five hundred runs unless you say otherwise. A lock without an expiry becomes a deadlock the first time a worker dies.",
+  'code': r'''-- a lock that cannot leak: unique row per entity, expiry, released in the same transaction
+BEGIN;
+
+INSERT INTO workflow_locks (entity, owner, expires_at)
+VALUES ('order:4412', :run_id, now() + interval '5 minutes')
+ON CONFLICT (entity) DO UPDATE
+  SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at
+  WHERE workflow_locks.expires_at < now()          -- steal an expired lock, never a live one
+RETURNING owner;
+
+-- no row returned means someone else holds it: stop, the event will be retried
+UPDATE orders SET status = 'shipped', shipped_at = now() WHERE id = 4412;
+
+DELETE FROM workflow_locks WHERE entity = 'order:4412' AND owner = :run_id;
+
+COMMIT;''',
+  'lang': 'sql'},
+ {'name': 'Batch versus event-driven',
+  'body': "The same job can be triggered by a schedule or by an event, and the choice decides your latency, your cost and your failure modes. A scheduled batch sweeps everything that changed since the last run: simple, cheap per run, easy to make idempotent, and it cannot react faster than its interval. An event trigger reacts in seconds and costs per event, which is cheap at low volume and expensive at high volume, and it brings ordering, duplicates and bursts that a batch never had to think about. Most systems end up with both: events for the path a user is waiting on, a nightly sweep for reconciliation, and the sweep is also the backfill and the repair tool when events were missed. Two questions settle a new workflow. How long can the other side wait, which decides whether a schedule is acceptable at all. And what happens to an event that was dropped, which decides whether you need the sweep regardless. A workflow with no reconciliation path assumes its trigger never fails, and every trigger eventually fails.",
+  'code': r'''# the sweep that makes the event path safe: same handler, driven by a query
+from datetime import datetime, timedelta, timezone
+
+def run_sweep(db, handler, lookback_hours=48):
+    """Re-process anything that should have been handled and was not."""
+    since = datetime.now(timezone.utc) - timedelta(hours=lookback_hours)
+    rows = db.execute("""
+        SELECT o.id
+        FROM orders o
+        LEFT JOIN shipments s ON s.order_id = o.id
+        WHERE o.paid_at >= %s AND s.id IS NULL
+          AND o.status = 'paid'
+        ORDER BY o.paid_at
+        LIMIT 500
+    """, (since,)).fetchall()
+
+    for (order_id,) in rows:
+        handler(order_id)        # the same idempotent function the event calls
+    return len(rows)
+
+# and the event path, for the latency the user actually sees
+def on_order_paid(event):
+    handler(event["order_id"])   # keyed on the order, so a duplicate is a no-op''',
+  'lang': 'python'},
+ {'name': 'Cost of runs',
+  'body': "Automation platforms price per operation, per task, per run or per minute, and the shape of a workflow decides which of those dominates. A poll every minute is 43,200 executions a month for a workflow that might do nothing, which is how a cheap tool becomes a line item. Fan-out multiplies: one run that loops over two hundred rows and calls an API for each is two hundred operations, and the same work batched into one call is one. Retries multiply too, so a failing step with five retries costs six times what the slide said. The controls are unglamorous and effective. Trigger on events rather than on time where the source supports it. Batch inside the run instead of fanning out. Cache lookups that do not change within a day. Cap the retries and route the exhausted ones to a queue rather than to more retries. Then measure cost per successful run, not cost per month, because that number tells you whether the workflow is getting more expensive or just busier.",
+  'code': r'''# cost per successful run, which is the number a monthly bill hides
+import json
+
+PRICES = {"task": 0.00025, "api_call": 0.0001, "retry": 0.00025, "minute": 0.002}
+
+def run_cost(run: dict) -> float:
+    return (run["tasks"] * PRICES["task"]
+            + run["api_calls"] * PRICES["api_call"]
+            + run["retries"] * PRICES["retry"]
+            + run["minutes"] * PRICES["minute"])
+
+runs = json.load(open("runs.json"))
+ok = [r for r in runs if r["status"] == "success"]
+total = sum(run_cost(r) for r in runs)
+per_success = total / max(1, len(ok))
+print(f"{len(runs)} runs, {len(ok)} successful, {total:.2f} total, {per_success:.4f} per success")
+
+# the loop that fans out is the usual culprit: batch it into one call
+def handle_all(rows, api):
+    return api.bulk_update([{"id": r["id"], "state": "synced"} for r in rows])   # one call''',
+  'lang': 'python'},
+ {'name': 'Monitoring and alerting',
+  'body': "A workflow fails in three ways and only one of them is loud. The loud one is a run that errors, which the platform shows and nobody reads unless it pages someone. The quiet one is a run that succeeds and does the wrong thing, which needs a business check, a count of records written, a value that should be in a range, and that check is the one worth building first. The silent one is no run at all: the trigger stopped, the credential expired, the source stopped sending, and there is nothing to show because nothing happened. Alert on absence explicitly, with a freshness check per workflow, since a dashboard of failures cannot display a missing row. Then make the alert useful: the workflow name, the run id, the input that failed and a link to the log, because an alert that says something failed costs the responder ten minutes before they can start. Keep a dead letter list that a person can inspect and replay, and keep run history long enough to answer when did this last work.",
+  'code': r'''# freshness per workflow: the failure that shows up as nothing at all
+from datetime import datetime, timedelta, timezone
+
+EXPECTED = {
+    "sync_orders":  timedelta(minutes=15),
+    "daily_report": timedelta(hours=26),
+    "sync_payouts": timedelta(hours=2),
+}
+
+def check_freshness(db, alert):
+    now = datetime.now(timezone.utc)
+    for name, window in EXPECTED.items():
+        row = db.execute("SELECT max(started_at) FROM runs WHERE workflow = %s AND status = 'success'",
+                         (name,)).fetchone()
+        last = row[0] if row else None
+        if last is None or now - last > window:
+            alert(f"{name} has not succeeded within {window} "
+                  f"(last success: {last or 'never'})")   # absence, alerted on purpose
+
+def check_volume(db, alert, workflow, min_rows, max_rows):
+    written = db.execute("SELECT count(*) FROM runs WHERE workflow = %s "
+                         "AND started_at > now() - interval '1 day'", (workflow,)).fetchone()[0]
+    if not min_rows <= written <= max_rows:
+        alert(f"{workflow} wrote {written} rows, outside {min_rows}-{max_rows}")   # silent wrongness''',
+  'lang': 'python'},
+]
