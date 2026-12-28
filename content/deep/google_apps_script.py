@@ -4,465 +4,312 @@
 from diagrams import chain, steps
 
 PAGE = {
- "title": "Google Apps Script",
- "standfirst": "Apps Script is JavaScript that runs inside your Google account, with direct access to Sheets, Gmail, Drive and Calendar, and a six minute ceiling on every run. It is the fastest way to automate real office work and the easiest place to build something that quietly stops working.",
- "what": {
-  "plain": "Apps Script is a hosted JavaScript runtime attached to a Google account. A script can be bound to a document, so it travels with that Sheet or Form, or standalone, so it can be scheduled or published. Google handles hosting, auth, and the OAuth consent screen. The language is modern JavaScript on the V8 engine, plus a set of services: SpreadsheetApp, GmailApp, DriveApp, CalendarApp, UrlFetchApp for HTTP, PropertiesService for storage, LockService for concurrency, and triggers that run your function on an edit, on a schedule, or on a form submit.",
-  "picture": "An ops team runs a stock sheet: a form writes rows, an onEdit trigger emails the warehouse, and a nightly trigger rebuilds a summary. It works for a year. Then the sheet reaches 40,000 rows, the nightly rebuild takes 11 minutes, Google kills it at 6, nothing is written, and the team assumes the summary is right because the cell has yesterday's numbers in it.",
-  "aside": "Everything surprising about Apps Script comes from two facts: it runs on Google's servers with your permissions, and every execution is killed at six minutes. Quotas, locks, triggers and continuation exist because of those two facts.",
- },
- "why": {
-  "problem": "A huge amount of real operational work lives in a spreadsheet: approvals, stock, rota, invoicing, reporting. The person who can automate that sheet without a server, a deploy or a budget is the person who gets asked to build the internal tool, and Apps Script is the only tool that plugs straight into the file the work already lives in.",
-  "before": "Before Apps Script, automating a spreadsheet meant a desktop macro, which only ran on one machine, or a server that had to authenticate to Google and be maintained. A hosted runtime with the account's own permissions removed both problems, which is why so many small companies run their operations on a Sheet plus a script.",
-  "aside": "The trade is real. You get zero infrastructure and instant access to Google's data, and you accept quotas, a six minute execution limit, no real debugger in production, and a versioning story that has bitten every team at least once.",
- },
- "concepts": [
-  {"name": "A script that runs on Google's servers, not yours",
-   "body": "There is no server and no process you own. You paste JavaScript into an editor, press Run, and Google executes it with your account's permissions, in a sandbox, for at most six minutes. A bound script lives inside a Sheet, Doc or Form and can use the active document without being told which one it is; a standalone script has its own file, can be published as a web app or an add-on, and has to be given ids explicitly. The editor gives you autocomplete, logs via Logger.log or console.log, and executions you can inspect afterwards. Three consequences follow from the hosting model. First, your code runs as whoever authorised it, so a script shared with a colleague may run with your access to their files, which is why the consent screen matters. Second, nothing is cached between runs except what you write to PropertiesService, CacheService or a Sheet, so every execution starts cold. Third, because it is a hosted runtime, you cannot install a package: libraries are other Apps Script projects, added by their script id, and they arrive as code you did not review.",
-   "code": r"""// bound script: the container is implied
-function addRow() {
-  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Orders');
-  sheet.appendRow([new Date(), 'manual entry', 1]);
-}
-
-// standalone script: say which file, every time
-function addRowToFile() {
-  const ss = SpreadsheetApp.openById('1AbC...the-file-id...');
-  ss.getSheetByName('Orders').appendRow([new Date(), 'cron', 1]);
-}
-
-// logs, and the time zone trap behind every date bug
-function showContext() {
-  console.log('user: ' + Session.getActiveUser().getEmail());
-  console.log('tz: ' + Session.getScriptTimeZone());   // often not yours
-  console.log('now: ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm'));
-}
-
-// the error that means the run was killed, not that the code is wrong
-// Exception: Exceeded maximum execution time""",
-   "lang": "js"},
-  {"name": "Triggers: simple, installable, and the ones that fire twice",
-   "body": "A trigger is Google calling a function for you. Simple triggers are built in and need no setup: onOpen, onEdit, onInstall, doGet, doPost. They run as the person who triggered them, cannot call most services that need authorisation, cannot send mail, and are limited to 30 seconds. Installable triggers are created in code or in the UI, run as the account that created them, can call anything that account can, and have the six minute limit. That difference is the single most common source of confusion: an onEdit that works when you press Run fails when a colleague edits the sheet, because the simple trigger has no permission to call UrlFetchApp. Triggers also multiply. Creating an installable onEdit inside a function that runs on every edit gives you two, then four, then eight, and the symptom is duplicate emails rather than an error. Every script that creates triggers should first delete its own, by function name, and every script that acts on an edit should be safe to run twice.",
-   "code": r"""// installable trigger: runs as you, can call anything, six minutes
-function installTriggers() {
-  const ss = SpreadsheetApp.getActive();
-  ScriptApp.getProjectTriggers()
-    .filter(t => t.getHandlerFunction() === 'onRowEdit')
-    .forEach(t => ScriptApp.deleteTrigger(t));      // idempotent, every time
-
-  ScriptApp.newTrigger('onRowEdit').forSpreadsheet(ss).onEdit().create();
-  ScriptApp.newTrigger('nightly').timeBased().atHour(2).everyDays(1).create();
-}
-
-// the simple trigger: 30 seconds, no UrlFetchApp, no MailApp
-function onEdit(e) {
-  if (!e || e.range.getSheet().getName() !== 'Orders') return;
-  if (e.range.getColumn() !== 4) return;             // only column D
-  // MailApp.sendEmail(...) here fails when a colleague edits the sheet
-}
-
-// see what is actually installed before you debug anything else
-function listTriggers() {
-  ScriptApp.getProjectTriggers().forEach(t =>
-    console.log(t.getHandlerFunction() + ' ' + t.getEventType() + ' ' + t.getUniqueId()));
-}""",
-   "lang": "js"},
-  {"name": "SpreadsheetApp: getValues, setValues, and the loop that takes four minutes",
-   "body": "The Sheets service is a remote API, and every call to it is a network round trip of roughly 50 to 150 milliseconds. Reading one cell in a loop of 5,000 rows is therefore five hundred seconds of waiting, which is why so many scripts die at the six minute limit on data that a server could process in a second. The rule is to move data in blocks: getDataRange().getValues() returns a two dimensional array in one call, you do the work in memory, and setValues writes a block back in one call. A single getRange call inside a loop is the smell to look for. Two more traps are worth knowing. Ranges are one based in the API and zero based in the returned arrays, so range.getRow() is 1 for the first row and values[0] is that same row. And a script's writes are batched internally, so a setValue followed by a read of the same cell can return the old value until you call SpreadsheetApp.flush(), which is why a script can look correct and write nonsense.",
-   "code": r"""// wrong: 5,000 rows, 5,000 round trips, killed at six minutes
-for (let r = 2; r <= 5000; r++) {
-  const v = sheet.getRange(r, 3).getValue();
-  sheet.getRange(r, 4).setValue(v * 1.18);
-}
-
-// right: two calls, one read and one write
-const range = sheet.getRange(2, 1, sheet.getLastRow() - 1, 4);
-const values = range.getValues();              // 2D array, all at once
-for (const row of values) { row[3] = row[2] * 1.18; }   // work in memory
-range.setValues(values);                        // one write
-
-// appending a row is fine, once per row, not once per cell
-sheet.appendRow([new Date(), 'form', 2]);
-
-// reads see committed state, not your pending writes, until you flush
-sheet.getRange('A1').setValue('done');
-SpreadsheetApp.flush();
-
-// the errors that name these mistakes
-// Exception: The coordinates or dimensions of the range are invalid.
-// Exception: Exceeded maximum execution time""",
-   "lang": "js"},
-  {"name": "Authorization and scopes: why the consent screen scares people",
-   "body": "A script asks for permissions the first time it touches a service, and the set of permissions is derived from the code unless you declare it in the manifest. That is why adding one line of UrlFetchApp turns a small consent into a screen that says the app can connect to an external service, and why a script that reads your mail asks for the mail scope. The manifest file appsscript.json lets you declare oauthScopes explicitly, which is how you keep a shared script from requesting more than it needs. There are three identities in play and they are easy to mix up: the account that authorises the script, the account the trigger runs as (the one that created the trigger), and the account using a deployed web app (which depends on the execute-as setting). Get them wrong and a working script fails for everyone except its author, with the message that starts Authorization is required. Two practical rules follow. Declare the narrowest scopes you can, because a script shared inside a company domain with broad scopes is a security review waiting to happen. And never hardcode an email or a file id in the code for a script that other people will run, because it will act on your file with your permissions.",
-   "code": r"""// appsscript.json: the manifest is the contract with the consent screen
-{
-  "timeZone": "Asia/Kolkata",
-  "runtimeVersion": "V8",
-  "oauthScopes": [
-    "https://www.googleapis.com/auth/spreadsheets.currentonly",
-    "https://www.googleapis.com/auth/script.scriptapp",
-    "https://www.googleapis.com/auth/script.external_request"
+  'title': 'Google Apps Script',
+  'standfirst': 'Apps Script is JavaScript that runs inside your Google account, with direct access to Sheets, Gmail, Drive and Calendar, and a six minute ceiling on every run. It is the fastest way to automate real office work and the easiest place to build something that quietly stops working.',
+  'what': {
+   'plain': 'Apps Script is a hosted JavaScript runtime attached to a Google account. A script can be bound to a document, so it travels with that Sheet or Form, or standalone, so it can be scheduled or published. Google handles hosting, auth, and the OAuth consent screen. The language is modern JavaScript on the V8 engine, plus a set of services: SpreadsheetApp, GmailApp, DriveApp, CalendarApp, UrlFetchApp for HTTP, PropertiesService for storage, LockService for concurrency, and triggers that run your function on an edit, on a schedule, or on a form submit.',
+   'picture': "An ops team runs a stock sheet: a form writes rows, an onEdit trigger emails the warehouse, and a nightly trigger rebuilds a summary. It works for a year. Then the sheet reaches 40,000 rows, the nightly rebuild takes 11 minutes, Google kills it at 6, nothing is written, and the team assumes the summary is right because the cell has yesterday's numbers in it.",
+   'aside': "Everything surprising about Apps Script comes from two facts: it runs on Google's servers with your permissions, and every execution is killed at six minutes. Quotas, locks, triggers and continuation exist because of those two facts.",
+  },
+  'why': {
+   'problem': 'A huge amount of real operational work lives in a spreadsheet: approvals, stock, rota, invoicing, reporting. The person who can automate that sheet without a server, a deploy or a budget is the person who gets asked to build the internal tool, and Apps Script is the only tool that plugs straight into the file the work already lives in.',
+   'before': "Before Apps Script, automating a spreadsheet meant a desktop macro, which only ran on one machine, or a server that had to authenticate to Google and be maintained. A hosted runtime with the account's own permissions removed both problems, which is why so many small companies run their operations on a Sheet plus a script.",
+   'aside': "The trade is real. You get zero infrastructure and instant access to Google's data, and you accept quotas, a six minute execution limit, no real debugger in production, and a versioning story that has bitten every team at least once.",
+  },
+  'concepts': [
+   {
+    'name': "A script that runs on Google's servers, not yours",
+    'body': "There is no server and no process you own. You paste JavaScript into an editor, press Run, and Google executes it with your account's permissions, in a sandbox, for at most six minutes. A bound script lives inside a Sheet, Doc or Form and can use the active document without being told which one it is; a standalone script has its own file, can be published as a web app or an add-on, and has to be given ids explicitly. The editor gives you autocomplete, logs via Logger.log or console.log, and executions you can inspect afterwards. Three consequences follow from the hosting model. First, your code runs as whoever authorised it, so a script shared with a colleague may run with your access to their files, which is why the consent screen matters. Second, nothing is cached between runs except what you write to PropertiesService, CacheService or a Sheet, so every execution starts cold. Third, because it is a hosted runtime, you cannot install a package: libraries are other Apps Script projects, added by their script id, and they arrive as code you did not review.",
+    'code': "// bound script: the container is implied\nfunction addRow() {\n  const sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName('Orders');\n  sheet.appendRow([new Date(), 'manual entry', 1]);\n}\n\n// standalone script: say which file, every time\nfunction addRowToFile() {\n  const ss = SpreadsheetApp.openById('1y7Xk3Qz9LmNpRsTuVwXaBcDeFgHiJkLmNoPqRsT');\n  ss.getSheetByName('Orders').appendRow([new Date(), 'cron', 1]);\n}\n\n// logs, and the time zone trap behind every date bug\nfunction showContext() {\n  console.log('user: ' + Session.getActiveUser().getEmail());\n  console.log('tz: ' + Session.getScriptTimeZone());   // often not yours\n  console.log('now: ' + Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm'));\n}\n\n// the error that means the run was killed, not that the code is wrong\n// Exception: Exceeded maximum execution time",
+    'lang': 'js',
+   },
+   {
+    'name': 'Triggers: simple, installable, and the ones that fire twice',
+    'body': 'A trigger is Google calling a function for you. Simple triggers are built in and need no setup: onOpen, onEdit, onInstall, doGet, doPost. They run as the person who triggered them, cannot call most services that need authorisation, cannot send mail, and are limited to 30 seconds. Installable triggers are created in code or in the UI, run as the account that created them, can call anything that account can, and have the six minute limit. That difference is the single most common source of confusion: an onEdit that works when you press Run fails when a colleague edits the sheet, because the simple trigger has no permission to call UrlFetchApp. Triggers also multiply. Creating an installable onEdit inside a function that runs on every edit gives you two, then four, then eight, and the symptom is duplicate emails rather than an error. Every script that creates triggers should first delete its own, by function name, and every script that acts on an edit should be safe to run twice.',
+    'code': "// installable trigger: runs as you, can call anything, six minutes\nfunction installTriggers() {\n  const ss = SpreadsheetApp.getActive();\n  ScriptApp.getProjectTriggers()\n    .filter(t => t.getHandlerFunction() === 'onRowEdit')\n    .forEach(t => ScriptApp.deleteTrigger(t));      // idempotent, every time\n\n  ScriptApp.newTrigger('onRowEdit').forSpreadsheet(ss).onEdit().create();\n  ScriptApp.newTrigger('nightly').timeBased().atHour(2).everyDays(1).create();\n}\n\n// the simple trigger: 30 seconds, no UrlFetchApp, no MailApp\nfunction onEdit(e) {\n  if (!e || e.range.getSheet().getName() !== 'Orders') return;\n  if (e.range.getColumn() !== 4) return;             // only column D\n  // MailApp.sendEmail('ops@example.com', 'row changed', 'row 4') fails here: simple triggers cannot send mail\n}\n\n// see what is actually installed before you debug anything else\nfunction listTriggers() {\n  ScriptApp.getProjectTriggers().forEach(t =>\n    console.log(t.getHandlerFunction() + ' ' + t.getEventType() + ' ' + t.getUniqueId()));\n}",
+    'lang': 'js',
+   },
+   {
+    'name': 'SpreadsheetApp: getValues, setValues, and the loop that takes four minutes',
+    'body': "The Sheets service is a remote API, and every call to it is a network round trip of roughly 50 to 150 milliseconds. Reading one cell in a loop of 5,000 rows is therefore five hundred seconds of waiting, which is why so many scripts die at the six minute limit on data that a server could process in a second. The rule is to move data in blocks: getDataRange().getValues() returns a two dimensional array in one call, you do the work in memory, and setValues writes a block back in one call. A single getRange call inside a loop is the smell to look for. Two more traps are worth knowing. Ranges are one based in the API and zero based in the returned arrays, so range.getRow() is 1 for the first row and values[0] is that same row. And a script's writes are batched internally, so a setValue followed by a read of the same cell can return the old value until you call SpreadsheetApp.flush(), which is why a script can look correct and write nonsense.",
+    'code': "// wrong: 5,000 rows, 5,000 round trips, killed at six minutes\nfor (let r = 2; r <= 5000; r++) {\n  const v = sheet.getRange(r, 3).getValue();\n  sheet.getRange(r, 4).setValue(v * 1.18);\n}\n\n// right: two calls, one read and one write\nconst range = sheet.getRange(2, 1, sheet.getLastRow() - 1, 4);\nconst values = range.getValues();              // 2D array, all at once\nfor (const row of values) { row[3] = row[2] * 1.18; }   // work in memory\nrange.setValues(values);                        // one write\n\n// appending a row is fine, once per row, not once per cell\nsheet.appendRow([new Date(), 'form', 2]);\n\n// reads see committed state, not your pending writes, until you flush\nsheet.getRange('A1').setValue('done');\nSpreadsheetApp.flush();\n\n// the errors that name these mistakes\n// Exception: The coordinates or dimensions of the range are invalid.\n// Exception: Exceeded maximum execution time",
+    'lang': 'js',
+   },
+   {
+    'name': 'Authorization and scopes: why the consent screen scares people',
+    'body': 'A script asks for permissions the first time it touches a service, and the set of permissions is derived from the code unless you declare it in the manifest. That is why adding one line of UrlFetchApp turns a small consent into a screen that says the app can connect to an external service, and why a script that reads your mail asks for the mail scope. The manifest file appsscript.json lets you declare oauthScopes explicitly, which is how you keep a shared script from requesting more than it needs. There are three identities in play and they are easy to mix up: the account that authorises the script, the account the trigger runs as (the one that created the trigger), and the account using a deployed web app (which depends on the execute-as setting). Get them wrong and a working script fails for everyone except its author, with the message that starts Authorization is required. Two practical rules follow. Declare the narrowest scopes you can, because a script shared inside a company domain with broad scopes is a security review waiting to happen. And never hardcode an email or a file id in the code for a script that other people will run, because it will act on your file with your permissions.',
+    'code': '// appsscript.json: the manifest is the contract with the consent screen\n{\n  "timeZone": "Asia/Kolkata",\n  "runtimeVersion": "V8",\n  "oauthScopes": [\n    "https://www.googleapis.com/auth/spreadsheets.currentonly",\n    "https://www.googleapis.com/auth/script.scriptapp",\n    "https://www.googleapis.com/auth/script.external_request"\n  ],\n  "webapp": { "executeAs": "USER_DEPLOYING", "access": "DOMAIN" }\n}\n\n// which identity is this run, and why a colleague sees "Authorization required"\nfunction whoAmI() {\n  console.log(\'active user: \' + Session.getActiveUser().getEmail());\n  console.log(\'effective user: \' + Session.getEffectiveUser().getEmail());\n}\n\n// the errors that name the identity problem\n// Exception: Authorization is required to perform that action.\n// Exception: You do not have permission to call UrlFetchApp.fetch',
+    'lang': 'js',
+   },
+   {
+    'name': 'UrlFetchApp: the API call that blocks, and the quota behind it',
+    'body': "UrlFetchApp.fetch is the only way out of Google's sandbox, and it behaves like a synchronous HTTP client: it blocks, follows redirects by default, and throws on a non 2xx response unless you pass muteHttpExceptions. That default is the reason a failing integration looks like a broken script: a 401 from the API becomes an exception with a stack trace, and without muteHttpExceptions you never see the response body that says which credential is wrong. Pass it, read getResponseCode() and getContentText(), and log both. The quota matters more than the code. A consumer account gets roughly 20,000 UrlFetch calls a day and a Workspace account around 100,000, and a sync that loops one call per row will exhaust that in an afternoon with no error until it hits the wall. Batch where the API allows it, cache responses with CacheService, and treat 429 and 5xx as retryable with backoff rather than as fatal.",
+    'code': "function fetchJson(url, options = {}) {\n  const res = UrlFetchApp.fetch(url, {\n    method: options.method || 'get',\n    contentType: 'application/json',\n    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },\n    payload: options.payload ? JSON.stringify(options.payload) : undefined,\n    muteHttpExceptions: true,       // see the body instead of an exception\n    followRedirects: false,\n  });\n  const code = res.getResponseCode();\n  if (code === 429 || code >= 500) throw new Error('retryable ' + code + ': ' + res.getContentText());\n  if (code >= 300) throw new Error('failed ' + code + ': ' + res.getContentText());\n  return JSON.parse(res.getContentText());\n}\n\n// the quota error, which is not your code's fault\n// Exception: Service invoked too many times for one day: urlfetch.\n// Exception: Service invoked too many times in a short time: urlfetch.\n\n// cache the expensive read instead of refetching it per row\nconst cache = CacheService.getScriptCache();\nlet data = cache.get('rates');\nif (!data) { data = JSON.stringify(fetchJson(RATES_URL)); cache.put('rates', data, 600); }",
+    'lang': 'js',
+   },
+   {
+    'name': 'Time limits, quotas, and finishing the work in chunks',
+    'body': 'Six minutes is the wall, and it is not negotiable. A consumer account also gets about 90 minutes of total trigger runtime per day, a Workspace account about 6 hours, and those numbers are shared across every trigger in the account. So a job that needs to process 50,000 rows cannot be one execution, and a job that runs every five minutes with a two minute body is spending quota you may need later. The pattern that works is continuation: keep the work list and a cursor in PropertiesService, process as much as fits in a safe window (four to five minutes, not six), save the cursor, and schedule the next chunk. A time-driven trigger every five minutes then drains the queue across as many executions as it needs, and a run that dies loses at most one chunk. The same shape gives you resumability after a failure, progress you can show a human, and a way to run a big backfill without babysitting it. What it does not give you is parallelism: Apps Script runs your chunks one after another, so the total time is the sum, and that is usually fine for office work.',
+    'code': "const PROPS = PropertiesService.getScriptProperties();\nconst BUDGET_MS = 4.5 * 60 * 1000;      // stop before Google stops you\n\nfunction drainQueue() {\n  const start = Date.now();\n  let cursor = Number(PROPS.getProperty('cursor') || 0);\n  const rows = SpreadsheetApp.getActive().getSheetByName('Queue').getDataRange().getValues();\n\n  for (let i = cursor; i < rows.length; i++) {\n    processRow(rows[i]);\n    if (Date.now() - start > BUDGET_MS) {\n      PROPS.setProperty('cursor', String(i + 1));\n      console.log('paused at ' + (i + 1) + ' of ' + rows.length);\n      return;\n    }\n  }\n  PROPS.setProperty('cursor', '0');\n  PROPS.setProperty('lastDone', new Date().toISOString());\n}\n\n// a trigger every five minutes finishes the job in as many runs as it takes\nfunction installDrain() {\n  ScriptApp.newTrigger('drainQueue').timeBased().everyMinutes(5).create();\n}",
+    'lang': 'js',
+   },
+   {
+    'name': 'Performance optimisation: spending the six minute budget on the right thing',
+    'body': 'The instinct when a script is slow is to look for slow JavaScript, and the cost is almost never there. Every call into a Google service is a network round trip of roughly 50 to 150 milliseconds, so a script that reads 5,000 cells one at a time spends ten minutes waiting and a few milliseconds computing. That single fact orders every optimisation. Read in blocks with getDataRange().getValues(), compute in memory with plain arrays and objects, write back once with setValues on a range of the right shape. Batch HTTP calls with UrlFetchApp.fetchAll instead of a fetch per row. Cache anything that does not change within the run, and across runs with CacheService, which holds up to six hours and about 100 KB per key. Keep small state in PropertiesService rather than re-reading a sheet. Never call getActive or getSheetByName inside a loop, and never write a cell per iteration. Two further levers matter when the work is genuinely large. Write values rather than formulas, because a sheet full of volatile formulas recalculates on every write and the cost lands inside your six minutes. And move the compute out: Apps Script is a scheduler and an integration layer, so a heavy transformation belongs in BigQuery or a Cloud Run job that the script triggers and polls, not in a loop that dies at minute six. The mistake it prevents is the script that was optimised in the wrong place, rewritten three times, and still timed out because it was making 5,000 round trips. The listing is the same job before and after, with fetchAll and a cache in the second version.',
+    'code': "// BEFORE: one round trip per row. 5,000 rows is roughly ten minutes of waiting.\nfunction slowReport() {\n  const sheet = SpreadsheetApp.getActive().getSheetByName('Orders');\n  const last = sheet.getLastRow();\n  for (let r = 2; r <= last; r++) {\n    const id = sheet.getRange(r, 1).getValue();          // a round trip\n    const cents = sheet.getRange(r, 3).getValue();        // another\n    sheet.getRange(r, 6).setValue(cents / 100);           // and another\n  }\n}\n\n// AFTER: two round trips for the whole sheet, and one for the API\nfunction fastReport() {\n  console.time('report');\n  const sheet = SpreadsheetApp.getActive().getSheetByName('Orders');\n  const values = sheet.getDataRange().getValues();        // one read\n  const [header, ...rows] = values;\n  const idCol = header.indexOf('order_id');\n  const centsCol = header.indexOf('cents');\n\n  const ids = rows.map(r => r[idCol]);\n  const cache = CacheService.getScriptCache();\n  const cached = cache.getAll(ids);                       // one lookup, many keys\n  const missing = ids.filter(id => !(id in cached));\n\n  const fetched = missing.length\n    ? UrlFetchApp.fetchAll(missing.map(id => ({\n        url: 'https://api.example.com/orders/' + encodeURIComponent(id),\n        muteHttpExceptions: true,\n      })))\n    : [];\n\n  const status = {};\n  missing.forEach((id, i) => {\n    const code = fetched[i].getResponseCode();\n    status[id] = code === 200 ? JSON.parse(fetched[i].getContentText()).status : 'unknown';\n  });\n  cache.putAll(status, 600);\n\n  const out = rows.map((r, i) => [r[centsCol] / 100, status[ids[i]] || cached[ids[i]] || '']);\n  sheet.getRange(2, 7, out.length, 2).setValues(out);      // one write\n  console.timeEnd('report');\n}\n\n// what the numbers look like on 5,000 rows:\n// slowReport: 5,000 reads + 5,000 writes at ~60 ms each  -> exceeds the six minute limit\n// fastReport: 1 read, 1 fetchAll, 1 write                   -> single digit seconds",
+    'lang': 'js',
+   },
+   {
+    'name': 'LockService and the two triggers that ran at once',
+    'body': 'Apps Script will happily run two executions of the same function at the same time, and they will read the same sheet, compute the same answer, and both write it. That is how a stock counter goes negative, how one form submission produces two emails, and how an append only log ends up with a duplicate row. LockService is the fix: getScriptLock takes a lock shared by every execution of the script, tryLock returns false instead of waiting, and waitLock blocks for up to the number of milliseconds you give it before throwing. The pattern is to take the lock around the read, decide and write section, keep it short, and release it in a finally block so a thrown error does not leave the lock held until the execution ends. A lock is not a queue: the second execution waits or gives up, so if you need every call to be processed, write the request to a sheet or a property first and let a single drainer do the work. Pair the lock with an idempotency key in PropertiesService when the same event can arrive twice, because a lock prevents simultaneous writes and does nothing about repeats.',
+    'code': "function onFormSubmitSafe(e) {\n  const lock = LockService.getScriptLock();\n  try {\n    lock.waitLock(30000);                 // wait up to 30 seconds\n  } catch (err) {\n    console.log('busy, dropping this run');   // or enqueue it instead\n    return;\n  }\n  try {\n    const key = 'seen:' + e.range.getRow();\n    if (PropertiesService.getScriptProperties().getProperty(key)) return;  // already done\n    doTheWork(e);\n    PropertiesService.getScriptProperties().setProperty(key, '1');\n  } finally {\n    lock.releaseLock();                   // always, even on error\n  }\n}\n\n// the shape of the bug this prevents\n// 09:00:00 execution A reads stock = 1\n// 09:00:00 execution B reads stock = 1\n// 09:00:01 A writes 0, B writes 0   -> two items sold, one left",
+    'lang': 'js',
+   },
+   {
+    'name': 'Deploying: web apps, versions, and the URL that never updated',
+    'body': 'A web app has two URLs and they are not the same thing. The /dev URL runs the code you are editing and only works for accounts with edit access. The /exec URL runs a deployed version, which is a frozen snapshot, so editing the code changes nothing for anyone using /exec until you create a new version and point the deployment at it. That is the single most common deployment bug in Apps Script: the script is fixed, the developer tests /dev, and every user still gets the old behaviour because the deployment is pinned to version 3. Deployments also carry two settings that decide who it acts as and who can reach it: execute as me (the deployer) or as the user accessing the app, and access restricted to yourself, your domain, or anyone. For anything with a secret in it, execute as me plus domain access is the usual choice, because the code holds a credential the visitor must not have. Keep the project in git with clasp, so appsscript.json, the code and the deployment version are reviewable like any other code.',
+    'code': '# clasp: the same project, in a repo, in your editor\n// npm install -g @google/clasp\n// clasp login\n// clasp clone 1y7Xk3Qz9LmNpRsTuVwXaBcDeFgHiJkLmNoPqRsT --root ./apps-script\n// cd apps-script && git init && git add . && git commit -m "initial"\n// clasp push            local -> Google\n// clasp pull            Google -> local, when someone edited in the browser\n// clasp deploy --description "v1.4 approval flow"\n\n// a web app endpoint: doGet is the entry point for a GET\nfunction doGet(e) {\n  const action = e.parameter.action || \'home\';\n  const out = HtmlService.createTemplateFromFile(\'index\').evaluate();\n  return out.setTitle(\'Approvals\').setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);\n}\n\n// the mistake, in one line: /exec serves the last deployed version, not your editor\n// https://script.google.com/macros/s/AKfycbzQ4mR8tV2wX9yZ/exec   <- deployed, frozen\n// https://script.google.com/macros/s/AKfycbzQ4mR8tV2wX9yZ/dev    <- your edits, only you',
+    'lang': 'js',
+   },
   ],
-  "webapp": { "executeAs": "USER_DEPLOYING", "access": "DOMAIN" }
-}
+  'worked': [
+   {
+    'title': 'The report that hit the six minute wall',
+    'problem': "A monthly summary reads 22,000 order rows, computes totals per customer, and writes them to a second sheet. It used to take two minutes. Now it dies with Exceeded maximum execution time and the summary sheet keeps last month's numbers, which nobody notices for a week.",
+    'steps': [
+     {
+      'text': 'Confirm where the time goes before changing anything: log the elapsed time around the read, the compute and the write.',
+      'code': "const t0 = Date.now();\nconst values = sheet.getDataRange().getValues();\nconsole.log('read ms ' + (Date.now() - t0) + ' rows ' + values.length);",
+      'lang': 'js',
+     },
+     {
+      'text': 'Find the per cell calls, which are the usual cause: a getRange or getValue inside a loop is one network round trip per iteration.',
+      'code': 'for (let r = 2; r <= last; r++) {\n  const total = sheet.getRange(r, 3).getValue() * sheet.getRange(r, 4).getValue();\n  sheet.getRange(r, 5).setValue(total);      // 2 calls per row, 44,000 calls\n}',
+      'lang': 'js',
+     },
+     {
+      'text': 'Move the whole job into memory: one read, compute in a Map, one write.',
+      'code': 'const rows = sheet.getDataRange().getValues().slice(1);\nconst totals = new Map();\nfor (const [date, customer, qty, price] of rows) {\n  totals.set(customer, (totals.get(customer) || 0) + qty * price);\n}\nconst out = [...totals].map(([customer, total]) => [customer, total]);\noutSheet.getRange(2, 1, out.length, 2).setValues(out);',
+      'lang': 'js',
+     },
+     {
+      'text': 'When the data outgrows one execution, chunk it with a cursor in Script Properties and a trigger that continues.',
+      'code': "const PROPS = PropertiesService.getScriptProperties();\nfunction summaryChunk() {\n  const start = Date.now();\n  let cursor = Number(PROPS.getProperty('summaryCursor') || 1);\n  const last = sheet.getLastRow();\n  while (cursor <= last && Date.now() - start < 4.5 * 60 * 1000) {\n    accumulate(sheet.getRange(cursor, 1, 500, 4).getValues());   // 500 at a time\n    cursor += 500;\n    PROPS.setProperty('summaryCursor', String(cursor));\n  }\n  if (cursor > last) { writeTotals(); PROPS.setProperty('summaryCursor', '1'); }\n}",
+      'lang': 'js',
+     },
+     {
+      'text': 'Verify with the numbers that failed: wall clock per chunk, and a row count that matches the source.',
+      'code': '// before: 11m 40s in one run, killed at 6m, 0 rows written\n// after:  3 chunks of 2m 10s, 4m 50s and 1m 05s, 22,000 rows read, 1,842 totals written\n// assertion worth keeping: total rows read === count of source rows',
+      'lang': 'js',
+     },
+    ],
+    'final': 'A timeout diagnosed by measurement, the round trips removed, and the work chunked so no single execution has to finish it.',
+   },
+   {
+    'title': 'The approval email that went out twice',
+    'problem': 'A manager approves a row by typing APPROVED in a column. An onEdit trigger emails the requester. Some requests get two emails, a few get three, and the only pattern is that it happens on busy mornings.',
+    'steps': [
+     {
+      'text': 'List the triggers first. Duplicate installable triggers are the usual answer, and they are invisible in the editor.',
+      'code': 'ScriptApp.getProjectTriggers().forEach(t =>\n  console.log(t.getHandlerFunction(), t.getEventType(), t.getUniqueId()));\n// onRowEdit ON_EDIT 1234...\n// onRowEdit ON_EDIT 9876...   <- two of them',
+      'lang': 'js',
+     },
+     {
+      'text': 'Make the installer idempotent, so running setup twice cannot double the triggers.',
+      'code': "function installTriggers() {\n  ScriptApp.getProjectTriggers()\n    .filter(t => t.getHandlerFunction() === 'onRowEdit')\n    .forEach(t => ScriptApp.deleteTrigger(t));\n  ScriptApp.newTrigger('onRowEdit').forSpreadsheet(SpreadsheetApp.getActive()).onEdit().create();\n}",
+      'lang': 'js',
+     },
+     {
+      'text': 'Make the handler itself safe to run twice, because two edits in the same second can still overlap.',
+      'code': "function onRowEdit(e) {\n  const lock = LockService.getScriptLock();\n  if (!lock.tryLock(20000)) return;\n  try {\n    const row = e.range.getRow();\n    const key = 'notified:' + row + ':' + e.value;\n    const props = PropertiesService.getScriptProperties();\n    if (props.getProperty(key)) return;              // already handled\n    GmailApp.sendEmail(requesterFor(row), 'Approved', bodyFor(row));\n    props.setProperty(key, new Date().toISOString());\n  } finally { lock.releaseLock(); }\n}",
+      'lang': 'js',
+     },
+     {
+      'text': 'Clean the properties up, or the store grows forever and the script slows down.',
+      'code': "function pruneKeys() {\n  const props = PropertiesService.getScriptProperties();\n  const all = props.getProperties();\n  Object.keys(all).filter(k => k.startsWith('notified:')).slice(0, 500)\n    .forEach(k => props.deleteProperty(k));     // oldest first, by key order\n}",
+      'lang': 'js',
+     },
+     {
+      'text': 'Prove it: count sends against approvals over a week, and force a double edit in a test sheet.',
+      'code': '// before: 41 approvals, 63 emails\n// after:  41 approvals, 41 emails, including a test that writes APPROVED twice in one second',
+      'lang': 'js',
+     },
+    ],
+    'final': 'Duplicate triggers found and made impossible to create twice, the handler made idempotent under a lock, and the count of emails matched to the count of approvals.',
+   },
+   {
+    'title': 'The sync that stopped at 10am every day',
+    'problem': 'A script pulls prices from a supplier API for 3,000 SKUs every hour. By mid morning it fails with Service invoked too many times for one day: urlfetch, and it stays broken until midnight. The error in the log says nothing about which call hit the limit.',
+    'steps': [
+     {
+      'text': 'Count the calls the job actually makes, which is almost never the number you assumed.',
+      'code': "// one call per SKU, 3,000 SKUs, hourly = 72,000 calls a day\nfor (const sku of skus) { const p = fetchJson(API + '/price/' + sku); row.price = p.price; }\n// consumer quota is about 20,000 a day: this job exhausts it by 10am",
+      'lang': 'js',
+     },
+     {
+      'text': 'Use the batch endpoint the API already has, and send the list in one request.',
+      'code': "function pricesFor(skus) {\n  const res = UrlFetchApp.fetch(API + '/prices', {\n    method: 'post', contentType: 'application/json',\n    payload: JSON.stringify({ skus: skus.slice(0, 500) }),   // the API's own limit\n    muteHttpExceptions: true,\n  });\n  if (res.getResponseCode() !== 200) throw new Error(res.getContentText());\n  return JSON.parse(res.getContentText());\n}",
+      'lang': 'js',
+     },
+     {
+      'text': 'Cut the frequency to what the data needs, and cache between runs.',
+      'code': "// hourly was a guess; prices change daily\nScriptApp.newTrigger('syncPrices').timeBased().atHour(6).everyDays(1).create();\n\nconst cache = CacheService.getScriptCache();\nif (!cache.get('prices')) cache.put('prices', JSON.stringify(pricesFor(skus)), 21600);",
+      'lang': 'js',
+     },
+     {
+      'text': 'Make failures visible instead of silent: log the response code and body, and alert on the count of failed SKUs.',
+      'code': "const failed = [];\nfor (const batch of chunk(skus, 500)) {\n  try { apply(pricesFor(batch)); }\n  catch (err) { failed.push(...batch); console.log('batch failed: ' + err.message); }\n}\nif (failed.length) MailApp.sendEmail(OPS, 'price sync incomplete', failed.length + ' SKUs');",
+      'lang': 'js',
+     },
+     {
+      'text': 'Verify with the quota that was the limit: calls per day, and the time the job finishes.',
+      'code': '// before: 72,000 calls/day, dead by 10:05\n// after:  6 calls/day (6 batches of 500), done in 40 seconds, 0 quota errors in 30 days',
+      'lang': 'js',
+     },
+    ],
+    'final': 'The quota read as a budget rather than an error, the call count cut by two orders of magnitude, and failures that now announce themselves.',
+   },
+   {
+    'title': 'The web app nobody could update',
+    'problem': 'A leave request form is a deployed web app. A bug in the date handling is fixed, the developer tests it, and users still see the old behaviour a week later. Reloading the page changes nothing, and the developer starts to doubt the fix.',
+    'steps': [
+     {
+      'text': 'Check which URL the users are on. The /exec URL serves a deployed version, not the editor.',
+      'code': '// developer tests this: always current, only works for editors\nhttps://script.google.com/macros/s/AKfy.../dev\n// users open this: frozen at the deployed version\nhttps://script.google.com/macros/s/AKfy.../exec',
+      'lang': 'js',
+     },
+     {
+      'text': 'Look at the deployment and its version, which the editor never shows you.',
+      'code': '// in the editor: Deploy > Manage deployments\n// Version 7  |  Web app  |  Execute as: Me  |  Access: Anyone in domain\n// the code on screen is version 9: the deployment is two versions behind',
+      'lang': 'js',
+     },
+     {
+      'text': 'Deploy a new version and point the existing deployment at it, which keeps the same URL.',
+      'code': '# with clasp, this is one command and it is reviewable in git\nclasp push\nclasp deploy --deploymentId AKfy... --description "fix date parsing"\n\n// or in the UI: Deploy > Manage deployments > pencil > Version: new version > Deploy',
+      'lang': 'bash',
+     },
+     {
+      'text': 'Make the version visible in the app, so nobody has to guess which code is live.',
+      'code': "function doGet() {\n  const t = HtmlService.createTemplateFromFile('index');\n  t.version = PropertiesService.getScriptProperties().getProperty('deployedVersion') || 'dev';\n  return t.evaluate();\n}\n// and set it as the last step of the deploy, from a script or by hand",
+      'lang': 'js',
+     },
+     {
+      'text': "Verify from a normal account, not the developer's, on the /exec URL.",
+      'code': '// before: users on version 7, fix in version 9\n// after:  users on version 10, page footer shows v10, bug gone for a non-editor account',
+      'lang': 'js',
+     },
+    ],
+    'final': 'A deployment read as a pinned version rather than a folder, the URL kept and the version moved, and the live version made visible to the people using it.',
+   },
+  ],
+  'mistakes': [
+   {
+    'title': 'Calling the Sheets API once per cell',
+    'wrong': 'for (let r = 2; r <= sheet.getLastRow(); r++) {\n  sheet.getRange(r, 5).setValue(sheet.getRange(r, 3).getValue() * 2);\n}',
+    'right': 'const range = sheet.getRange(2, 1, sheet.getLastRow() - 1, 5);\nconst values = range.getValues();\nfor (const row of values) row[4] = row[2] * 2;\nrange.setValues(values);',
+    'why': 'Every getRange or setValue is a network round trip of roughly 100 milliseconds, so a loop over 5,000 rows takes fifteen minutes and dies at the six minute limit. The script looks correct and simply never finishes on real data. You find it as a timeout with no error in your own code, or as a run that gets slower every month as the sheet grows. Read a block into a two dimensional array, work in memory, write a block back, and count the number of Sheets calls in any function that touches more than a hundred rows.',
+   },
+   {
+    'title': 'Using a simple trigger for work that needs permission',
+    'wrong': "function onEdit(e) {\n  MailApp.sendEmail('ops@example.com', 'row changed', e.value);   // fails for colleagues\n}",
+    'right': "function installTriggers() {\n  ScriptApp.newTrigger('onRowEdit').forSpreadsheet(SpreadsheetApp.getActive()).onEdit().create();\n}\nfunction onRowEdit(e) { MailApp.sendEmail('ops@example.com', 'row changed', e.value); }",
+    'why': "Simple triggers run as the person who made the edit, with no authorisation of their own, so any call to Mail, UrlFetch or another user's file throws and the work silently does not happen. It works when you press Run in the editor, which is exactly why it ships broken. You find it as a feature that works for the author and for nobody else. Use an installable trigger created by a setup function, or tell users to authorise, and test the flow from a second account before calling it done.",
+   },
+   {
+    'title': 'Reading, deciding and writing without a lock',
+    'wrong': "function onFormSubmit(e) {\n  const left = Number(sheet.getRange('B2').getValue());\n  sheet.getRange('B2').setValue(left - 1);        // two submits, one decrement\n}",
+    'right': "function onFormSubmit(e) {\n  const lock = LockService.getScriptLock();\n  if (!lock.tryLock(30000)) return;\n  try { const left = Number(sheet.getRange('B2').getValue()); sheet.getRange('B2').setValue(left - 1); }\n  finally { lock.releaseLock(); }\n}",
+    'why': 'Apps Script runs executions concurrently, so two submits in the same second both read the same value and both write the same result: one decrement for two orders. Nothing throws, and the sheet slowly drifts away from reality. You find it as stock that goes negative, counters that do not add up, or duplicate rows on a busy morning. Wrap the read, decide and write in a script lock with a timeout, release it in finally, and add an idempotency key when the same event can arrive twice.',
+   },
+   {
+    'title': 'Hardcoding ids, emails and secrets in a shared script',
+    'wrong': "const SHEET_ID = '1AbC...';\nconst OPS_EMAIL = 'priya@example.com';\nconst API_KEY = 'sk_live_...';",
+    'right': "const props = PropertiesService.getScriptProperties();\nconst SHEET_ID = props.getProperty('SHEET_ID');\nconst API_KEY = props.getProperty('API_KEY');",
+    'why': "A constant in the code is visible to anyone with edit access, survives into every copy of the file, and points at one person's spreadsheet when a colleague runs it. The API key is the worst case: it is a credential in a document that gets shared. You find it in a security review, or when the script stops for everyone the day the owner leaves. Keep ids and recipients in Script Properties, keep credentials in Properties or an OAuth token from ScriptApp, and give each environment its own property values.",
+   },
+   {
+    'title': 'Trusting UrlFetchApp without reading the response',
+    'wrong': 'const res = UrlFetchApp.fetch(url);\nconst data = JSON.parse(res.getContentText());   // a 401 body is not JSON',
+    'right': "const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });\nif (res.getResponseCode() !== 200) throw new Error(res.getCode() + ': ' + res.getContentText());\nconst data = JSON.parse(res.getContentText());",
+    'why': 'By default a non 2xx response throws, and the message carries the code but not the body, which is where the API explains what is wrong. Worse, a script that catches everything and carries on writes empty values that look like real data. You find it as a sync that stops updating and reports success. Set muteHttpExceptions, check the code explicitly, log the body, and treat 429 and 5xx as retryable with backoff rather than as a permanent failure.',
+   },
+  ],
+  'interview': [
+   {
+    'q': 'What is the difference between a bound and a standalone Apps Script?',
+    'a': 'A bound script lives inside a Sheet, Doc or Form and can use the active container without being told which file it is, and it is deleted with the file. A standalone script lives in Drive, has no container, and must be given ids explicitly. Standalone scripts are the right choice for something that serves several files, runs on a schedule across a workspace, or is published as a web app or add-on.',
+   },
+   {
+    'q': 'Simple trigger or installable trigger?',
+    'a': 'Simple triggers are built in, need no setup, run as the user who triggered them, cannot call most authorised services, and stop at 30 seconds. Installable triggers are created in code or the UI, run as the account that created them, can call anything that account can, and get six minutes. So anything that sends mail, calls an API or writes to another file needs an installable trigger, and the giveaway is a feature that works for its author and fails for everyone else.',
+   },
+   {
+    'q': 'A script fails with Exceeded maximum execution time. How do you fix it?',
+    'a': 'Find the round trips first: a getRange or setValue inside a loop is the usual cause, and reading the whole range with getValues and writing once with setValues usually removes the problem. If the work genuinely exceeds six minutes, chunk it: keep a cursor in Script Properties, process for four to five minutes, save the cursor, and let a time-driven trigger continue. That also makes the job resumable and gives you progress to report.',
+   },
+   {
+    'q': 'How do you read and write 20,000 rows efficiently?',
+    'a': 'In blocks. getDataRange().getValues() returns one two dimensional array, you transform it in memory, and setValues writes it back in a single call. Two calls instead of 40,000. If it is still too big for one execution, read in windows of a few thousand rows with getRange(row, col, numRows, numCols) and continue with a cursor.',
+   },
+   {
+    'q': 'What does LockService protect, and what does it not do?',
+    'a': 'It serialises executions so a read, decide and write block cannot interleave with another run of the same script. It does not queue work: a second execution waits or gives up, so anything that must not be lost should be written to a sheet or property and drained later. It also does nothing about the same event arriving twice, which needs an idempotency key.',
+   },
+   {
+    'q': 'How would you run a job that needs an hour of work in a runtime with a six minute limit?',
+    'a': 'As a sequence of chunks with state outside the execution: a work list and a cursor in Script Properties, a chunk size that fits a four to five minute budget, and a time-driven trigger every few minutes that picks up where the last run stopped. The job becomes resumable, survives a failure without losing progress, and can report a percentage. The cost is that it is serial, so the total wall clock is the sum of the chunks.',
+   },
+   {
+    'q': 'Why does a colleague see Authorization is required when they run your script?',
+    'a': 'Because the authorisation belongs to an account, not to the file. If the code runs under a simple trigger it runs as the colleague, who has not granted the scopes; if it runs under an installable trigger it runs as the account that created the trigger, which may not have access to the file. Check Session.getActiveUser() against getEffectiveUser(), and either create the trigger per user or deploy the app to execute as the deployer.',
+   },
+   {
+    'q': 'Where do you keep configuration and secrets?',
+    'a': 'Script Properties for ids, recipients and flags, and for a secret either Properties or an OAuth token from ScriptApp rather than a key in the code. Properties are per script, per user or per document, are capped at 9KB per value and around 500KB in total, and are readable by anyone with edit access, so a secret belongs in a project whose editors are trusted, with the web app executing as the deployer.',
+   },
+   {
+    'q': 'Which quotas actually bite in production?',
+    'a': 'Script runtime at six minutes per execution, total trigger runtime per day, UrlFetch calls per day, email recipients per day, and simultaneous executions. The UrlFetch and trigger runtime quotas are the two that fail quietly, because the code is correct and the account is simply out of budget. I check the quotas page for current numbers, budget calls per run, and alert when a run uses more than a fraction of the daily allowance.',
+   },
+   {
+    'q': 'Design a leave approval system on Sheets and Apps Script for 200 employees.',
+    'a': "A form writes requests to a Requests sheet with a status column, an installable onFormSubmit trigger takes a lock, checks an idempotency key, and emails the approver with a link to a web app. The web app runs as the deployer, checks the approver's identity against a directory sheet, and updates the status through a function that takes the lock and writes once. A nightly trigger rebuilds the balances sheet in chunks with a cursor. Quotas are budgeted: one email per request, no per row API calls, and a deployment version that is updated with each release.",
+   },
+  ],
+  'practice': [
+   {
+    'task': 'Build a sheet function that processes 10,000 rows, measure it with per cell calls, then rewrite it with getValues and setValues and report both times.',
+    'good': 'Two timings from the execution log, a call count before and after, and a note on when the block version would still time out. A good answer says what it would do at 100,000 rows, which is chunking with a cursor.',
+   },
+   {
+    'task': 'Write an installable onEdit trigger that emails a recipient once per row, and prove it sends one email when the same cell is edited twice in a second.',
+    'good': 'An idempotent trigger installer, a lock around the send, a key in Script Properties, and a count of emails equal to the count of approvals. A good answer also prunes the property keys so the store does not grow forever.',
+   },
+   {
+    'task': 'Publish a web app that shows a sheet as a table, then change the code and prove the /exec URL serves the new version without changing its URL.',
+    'good': 'A new version deployed to the same deployment id, the /exec URL unchanged, the version visible in the page, and a test from a non-editor account. A good answer explains why the /dev URL hid the problem.',
+   },
+  ],
+  'next': [
+   [
+    'Apps Script documentation',
+    'https://developers.google.com/apps-script',
+   ],
+   [
+    'Quotas and limitations',
+    'https://developers.google.com/apps-script/guides/services/quotas',
+   ],
+   [
+    'Triggers and events',
+    'https://developers.google.com/apps-script/guides/triggers',
+   ],
+   [
+    'clasp, the command line tool',
+    'https://github.com/google/clasp',
+   ],
+  ],
+ }
 
-// which identity is this run, and why a colleague sees "Authorization required"
-function whoAmI() {
-  console.log('active user: ' + Session.getActiveUser().getEmail());
-  console.log('effective user: ' + Session.getEffectiveUser().getEmail());
-}
-
-// the errors that name the identity problem
-// Exception: Authorization is required to perform that action.
-// Exception: You do not have permission to call UrlFetchApp.fetch""",
-   "lang": "js"},
-  {"name": "UrlFetchApp: the API call that blocks, and the quota behind it",
-   "body": "UrlFetchApp.fetch is the only way out of Google's sandbox, and it behaves like a synchronous HTTP client: it blocks, follows redirects by default, and throws on a non 2xx response unless you pass muteHttpExceptions. That default is the reason a failing integration looks like a broken script: a 401 from the API becomes an exception with a stack trace, and without muteHttpExceptions you never see the response body that says which credential is wrong. Pass it, read getResponseCode() and getContentText(), and log both. The quota matters more than the code. A consumer account gets roughly 20,000 UrlFetch calls a day and a Workspace account around 100,000, and a sync that loops one call per row will exhaust that in an afternoon with no error until it hits the wall. Batch where the API allows it, cache responses with CacheService, and treat 429 and 5xx as retryable with backoff rather than as fatal.",
-   "code": r"""function fetchJson(url, options = {}) {
-  const res = UrlFetchApp.fetch(url, {
-    method: options.method || 'get',
-    contentType: 'application/json',
-    headers: { Authorization: 'Bearer ' + ScriptApp.getOAuthToken() },
-    payload: options.payload ? JSON.stringify(options.payload) : undefined,
-    muteHttpExceptions: true,       // see the body instead of an exception
-    followRedirects: false,
-  });
-  const code = res.getResponseCode();
-  if (code === 429 || code >= 500) throw new Error('retryable ' + code + ': ' + res.getContentText());
-  if (code >= 300) throw new Error('failed ' + code + ': ' + res.getContentText());
-  return JSON.parse(res.getContentText());
-}
-
-// the quota error, which is not your code's fault
-// Exception: Service invoked too many times for one day: urlfetch.
-// Exception: Service invoked too many times in a short time: urlfetch.
-
-// cache the expensive read instead of refetching it per row
-const cache = CacheService.getScriptCache();
-let data = cache.get('rates');
-if (!data) { data = JSON.stringify(fetchJson(RATES_URL)); cache.put('rates', data, 600); }""",
-   "lang": "js"},
-  {"name": "Time limits, quotas, and finishing the work in chunks",
-   "body": "Six minutes is the wall, and it is not negotiable. A consumer account also gets about 90 minutes of total trigger runtime per day, a Workspace account about 6 hours, and those numbers are shared across every trigger in the account. So a job that needs to process 50,000 rows cannot be one execution, and a job that runs every five minutes with a two minute body is spending quota you may need later. The pattern that works is continuation: keep the work list and a cursor in PropertiesService, process as much as fits in a safe window (four to five minutes, not six), save the cursor, and schedule the next chunk. A time-driven trigger every five minutes then drains the queue across as many executions as it needs, and a run that dies loses at most one chunk. The same shape gives you resumability after a failure, progress you can show a human, and a way to run a big backfill without babysitting it. What it does not give you is parallelism: Apps Script runs your chunks one after another, so the total time is the sum, and that is usually fine for office work.",
-   "code": r"""const PROPS = PropertiesService.getScriptProperties();
-const BUDGET_MS = 4.5 * 60 * 1000;      // stop before Google stops you
-
-function drainQueue() {
-  const start = Date.now();
-  let cursor = Number(PROPS.getProperty('cursor') || 0);
-  const rows = SpreadsheetApp.getActive().getSheetByName('Queue').getDataRange().getValues();
-
-  for (let i = cursor; i < rows.length; i++) {
-    processRow(rows[i]);
-    if (Date.now() - start > BUDGET_MS) {
-      PROPS.setProperty('cursor', String(i + 1));
-      console.log('paused at ' + (i + 1) + ' of ' + rows.length);
-      return;
-    }
-  }
-  PROPS.setProperty('cursor', '0');
-  PROPS.setProperty('lastDone', new Date().toISOString());
-}
-
-// a trigger every five minutes finishes the job in as many runs as it takes
-function installDrain() {
-  ScriptApp.newTrigger('drainQueue').timeBased().everyMinutes(5).create();
-}""",
-   "lang": "js"},
-  {"name": "LockService and the two triggers that ran at once",
-   "body": "Apps Script will happily run two executions of the same function at the same time, and they will read the same sheet, compute the same answer, and both write it. That is how a stock counter goes negative, how one form submission produces two emails, and how an append only log ends up with a duplicate row. LockService is the fix: getScriptLock takes a lock shared by every execution of the script, tryLock returns false instead of waiting, and waitLock blocks for up to the number of milliseconds you give it before throwing. The pattern is to take the lock around the read, decide and write section, keep it short, and release it in a finally block so a thrown error does not leave the lock held until the execution ends. A lock is not a queue: the second execution waits or gives up, so if you need every call to be processed, write the request to a sheet or a property first and let a single drainer do the work. Pair the lock with an idempotency key in PropertiesService when the same event can arrive twice, because a lock prevents simultaneous writes and does nothing about repeats.",
-   "code": r"""function onFormSubmitSafe(e) {
-  const lock = LockService.getScriptLock();
-  try {
-    lock.waitLock(30000);                 // wait up to 30 seconds
-  } catch (err) {
-    console.log('busy, dropping this run');   // or enqueue it instead
-    return;
-  }
-  try {
-    const key = 'seen:' + e.range.getRow();
-    if (PropertiesService.getScriptProperties().getProperty(key)) return;  // already done
-    doTheWork(e);
-    PropertiesService.getScriptProperties().setProperty(key, '1');
-  } finally {
-    lock.releaseLock();                   // always, even on error
-  }
-}
-
-// the shape of the bug this prevents
-// 09:00:00 execution A reads stock = 1
-// 09:00:00 execution B reads stock = 1
-// 09:00:01 A writes 0, B writes 0   -> two items sold, one left""",
-   "lang": "js"},
-  {"name": "Deploying: web apps, versions, and the URL that never updated",
-   "body": "A web app has two URLs and they are not the same thing. The /dev URL runs the code you are editing and only works for accounts with edit access. The /exec URL runs a deployed version, which is a frozen snapshot, so editing the code changes nothing for anyone using /exec until you create a new version and point the deployment at it. That is the single most common deployment bug in Apps Script: the script is fixed, the developer tests /dev, and every user still gets the old behaviour because the deployment is pinned to version 3. Deployments also carry two settings that decide who it acts as and who can reach it: execute as me (the deployer) or as the user accessing the app, and access restricted to yourself, your domain, or anyone. For anything with a secret in it, execute as me plus domain access is the usual choice, because the code holds a credential the visitor must not have. Keep the project in git with clasp, so appsscript.json, the code and the deployment version are reviewable like any other code.",
-   "code": r"""# clasp: the same project, in a repo, in your editor
-npm install -g @google/clasp
-clasp login
-clasp clone 1AbC...script-id... --root ./apps-script
-cd apps-script && git init && git add . && git commit -m "initial"
-clasp push            # local -> Google
-clasp pull            # Google -> local, when someone edited in the browser
-clasp deploy --description "v1.4 approval flow"
-
-// a web app endpoint: doGet is the entry point for a GET
-function doGet(e) {
-  const action = e.parameter.action || 'home';
-  const out = HtmlService.createTemplateFromFile('index').evaluate();
-  return out.setTitle('Approvals').setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
-}
-
-// the mistake, in one line: /exec serves the last deployed version, not your editor
-// https://script.google.com/macros/s/AKfy.../exec   <- deployed, frozen
-// https://script.google.com/macros/s/AKfy.../dev    <- your edits, only you""",
-   "lang": "bash"},
- ],
- "worked": [
-  {"title": "The report that hit the six minute wall",
-   "problem": "A monthly summary reads 22,000 order rows, computes totals per customer, and writes them to a second sheet. It used to take two minutes. Now it dies with Exceeded maximum execution time and the summary sheet keeps last month's numbers, which nobody notices for a week.",
-   "steps": [
-    {"text": "Confirm where the time goes before changing anything: log the elapsed time around the read, the compute and the write.",
-     "code": r"""const t0 = Date.now();
-const values = sheet.getDataRange().getValues();
-console.log('read ms ' + (Date.now() - t0) + ' rows ' + values.length);""",
-     "lang": "js"},
-    {"text": "Find the per cell calls, which are the usual cause: a getRange or getValue inside a loop is one network round trip per iteration.",
-     "code": r"""for (let r = 2; r <= last; r++) {
-  const total = sheet.getRange(r, 3).getValue() * sheet.getRange(r, 4).getValue();
-  sheet.getRange(r, 5).setValue(total);      // 2 calls per row, 44,000 calls
-}""",
-     "lang": "js"},
-    {"text": "Move the whole job into memory: one read, compute in a Map, one write.",
-     "code": r"""const rows = sheet.getDataRange().getValues().slice(1);
-const totals = new Map();
-for (const [date, customer, qty, price] of rows) {
-  totals.set(customer, (totals.get(customer) || 0) + qty * price);
-}
-const out = [...totals].map(([customer, total]) => [customer, total]);
-outSheet.getRange(2, 1, out.length, 2).setValues(out);""",
-     "lang": "js"},
-    {"text": "When the data outgrows one execution, chunk it with a cursor in Script Properties and a trigger that continues.",
-     "code": r"""const PROPS = PropertiesService.getScriptProperties();
-function summaryChunk() {
-  const start = Date.now();
-  let cursor = Number(PROPS.getProperty('summaryCursor') || 1);
-  const last = sheet.getLastRow();
-  while (cursor <= last && Date.now() - start < 4.5 * 60 * 1000) {
-    accumulate(sheet.getRange(cursor, 1, 500, 4).getValues());   // 500 at a time
-    cursor += 500;
-    PROPS.setProperty('summaryCursor', String(cursor));
-  }
-  if (cursor > last) { writeTotals(); PROPS.setProperty('summaryCursor', '1'); }
-}""",
-     "lang": "js"},
-    {"text": "Verify with the numbers that failed: wall clock per chunk, and a row count that matches the source.",
-     "code": r"""// before: 11m 40s in one run, killed at 6m, 0 rows written
-// after:  3 chunks of 2m 10s, 4m 50s and 1m 05s, 22,000 rows read, 1,842 totals written
-// assertion worth keeping: total rows read === count of source rows""",
-     "lang": "js"}],
-   "final": "A timeout diagnosed by measurement, the round trips removed, and the work chunked so no single execution has to finish it."},
-  {"title": "The approval email that went out twice",
-   "problem": "A manager approves a row by typing APPROVED in a column. An onEdit trigger emails the requester. Some requests get two emails, a few get three, and the only pattern is that it happens on busy mornings.",
-   "steps": [
-    {"text": "List the triggers first. Duplicate installable triggers are the usual answer, and they are invisible in the editor.",
-     "code": r"""ScriptApp.getProjectTriggers().forEach(t =>
-  console.log(t.getHandlerFunction(), t.getEventType(), t.getUniqueId()));
-// onRowEdit ON_EDIT 1234...
-// onRowEdit ON_EDIT 9876...   <- two of them""",
-     "lang": "js"},
-    {"text": "Make the installer idempotent, so running setup twice cannot double the triggers.",
-     "code": r"""function installTriggers() {
-  ScriptApp.getProjectTriggers()
-    .filter(t => t.getHandlerFunction() === 'onRowEdit')
-    .forEach(t => ScriptApp.deleteTrigger(t));
-  ScriptApp.newTrigger('onRowEdit').forSpreadsheet(SpreadsheetApp.getActive()).onEdit().create();
-}""",
-     "lang": "js"},
-    {"text": "Make the handler itself safe to run twice, because two edits in the same second can still overlap.",
-     "code": r"""function onRowEdit(e) {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(20000)) return;
-  try {
-    const row = e.range.getRow();
-    const key = 'notified:' + row + ':' + e.value;
-    const props = PropertiesService.getScriptProperties();
-    if (props.getProperty(key)) return;              // already handled
-    GmailApp.sendEmail(requesterFor(row), 'Approved', bodyFor(row));
-    props.setProperty(key, new Date().toISOString());
-  } finally { lock.releaseLock(); }
-}""",
-     "lang": "js"},
-    {"text": "Clean the properties up, or the store grows forever and the script slows down.",
-     "code": r"""function pruneKeys() {
-  const props = PropertiesService.getScriptProperties();
-  const all = props.getProperties();
-  Object.keys(all).filter(k => k.startsWith('notified:')).slice(0, 500)
-    .forEach(k => props.deleteProperty(k));     // oldest first, by key order
-}""",
-     "lang": "js"},
-    {"text": "Prove it: count sends against approvals over a week, and force a double edit in a test sheet.",
-     "code": r"""// before: 41 approvals, 63 emails
-// after:  41 approvals, 41 emails, including a test that writes APPROVED twice in one second""",
-     "lang": "js"}],
-   "final": "Duplicate triggers found and made impossible to create twice, the handler made idempotent under a lock, and the count of emails matched to the count of approvals."},
-  {"title": "The sync that stopped at 10am every day",
-   "problem": "A script pulls prices from a supplier API for 3,000 SKUs every hour. By mid morning it fails with Service invoked too many times for one day: urlfetch, and it stays broken until midnight. The error in the log says nothing about which call hit the limit.",
-   "steps": [
-    {"text": "Count the calls the job actually makes, which is almost never the number you assumed.",
-     "code": r"""// one call per SKU, 3,000 SKUs, hourly = 72,000 calls a day
-for (const sku of skus) { const p = fetchJson(API + '/price/' + sku); row.price = p.price; }
-// consumer quota is about 20,000 a day: this job exhausts it by 10am""",
-     "lang": "js"},
-    {"text": "Use the batch endpoint the API already has, and send the list in one request.",
-     "code": r"""function pricesFor(skus) {
-  const res = UrlFetchApp.fetch(API + '/prices', {
-    method: 'post', contentType: 'application/json',
-    payload: JSON.stringify({ skus: skus.slice(0, 500) }),   // the API's own limit
-    muteHttpExceptions: true,
-  });
-  if (res.getResponseCode() !== 200) throw new Error(res.getContentText());
-  return JSON.parse(res.getContentText());
-}""",
-     "lang": "js"},
-    {"text": "Cut the frequency to what the data needs, and cache between runs.",
-     "code": r"""// hourly was a guess; prices change daily
-ScriptApp.newTrigger('syncPrices').timeBased().atHour(6).everyDays(1).create();
-
-const cache = CacheService.getScriptCache();
-if (!cache.get('prices')) cache.put('prices', JSON.stringify(pricesFor(skus)), 21600);""",
-     "lang": "js"},
-    {"text": "Make failures visible instead of silent: log the response code and body, and alert on the count of failed SKUs.",
-     "code": r"""const failed = [];
-for (const batch of chunk(skus, 500)) {
-  try { apply(pricesFor(batch)); }
-  catch (err) { failed.push(...batch); console.log('batch failed: ' + err.message); }
-}
-if (failed.length) MailApp.sendEmail(OPS, 'price sync incomplete', failed.length + ' SKUs');""",
-     "lang": "js"},
-    {"text": "Verify with the quota that was the limit: calls per day, and the time the job finishes.",
-     "code": r"""// before: 72,000 calls/day, dead by 10:05
-// after:  6 calls/day (6 batches of 500), done in 40 seconds, 0 quota errors in 30 days""",
-     "lang": "js"}],
-   "final": "The quota read as a budget rather than an error, the call count cut by two orders of magnitude, and failures that now announce themselves."},
-  {"title": "The web app nobody could update",
-   "problem": "A leave request form is a deployed web app. A bug in the date handling is fixed, the developer tests it, and users still see the old behaviour a week later. Reloading the page changes nothing, and the developer starts to doubt the fix.",
-   "steps": [
-    {"text": "Check which URL the users are on. The /exec URL serves a deployed version, not the editor.",
-     "code": r"""// developer tests this: always current, only works for editors
-https://script.google.com/macros/s/AKfy.../dev
-// users open this: frozen at the deployed version
-https://script.google.com/macros/s/AKfy.../exec""",
-     "lang": "js"},
-    {"text": "Look at the deployment and its version, which the editor never shows you.",
-     "code": r"""// in the editor: Deploy > Manage deployments
-// Version 7  |  Web app  |  Execute as: Me  |  Access: Anyone in domain
-// the code on screen is version 9: the deployment is two versions behind""",
-     "lang": "js"},
-    {"text": "Deploy a new version and point the existing deployment at it, which keeps the same URL.",
-     "code": r"""# with clasp, this is one command and it is reviewable in git
-clasp push
-clasp deploy --deploymentId AKfy... --description "fix date parsing"
-
-// or in the UI: Deploy > Manage deployments > pencil > Version: new version > Deploy""",
-     "lang": "bash"},
-    {"text": "Make the version visible in the app, so nobody has to guess which code is live.",
-     "code": r"""function doGet() {
-  const t = HtmlService.createTemplateFromFile('index');
-  t.version = PropertiesService.getScriptProperties().getProperty('deployedVersion') || 'dev';
-  return t.evaluate();
-}
-// and set it as the last step of the deploy, from a script or by hand""",
-     "lang": "js"},
-    {"text": "Verify from a normal account, not the developer's, on the /exec URL.",
-     "code": r"""// before: users on version 7, fix in version 9
-// after:  users on version 10, page footer shows v10, bug gone for a non-editor account""",
-     "lang": "js"}],
-   "final": "A deployment read as a pinned version rather than a folder, the URL kept and the version moved, and the live version made visible to the people using it."},
- ],
- "mistakes": [
-  {"title": "Calling the Sheets API once per cell",
-   "wrong": r"""for (let r = 2; r <= sheet.getLastRow(); r++) {
-  sheet.getRange(r, 5).setValue(sheet.getRange(r, 3).getValue() * 2);
-}""",
-   "right": r"""const range = sheet.getRange(2, 1, sheet.getLastRow() - 1, 5);
-const values = range.getValues();
-for (const row of values) row[4] = row[2] * 2;
-range.setValues(values);""",
-   "why": "Every getRange or setValue is a network round trip of roughly 100 milliseconds, so a loop over 5,000 rows takes fifteen minutes and dies at the six minute limit. The script looks correct and simply never finishes on real data. You find it as a timeout with no error in your own code, or as a run that gets slower every month as the sheet grows. Read a block into a two dimensional array, work in memory, write a block back, and count the number of Sheets calls in any function that touches more than a hundred rows."},
-  {"title": "Using a simple trigger for work that needs permission",
-   "wrong": r"""function onEdit(e) {
-  MailApp.sendEmail('ops@example.com', 'row changed', e.value);   // fails for colleagues
-}""",
-   "right": r"""function installTriggers() {
-  ScriptApp.newTrigger('onRowEdit').forSpreadsheet(SpreadsheetApp.getActive()).onEdit().create();
-}
-function onRowEdit(e) { MailApp.sendEmail('ops@example.com', 'row changed', e.value); }""",
-   "why": "Simple triggers run as the person who made the edit, with no authorisation of their own, so any call to Mail, UrlFetch or another user's file throws and the work silently does not happen. It works when you press Run in the editor, which is exactly why it ships broken. You find it as a feature that works for the author and for nobody else. Use an installable trigger created by a setup function, or tell users to authorise, and test the flow from a second account before calling it done."},
-  {"title": "Reading, deciding and writing without a lock",
-   "wrong": r"""function onFormSubmit(e) {
-  const left = Number(sheet.getRange('B2').getValue());
-  sheet.getRange('B2').setValue(left - 1);        // two submits, one decrement
-}""",
-   "right": r"""function onFormSubmit(e) {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(30000)) return;
-  try { const left = Number(sheet.getRange('B2').getValue()); sheet.getRange('B2').setValue(left - 1); }
-  finally { lock.releaseLock(); }
-}""",
-   "why": "Apps Script runs executions concurrently, so two submits in the same second both read the same value and both write the same result: one decrement for two orders. Nothing throws, and the sheet slowly drifts away from reality. You find it as stock that goes negative, counters that do not add up, or duplicate rows on a busy morning. Wrap the read, decide and write in a script lock with a timeout, release it in finally, and add an idempotency key when the same event can arrive twice."},
-  {"title": "Hardcoding ids, emails and secrets in a shared script",
-   "wrong": r"""const SHEET_ID = '1AbC...';
-const OPS_EMAIL = 'priya@example.com';
-const API_KEY = 'sk_live_...';""",
-   "right": r"""const props = PropertiesService.getScriptProperties();
-const SHEET_ID = props.getProperty('SHEET_ID');
-const API_KEY = props.getProperty('API_KEY');""",
-   "why": "A constant in the code is visible to anyone with edit access, survives into every copy of the file, and points at one person's spreadsheet when a colleague runs it. The API key is the worst case: it is a credential in a document that gets shared. You find it in a security review, or when the script stops for everyone the day the owner leaves. Keep ids and recipients in Script Properties, keep credentials in Properties or an OAuth token from ScriptApp, and give each environment its own property values."},
-  {"title": "Trusting UrlFetchApp without reading the response",
-   "wrong": r"""const res = UrlFetchApp.fetch(url);
-const data = JSON.parse(res.getContentText());   // a 401 body is not JSON""",
-   "right": r"""const res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
-if (res.getResponseCode() !== 200) throw new Error(res.getCode() + ': ' + res.getContentText());
-const data = JSON.parse(res.getContentText());""",
-   "why": "By default a non 2xx response throws, and the message carries the code but not the body, which is where the API explains what is wrong. Worse, a script that catches everything and carries on writes empty values that look like real data. You find it as a sync that stops updating and reports success. Set muteHttpExceptions, check the code explicitly, log the body, and treat 429 and 5xx as retryable with backoff rather than as a permanent failure."},
- ],
- "interview": [
-  {"q": "What is the difference between a bound and a standalone Apps Script?",
-   "a": "A bound script lives inside a Sheet, Doc or Form and can use the active container without being told which file it is, and it is deleted with the file. A standalone script lives in Drive, has no container, and must be given ids explicitly. Standalone scripts are the right choice for something that serves several files, runs on a schedule across a workspace, or is published as a web app or add-on."},
-  {"q": "Simple trigger or installable trigger?",
-   "a": "Simple triggers are built in, need no setup, run as the user who triggered them, cannot call most authorised services, and stop at 30 seconds. Installable triggers are created in code or the UI, run as the account that created them, can call anything that account can, and get six minutes. So anything that sends mail, calls an API or writes to another file needs an installable trigger, and the giveaway is a feature that works for its author and fails for everyone else."},
-  {"q": "A script fails with Exceeded maximum execution time. How do you fix it?",
-   "a": "Find the round trips first: a getRange or setValue inside a loop is the usual cause, and reading the whole range with getValues and writing once with setValues usually removes the problem. If the work genuinely exceeds six minutes, chunk it: keep a cursor in Script Properties, process for four to five minutes, save the cursor, and let a time-driven trigger continue. That also makes the job resumable and gives you progress to report."},
-  {"q": "How do you read and write 20,000 rows efficiently?",
-   "a": "In blocks. getDataRange().getValues() returns one two dimensional array, you transform it in memory, and setValues writes it back in a single call. Two calls instead of 40,000. If it is still too big for one execution, read in windows of a few thousand rows with getRange(row, col, numRows, numCols) and continue with a cursor."},
-  {"q": "What does LockService protect, and what does it not do?",
-   "a": "It serialises executions so a read, decide and write block cannot interleave with another run of the same script. It does not queue work: a second execution waits or gives up, so anything that must not be lost should be written to a sheet or property and drained later. It also does nothing about the same event arriving twice, which needs an idempotency key."},
-  {"q": "How would you run a job that needs an hour of work in a runtime with a six minute limit?",
-   "a": "As a sequence of chunks with state outside the execution: a work list and a cursor in Script Properties, a chunk size that fits a four to five minute budget, and a time-driven trigger every few minutes that picks up where the last run stopped. The job becomes resumable, survives a failure without losing progress, and can report a percentage. The cost is that it is serial, so the total wall clock is the sum of the chunks."},
-  {"q": "Why does a colleague see Authorization is required when they run your script?",
-   "a": "Because the authorisation belongs to an account, not to the file. If the code runs under a simple trigger it runs as the colleague, who has not granted the scopes; if it runs under an installable trigger it runs as the account that created the trigger, which may not have access to the file. Check Session.getActiveUser() against getEffectiveUser(), and either create the trigger per user or deploy the app to execute as the deployer."},
-  {"q": "Where do you keep configuration and secrets?",
-   "a": "Script Properties for ids, recipients and flags, and for a secret either Properties or an OAuth token from ScriptApp rather than a key in the code. Properties are per script, per user or per document, are capped at 9KB per value and around 500KB in total, and are readable by anyone with edit access, so a secret belongs in a project whose editors are trusted, with the web app executing as the deployer."},
-  {"q": "Which quotas actually bite in production?",
-   "a": "Script runtime at six minutes per execution, total trigger runtime per day, UrlFetch calls per day, email recipients per day, and simultaneous executions. The UrlFetch and trigger runtime quotas are the two that fail quietly, because the code is correct and the account is simply out of budget. I check the quotas page for current numbers, budget calls per run, and alert when a run uses more than a fraction of the daily allowance."},
-  {"q": "Design a leave approval system on Sheets and Apps Script for 200 employees.",
-   "a": "A form writes requests to a Requests sheet with a status column, an installable onFormSubmit trigger takes a lock, checks an idempotency key, and emails the approver with a link to a web app. The web app runs as the deployer, checks the approver's identity against a directory sheet, and updates the status through a function that takes the lock and writes once. A nightly trigger rebuilds the balances sheet in chunks with a cursor. Quotas are budgeted: one email per request, no per row API calls, and a deployment version that is updated with each release."},
- ],
- "practice": [
-  {"task": "Build a sheet function that processes 10,000 rows, measure it with per cell calls, then rewrite it with getValues and setValues and report both times.",
-   "good": "Two timings from the execution log, a call count before and after, and a note on when the block version would still time out. A good answer says what it would do at 100,000 rows, which is chunking with a cursor."},
-  {"task": "Write an installable onEdit trigger that emails a recipient once per row, and prove it sends one email when the same cell is edited twice in a second.",
-   "good": "An idempotent trigger installer, a lock around the send, a key in Script Properties, and a count of emails equal to the count of approvals. A good answer also prunes the property keys so the store does not grow forever."},
-  {"task": "Publish a web app that shows a sheet as a table, then change the code and prove the /exec URL serves the new version without changing its URL.",
-   "good": "A new version deployed to the same deployment id, the /exec URL unchanged, the version visible in the page, and a test from a non-editor account. A good answer explains why the /dev URL hid the problem."},
- ],
- "next": [
-  ("Apps Script documentation", "https://developers.google.com/apps-script"),
-  ("Quotas and limitations", "https://developers.google.com/apps-script/guides/services/quotas"),
-  ("Triggers and events", "https://developers.google.com/apps-script/guides/triggers"),
-  ("clasp, the command line tool", "https://github.com/google/clasp"),
- ],
-}
 
 COMPANY = [
  {
