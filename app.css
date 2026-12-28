@@ -711,3 +711,29 @@ body.ionly .deep > #interview{padding-top:6px}
 @media (min-width:720px){
   .role-grid{grid-template-columns:1fr 1fr}
 }
+
+/* ---------- quiz ---------- */
+.quiz-picks{display:grid;grid-template-columns:1fr;gap:8px;margin:12px 0}
+.quiz-pick{display:block;text-decoration:none;border:1px solid var(--rule-strong);background:var(--paper-2);padding:12px 14px;font-family:var(--serif);font-size:20px;color:var(--ink)}
+.quiz-pick:hover{background:var(--paper-3);border-color:var(--ink)}
+.quiz-head{margin-bottom:10px}
+.quiz-bar{display:flex;align-items:baseline;justify-content:space-between;border-top:2px solid var(--ink);border-bottom:1px solid var(--rule);padding:8px 0;margin-top:6px}
+.quiz-progress{font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--soft)}
+.quiz-clock{font-family:var(--mono);font-size:12px;letter-spacing:.08em;color:var(--accent)}
+.quiz-card{border:1px solid var(--ink);background:#FBF7EE;padding:16px;margin:16px 0 24px}
+.quiz-kind{margin:0 0 8px;font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--soft)}
+.quiz-q{font-family:var(--serif);font-size:24px;font-weight:400;line-height:1.3;margin:0 0 14px}
+.quiz-answer{border-left:2px solid var(--accent);padding-left:12px;margin:0 0 14px}
+.quiz-answer p{margin:0 0 8px;font-size:15px;line-height:1.55;color:#3A322A}
+.quiz-answer .label{font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;color:var(--accent)}
+.quiz-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.quiz-hint{font-size:12.5px;color:var(--soft)}
+.weak-list{list-style:none;margin:0;padding:0}
+.weak{border-top:1px solid var(--rule);padding:10px 0}
+.weak-skill{display:flex;align-items:baseline;gap:10px;margin:0 0 6px;font-size:16px}
+.weak-skill a{color:var(--ink);text-decoration:none;border-bottom:1px solid var(--accent)}
+.weak-count{margin-left:auto;font-family:var(--mono);font-size:9.5px;letter-spacing:.09em;text-transform:uppercase;color:var(--accent)}
+.weak ul{margin:0;padding-left:18px}
+.weak li{font-size:14px;color:#4A4238;margin:2px 0}
+.quiz-again{display:flex;gap:8px;flex-wrap:wrap;margin-top:20px}
+@media (min-width:720px){ .quiz-picks{grid-template-columns:1fr 1fr} }
