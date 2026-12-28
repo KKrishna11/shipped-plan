@@ -346,47 +346,119 @@ view-source:https://example.com"""},
 }
 
 COMPANY = [
- {"name": "A boutique design studio running client sites",
-  "what": "A two person studio builds and maintains marketing sites for about thirty small clients on Squarespace, handing each client a login for day to day edits and keeping the CSS and code injection themselves.",
-  "why": "Clients want to edit their own text and images without calling anyone, and the studio wants no servers to patch, no plugin updates and one predictable monthly cost per site.",
+ {
+  "title": "A boutique design studio running client sites",
+  "context": "A two person studio builds and maintains marketing sites for about thirty small clients on Squarespace, handing each client a login for day to day edits and keeping the CSS and code injection themselves.",
+  "flow": [
+   "The studio builds a site from a saved section library and styles blocks with custom classes",
+   "The client logs in and edits text, images and blog posts inside the sections they own",
+   "A duplicated section keeps its class based styling and the client publishes",
+   "The studio keeps code injection and DNS, and checks forms and speed on a schedule"
+  ],
   "failures": [
-   {"what": "A client duplicated a section and their brand styling disappeared, then asked for it to be fixed three times in a month.",
+   {
+    "what": "A client duplicated a section and their brand styling disappeared, then asked for it to be fixed three times in a month.",
     "why": "The studio's stylesheet targeted the generated block ids from the original build, and every duplicate carried a new id.",
-    "fix": "Rewrote the stylesheet against custom classes added in the block settings, then wrote a one page handover note telling the client to copy the class when duplicating a block."},
-   {"what": "A client's contact form stopped delivering enquiries for two weeks before anyone noticed.",
+    "fix": "Rewrote the stylesheet against custom classes added in the block settings, then wrote a one page handover note telling the client to copy the class when duplicating a block."
+   },
+   {
+    "what": "A client's contact form stopped delivering enquiries for two weeks before anyone noticed.",
     "why": "The form notification email was set to an address on the client's old domain, which had been moved, and nobody had verified delivery since the migration.",
-    "fix": "Moved notifications to an address on the live domain, added a monthly check that submits a test enquiry and confirms it arrives, and added form storage review to the maintenance checklist."},
-   {"what": "One client's site scored badly on speed and the studio could not find the cause in the editor.",
+    "fix": "Moved notifications to an address on the live domain, added a monthly check that submits a test enquiry and confirms it arrives, and added form storage review to the maintenance checklist."
+   },
+   {
+    "what": "One client's site scored badly on speed and the studio could not find the cause in the editor.",
     "why": "Two chat widgets and a heatmap script had been added over a year through code injection, and none of them were used any more, so every page paid for all three.",
-    "fix": "Audited the injected scripts against what the client actually used, removed two, deferred the third, and started recording a before and after measurement at the end of each build."},
-  ]},
- {"name": "A small ecommerce brand moving off a custom stack",
-  "what": "A skincare brand with about forty products and a modest marketing site moved from a custom build to Squarespace commerce, using the store collection, product blocks on landing pages and Squarespace email campaigns.",
-  "why": "The previous site needed a developer for every product change and every campaign page, and the brand wanted the team to ship a landing page without a ticket.",
+    "fix": "Audited the injected scripts against what the client actually used, removed two, deferred the third, and started recording a before and after measurement at the end of each build."
+   }
+  ],
+  "question": "Clients want to edit their own text and images without calling anyone, and the studio wants no servers to patch, no plugin updates and one predictable monthly cost per site."
+ },
+ {
+  "title": "A small ecommerce brand moving off a custom stack",
+  "context": "A skincare brand with about forty products and a modest marketing site moved from a custom build to Squarespace commerce, using the store collection, product blocks on landing pages and Squarespace email campaigns.",
+  "flow": [
+   "The brand team builds a campaign page from saved sections and product blocks",
+   "Products live in the store collection with variants, shipping profiles and taxes",
+   "A discount code is checked against what the platform supports before it is designed",
+   "Old product URLs are mapped to new ones so search traffic survives the move"
+  ],
   "failures": [
-   {"what": "The launch shipped with broken links to the old product URLs, and search traffic dropped for a month.",
+   {
+    "what": "The launch shipped with broken links to the old product URLs, and search traffic dropped for a month.",
     "why": "Product slugs were different on the new platform and no redirects were created, because the migration plan covered content and not URLs.",
-    "fix": "Exported the old URL list, mapped every retired path to its new product in URL Mappings, and added a redirect check to the launch checklist for future migrations."},
-   {"what": "A campaign page looked right in the editor and broken on phones, and the brand only found out from a customer.",
+    "fix": "Exported the old URL list, mapped every retired path to its new product in URL Mappings, and added a redirect check to the launch checklist for future migrations."
+   },
+   {
+    "what": "A campaign page looked right in the editor and broken on phones, and the brand only found out from a customer.",
     "why": "The page used a Fluid Engine section arranged on desktop only, with an image overlapping a heading that stacked behind it on narrow screens.",
-    "fix": "Rearranged the mobile layout for the section, checked tablet width, and made mobile and tablet screenshots part of the publish checklist rather than a preview glance."},
-   {"what": "A discount promotion could not work the way marketing wanted, and the team promised it to customers anyway.",
+    "fix": "Rearranged the mobile layout for the section, checked tablet width, and made mobile and tablet screenshots part of the publish checklist rather than a preview glance."
+   },
+   {
+    "what": "A discount promotion could not work the way marketing wanted, and the team promised it to customers anyway.",
     "why": "The requirement needed a conditional rule at checkout that the platform does not expose, and the limit was discovered after the campaign was designed.",
-    "fix": "Rewrote the offer as a discount code that the platform supports, and added a rule that any promotion is checked against the platform's actual discount capabilities before it is designed."},
-  ]},
+    "fix": "Rewrote the offer as a discount code that the platform supports, and added a rule that any promotion is checked against the platform's actual discount capabilities before it is designed."
+   }
+  ],
+  "question": "The previous site needed a developer for every product change and every campaign page, and the brand wanted the team to ship a landing page without a ticket."
+ }
 ]
 
+
 PROJECTS = [
- {"name": "A three page site with a reusable section",
-  "blurb": "Home, about and a blog collection, with one section saved to the library and reused. Style a block with a custom class and prove it survives duplication.",
-  "skills": ["7.1 structure", "sections and library", "custom classes", "collections"]},
- {"name": "A code injection audit",
-  "blurb": "Take a site with several injected scripts, list what each one is for, remove what nobody uses, defer the rest, and verify the remaining ones fire in a private window.",
-  "skills": ["code injection", "plan limits", "verification", "page weight"]},
- {"name": "A mobile first section rebuild",
-  "blurb": "Rebuild one broken Fluid Engine section: desktop, then mobile, then tablet at 768, with screenshots at each width for the handover.",
-  "skills": ["Fluid Engine", "responsive checks", "content constraints", "handover notes"]},
+ {
+  "title": "A three page site with a reusable section",
+  "brief": "Home, about and a blog collection, with one section saved to the library and reused. Style a block with a custom class and prove it survives duplication.",
+  "time": "",
+  "stack": "7.1 structure, sections and library, custom classes, collections",
+  "steps": [
+   "Build the home page with a hero and a services section",
+   "Save the services section to the library and add it to a second page",
+   "Style one block with a custom class, duplicate the section, check it survives"
+  ],
+  "done": [
+   "Both pages show the same section with identical styling",
+   "The blog collection has item URLs and a working feed",
+   "No generated ids are left in the custom CSS"
+  ],
+  "learn": ""
+ },
+ {
+  "title": "A code injection audit",
+  "brief": "Take a site with several injected scripts, list what each one is for, remove what nobody uses, defer the rest, and verify the remaining ones fire in a private window.",
+  "time": "",
+  "stack": "code injection, plan limits, verification, page weight",
+  "steps": [
+   "List every script in the header and footer and what it is for",
+   "Remove the ones nobody uses and defer the rest",
+   "Verify the survivors in a private window on the live site"
+  ],
+  "done": [
+   "Each remaining script has an owner and a reason",
+   "No DOM work runs before the document exists",
+   "The network panel shows the requests on the published page"
+  ],
+  "learn": ""
+ },
+ {
+  "title": "A mobile first section rebuild",
+  "brief": "Rebuild one broken Fluid Engine section: desktop, then mobile, then tablet at 768, with screenshots at each width for the handover.",
+  "time": "",
+  "stack": "Fluid Engine, responsive checks, content constraints, handover notes",
+  "steps": [
+   "Rearrange the section for the phone in the mobile preview",
+   "Check tablet width at 768 and constrain the content, not the blocks",
+   "Screenshot phone, tablet and desktop for the handover"
+  ],
+  "done": [
+   "All three widths hold without overlap",
+   "The handover note names the widths that were checked",
+   "The next editor knows which blocks are safe to duplicate"
+  ],
+  "learn": ""
+ }
 ]
+
 
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "practical", "debugging", "practical",
@@ -394,36 +466,19 @@ INTERVIEW_KINDS = [
 ]
 
 DIAGRAMS = {
- "Custom CSS: selectors, block ids and specificity": {
-  "svg": chain([
-   {"t": "Block", "s": "settings: custom class", "f": "no class, only a generated id"},
-   {"t": "Section", "s": "wraps the blocks", "f": "targeting every section on the site"},
-   {"t": "Custom CSS", "s": "loads after the template", "f": "rule written against an id that changed"},
-   {"t": "Duplicate", "s": "keeps the class", "f": "new id, styling gone, no error"},
-  ]),
-  "caption": "Style what you named, not what the platform generated.",
-  "steps": steps(
-   ("Name the block", "custom class in settings", "a class on the element", "no class, styling by id"),
-   ("Scope the rule", "section or block type", "a selector that matches many", "selector too broad, other pages change"),
-   ("Load the CSS", "after the template", "the rule applied", "specificity fight, important flags"),
-   ("Duplicate", "class travels with the block", "styling intact on the copy", "generated id changed, styling lost"),
-  ),
+ "concept": {
+  'Custom CSS: selectors, block ids and specificity': {
+   "svg": chain([{'t': 'Block', 's': 'settings: custom class', 'f': 'no class, only a generated id'}, {'t': 'Section', 's': 'wraps the blocks', 'f': 'targeting every section on the site'}, {'t': 'Custom CSS', 's': 'loads after the template', 'f': 'rule written against an id that changed'}, {'t': 'Duplicate', 's': 'keeps the class', 'f': 'new id, styling gone, no error'}]),
+   "caption": 'Style what you named, not what the platform generated.',
+   "steps": steps(('Name the block', 'custom class in settings', 'a class on the element', 'no class, styling by id'), ('Scope the rule', 'section or block type', 'a selector that matches many', 'selector too broad, other pages change'), ('Load the CSS', 'after the template', 'the rule applied', 'specificity fight, important flags'), ('Duplicate', 'class travels with the block', 'styling intact on the copy', 'generated id changed, styling lost')),
+  },
+  'Fluid Engine and the separate mobile layout': {
+   "svg": chain([{'t': 'Desktop grid', 's': 'blocks placed by hand', 'f': 'overlaps that only work wide'}, {'t': 'Mobile preview', 's': 'separate arrangement', 'f': 'never edited, blocks pile up'}, {'t': 'Tablet width', 's': 'where columns collapse', 'f': 'untested, the layout nobody checks'}, {'t': 'Publish', 's': 'three widths checked', 'f': 'customer finds it first'}]),
+   "caption": 'Two layouts and a breakpoint: the section is done when all three are right.',
+   "steps": steps(('Arrange desktop', 'design intent', 'a section at 1440', 'absolute placement only'), ('Fix mobile', 'order and spacing', 'a single column that reads', 'preview assumed to follow desktop'), ('Check tablet', 'collapse point', 'a layout at 768 that holds', 'two columns crushed'), ('Verify live', 'published page', 'screenshots at each width', 'editor preview trusted')),
+  },
  },
- "Fluid Engine and the separate mobile layout": {
-  "svg": chain([
-   {"t": "Desktop grid", "s": "blocks placed by hand", "f": "overlaps that only work wide"},
-   {"t": "Mobile preview", "s": "separate arrangement", "f": "never edited, blocks pile up"},
-   {"t": "Tablet width", "s": "where columns collapse", "f": "untested, the layout nobody checks"},
-   {"t": "Publish", "s": "three widths checked", "f": "customer finds it first"},
-  ]),
-  "caption": "Two layouts and a breakpoint: the section is done when all three are right.",
-  "steps": steps(
-   ("Arrange desktop", "design intent", "a section at 1440", "absolute placement only"),
-   ("Fix mobile", "order and spacing", "a single column that reads", "preview assumed to follow desktop"),
-   ("Check tablet", "collapse point", "a layout at 768 that holds", "two columns crushed"),
-   ("Verify live", "published page", "screenshots at each width", "editor preview trusted"),
-  ),
- },
+ "company": {},
 }
 
 VIDEOS = {
