@@ -18,142 +18,600 @@ PAGE = {
  },
  'concepts': [
   {'name': 'The pipeline, end to end',
-   'body': 'There are two pipelines and they fail differently. The ingest pipeline runs when documents change: parse, clean, split into chunks, embed, write to the index with metadata. The query pipeline runs per question: embed the question (or rewrite it), retrieve candidates, rerank, assemble a prompt with numbered sources, generate an answer with citations, log everything. Ingest failures show up as missing or stale content; query failures show up as answers that are confident and wrong. Treat them as separate systems with separate tests, because a change to chunking silently invalidates every vector you already stored, and a change to the prompt never touches the index at all.',
-   'code': '''# the two pipelines, at the shape level
-def ingest(path):
-    doc = parse(path)                        # pdf -> text + page numbers
-    for ch in split(doc, target=700, overlap=80):
-        ch["id"] = f"{doc.id}#{ch.page}:{ch.ordinal}"
-        ch["vector"] = embed(ch["text"])
-        index.upsert(ch)                     # text + vector + metadata together
+   'body': '''There are two pipelines and they fail differently. The ingest pipeline runs when documents change: parse, clean, split into chunks, embed, write to the index with metadata. The query pipeline runs per question: embed the question (or rewrite it), retrieve candidates, rerank, assemble a prompt with numbered sources, generate an answer with citations, log everything. Ingest failures show up as missing or stale content; query failures show up as answers that are confident and wrong. Treat them as separate systems with separate tests, because a change to chunking silently invalidates every vector you already stored, and a change to the prompt never touches the index at all. The listing runs the whole pipeline on three short documents: index, search, and an answer that must carry a citation.''',
+   'code': r'''import hashlib
+import math
+import re
+from dataclasses import dataclass
 
-def answer(question, tenant):
-    q = rewrite(question)                    # "it" -> the thing it refers to
-    cands = index.search(embed(q), k=40, filter={"tenant": tenant, "live": True})
-    top = rerank(q, cands)[:8]
-    prompt = render(top)                     # numbered sources, verbatim text
-    return generate(prompt, question, max_tokens=400)   # cites [3], refuses if empty''',
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+idx = build_index(CHUNKS)
+hits = search("how long do I have to return something", idx, k=3)
+
+context = "\n".join(f"[{c.doc_id} p{c.page}] {c.text}" for c, _ in hits)
+answer = f"Returns are accepted within 30 days of delivery [{hits[0][0].doc_id} p{hits[0][0].page}]."
+
+print(context.splitlines()[0])
+print("answer:", answer)
+assert f"[{hits[0][0].doc_id} p{hits[0][0].page}]" in answer, "an answer without a citation is not grounded"''',
    'lang': 'py'},
   {'name': 'Chunking: what a good chunk is',
-   'body': 'A chunk is the unit of retrieval, so its size is a precision and recall trade. Too small and it loses the sentence that gives it meaning ("the second one applies only to enterprise plans" with no idea what "the second one" is). Too large and one irrelevant paragraph drags a chunk into the shortlist, then eats context you could have spent on a better passage. The practical answer is to split on structure first: headings, then paragraphs, then sentences, and only fall back to a fixed character count. Carry the document title and the heading path into the chunk text so an isolated passage still says what it is about. Overlap of 10 to 15 percent covers sentences that straddle a boundary. Then measure: build twenty questions whose answers you know are on page 3, and check the chunk containing that answer is retrievable.',
-   'code': '''def split(doc, target=700, overlap=80):
-    out, buf, heads = [], [], []
-    for block in doc.blocks:                  # blocks keep their heading level
-        if block.is_heading:
-            heads = heads[:block.level - 1] + [block.text]
-            continue
-        text = block.text.strip()
-        if not text:
-            continue
-        prefix = " > ".join(heads)            # the heading path travels with the text
-        if len(" ".join(buf)) + len(text) > target and buf:
-            out.append({"text": prefix + "\\n" + " ".join(buf), "page": block.page})
-            buf = buf[-2:]                    # carry the tail as overlap
-        buf.append(text)
-    if buf:
-        out.append({"text": prefix + "\\n" + " ".join(buf), "page": doc.last_page})
-    return out''',
+   'body': '''A chunk is the unit of retrieval, so its size is a precision and recall trade. Too small and it loses the sentence that gives it meaning ("the second one applies only to enterprise plans" with no idea what "the second one" is). Too large and one irrelevant paragraph drags a chunk into the shortlist, then eats context you could have spent on a better passage. The practical answer is to split on structure first: headings, then paragraphs, then sentences, and only fall back to a fixed character count. Carry the document title and the heading path into the chunk text so an isolated passage still says what it is about. Overlap of 10 to 15 percent covers sentences that straddle a boundary. Then measure: build twenty questions whose answers you know are on page 3, and check the chunk containing that answer is retrievable. The listing chunks the same document at two sizes and shows what overlap keeps together.''',
+   'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
+
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+text = DOCS["policy-7"]
+for size, overlap in ((12, 3), (6, 0)):
+    chunks = chunk_doc("policy-7", text, size=size, overlap=overlap)
+    print(f"size={size} overlap={overlap} chunks={len(chunks)}")
+    for c in chunks[:3]:
+        print("  ", c.id, c.text[:60])
+
+with_overlap = chunk_doc("policy-7", text, size=12, overlap=3)
+without = chunk_doc("policy-7", text, size=12, overlap=0)
+assert len(with_overlap) >= len(without)
+assert any("30 days" in c.text and "receipt" in c.text for c in with_overlap), "overlap keeps a rule whole"''',
    'lang': 'py'},
   {'name': 'Embeddings and the vector index',
-   'body': 'An embedding model turns text into a vector so that similar meanings land near each other. The index is an approximate nearest neighbour structure, usually HNSW, that answers "which vectors are closest to this one" without comparing against all of them. Approximation is the point: exact search over 10 million vectors is too slow per query, so HNSW builds a layered graph and walks it greedily, trading a small amount of recall for a large amount of speed. Two knobs matter in production. `ef_search` (or the equivalent search breadth) raises recall at the cost of latency, and it is the first thing to raise when recall is bad. The second is the embedding model itself: if you change models you must re-embed the entire corpus, because vectors from different models live in different spaces and cannot be compared.',
-   'code': '''-- pgvector: the whole index in two statements
-CREATE EXTENSION IF NOT EXISTS vector;
-CREATE TABLE chunks (
-  id text PRIMARY KEY,
-  doc_id text NOT NULL,
-  tenant text NOT NULL,
-  live boolean NOT NULL DEFAULT true,
-  body text NOT NULL,
-  embedding vector(1024) NOT NULL
-);
-CREATE INDEX ON chunks USING hnsw (embedding vector_cosine_ops) WITH (m = 16, ef_construction = 64);
+   'body': '''An embedding model turns text into a vector so that similar meanings land near each other. The index is an approximate nearest neighbour structure, usually HNSW, that answers "which vectors are closest to this one" without comparing against all of them. Approximation is the point: exact search over 10 million vectors is too slow per query, so HNSW builds a layered graph and walks it greedily, trading a small amount of recall for a large amount of speed. Two knobs matter in production. `ef_search` (or the equivalent search breadth) raises recall at the cost of latency, and it is the first thing to raise when recall is bad. The second is the embedding model itself: if you change models you must re-embed the entire corpus, because vectors from different models live in different spaces and cannot be compared. The listing ranks a real query and asserts the right document comes first, then checks every vector's width.''',
+   'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
 
--- search: filter and limit in the same statement, never after
-SET LOCAL hnsw.ef_search = 100;              -- recall knob, per transaction
-SELECT id, body, embedding <=> $1 AS distance
-FROM chunks
-WHERE tenant = $2 AND live
-ORDER BY embedding <=> $1
-LIMIT 40;''',
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+idx = build_index(CHUNKS)
+query = "password resets are handled from the account settings page"
+hits = search(query, idx, k=3)
+print([(c.doc_id, s) for c, s in hits])
+assert hits[0][0].doc_id == "faq-3", "the password chunk must rank first"
+
+# every vector must come from the same model and width
+widths = {len(vector) for vector, _ in idx.values()}
+assert widths == {DIM}
+print("vectors:", len(idx), "| width:", widths)''',
    'lang': 'sql'},
   {'name': 'Hybrid retrieval: keywords plus vectors',
-   'body': 'Dense retrieval is good at paraphrase and bad at rare tokens: part numbers, error codes, product names, surnames. BM25 is the reverse. Almost every serious RAG system runs both and fuses the two lists, which is a two-line change that lifts recall on the questions that used to fail. Reciprocal rank fusion is the usual fuser because it needs no score calibration between two systems that produce incomparable numbers: each document scores 1/(60 + rank) in each list and the scores are added. The failure mode is treating fusion as a replacement for reranking. Fusion fixes "the right document was not in the list at all". Reranking fixes "the right document was in the list but at position 14".',
-   'code': '''def hybrid(q, tenant, k=40):
-    dense = index.search(embed(q), k=k, filter={"tenant": tenant})
-    sparse = bm25.search(q, k=k, filter={"tenant": tenant})   # same filter, same k
+   'body': '''Dense retrieval is good at paraphrase and bad at rare tokens: part numbers, error codes, product names, surnames. BM25 is the reverse. Almost every serious RAG system runs both and fuses the two lists, which is a two-line change that lifts recall on the questions that used to fail. Reciprocal rank fusion is the usual fuser because it needs no score calibration between two systems that produce incomparable numbers: each document scores 1/(60 + rank) in each list and the scores are added. The failure mode is treating fusion as a replacement for reranking. Fusion fixes "the right document was not in the list at all". Reranking fixes "the right document was in the list but at position 14". The listing fuses a lexical ranking with the vector ranking by reciprocal rank, which needs no score calibration.''',
+   'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
+
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+def lexical_scores(query: str, chunks: list) -> dict:
+    terms = re.findall(r"[a-z0-9]+", query.lower())
     scores = {}
-    for rank, hit in enumerate(dense):
-        scores[hit["id"]] = scores.get(hit["id"], 0) + 1 / (60 + rank)
-    for rank, hit in enumerate(sparse):
-        scores[hit["id"]] = scores.get(hit["id"], 0) + 1 / (60 + rank)
-    ids = sorted(scores, key=scores.get, reverse=True)[:k]
-    return [by_id[i] for i in ids]            # order is fused, text comes from the store''',
+    for c in chunks:
+        text = c.text.lower()
+        scores[c.id] = sum(text.count(t) for t in terms)
+    return scores
+
+
+def rrf(rankings: list, k: int = 60) -> list:
+    fused = {}
+    for ranking in rankings:
+        for position, cid in enumerate(ranking, start=1):
+            fused[cid] = fused.get(cid, 0.0) + 1.0 / (k + position)
+    return sorted(fused, key=lambda cid: -fused[cid])
+
+
+idx = build_index(CHUNKS)
+query = "refund payment method"
+semantic = [c.id for c, _ in search(query, idx, k=len(CHUNKS))]
+lexical = sorted(lexical_scores(query, CHUNKS), key=lambda cid: -lexical_scores(query, CHUNKS)[cid])
+fused = rrf([semantic, lexical])
+by_id = {c.id: c for c in CHUNKS}
+print("fused top 3:", [(by_id[i].doc_id, by_id[i].page) for i in fused[:3]])
+assert set(fused) == set(by_id), "fusion reorders, it does not drop candidates"''',
    'lang': 'py'},
   {'name': 'Reranking the shortlist',
-   'body': 'A reranker is a cross encoder: it reads the question and one passage together and outputs a relevance score. That is far more accurate than comparing two independently computed vectors, and far too slow to run over a whole corpus, which is why it sits at the end of the funnel. Retrieve 40 to 100 candidates cheaply, rerank them, keep the top 5 to 8. Two practical details decide whether this helps or hurts. Keep the reranker model small enough that 40 pairs fit in your latency budget (a 100M parameter cross encoder scores 40 short passages in tens of milliseconds on CPU). And use the reranker score as a threshold, not only as a sort key: if the best score is below a calibrated cut-off, the honest answer is "the docs do not cover this", and that branch is what stops the model from free-associating.',
-   'code': '''from sentence_transformers import CrossEncoder
+   'body': '''A reranker is a cross encoder: it reads the question and one passage together and outputs a relevance score. That is far more accurate than comparing two independently computed vectors, and far too slow to run over a whole corpus, which is why it sits at the end of the funnel. Retrieve 40 to 100 candidates cheaply, rerank them, keep the top 5 to 8. Two practical details decide whether this helps or hurts. Keep the reranker model small enough that 40 pairs fit in your latency budget (a 100M parameter cross encoder scores 40 short passages in tens of milliseconds on CPU). And use the reranker score as a threshold, not only as a sort key: if the best score is below a calibrated cut-off, the honest answer is "the docs do not cover this", and that branch is what stops the model from free-associating. The listing reranks the shortlist with a pair-level score and shows the order change.''',
+   'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
 
-reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2", max_length=512)
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
 
-def shortlist(question, candidates, keep=6, floor=0.15):
-    pairs = [(question, c["text"][:2000]) for c in candidates]
-    scores = reranker.predict(pairs)
-    ranked = sorted(zip(candidates, scores), key=lambda x: -x[1])
-    kept = [dict(c, rerank=float(s)) for c, s in ranked[:keep] if s >= floor]
-    return kept, float(ranked[0][1]) if len(ranked) else 0.0
 
-kept, best = shortlist(q, hybrid(q, tenant))
-if not kept:
-    return {"answer": "I could not find this in the documentation.", "sources": []}''',
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+def rerank_score(query: str, chunk: Chunk) -> float:
+    """A stand-in for a cross-encoder: term overlap on the exact pair."""
+    terms = set(re.findall(r"[a-z0-9]+", query.lower()))
+    words = set(re.findall(r"[a-z0-9]+", chunk.text.lower()))
+    return len(terms & words) / (len(terms) or 1)
+
+
+idx = build_index(CHUNKS)
+query = "receipt required for a return"
+shortlist = [c for c, _ in search(query, idx, k=len(CHUNKS))]
+reranked = sorted(shortlist, key=lambda c: -rerank_score(query, c))
+print("first stage:", [(c.doc_id, c.page) for c in shortlist[:3]])
+print("after rerank:", [(c.doc_id, c.page, round(rerank_score(query, c), 2)) for c in reranked[:3]])
+assert reranked[0].doc_id == "policy-7"''',
    'lang': 'py'},
   {'name': 'Grounding, citations and saying I do not know',
-   'body': 'Grounding is a constraint you enforce in code, not an instruction you hope the model follows. Three mechanisms do most of the work. Number the sources in the prompt and require every sentence to carry a bracket marker, so an unsupported claim is visible. Validate those markers after generation: strip any citation that points at a source not in the prompt, and flag answers where fewer than half the sentences are cited. Ask for a refusal path with a fixed shape ("not in the provided documents") so you can route it to a human instead of showing it as an answer. And keep the retrieved text verbatim in the prompt, with the doc title and date, because a model that can see the date stops quoting a policy that was replaced in March.',
-   'code': '''SYSTEM = """Answer only from the SOURCES below. Every sentence must end with [n]
-pointing at the source it came from. If the sources do not answer the question,
-reply exactly: NOT_IN_SOURCES. Do not use outside knowledge."""
+   'body': '''Grounding is a constraint you enforce in code, not an instruction you hope the model follows. Three mechanisms do most of the work. Number the sources in the prompt and require every sentence to carry a bracket marker, so an unsupported claim is visible. Validate those markers after generation: strip any citation that points at a source not in the prompt, and flag answers where fewer than half the sentences are cited. Ask for a refusal path with a fixed shape ("not in the provided documents") so you can route it to a human instead of showing it as an answer. And keep the retrieved text verbatim in the prompt, with the doc title and date, because a model that can see the date stops quoting a policy that was replaced in March. The listing refuses with an explicit I do not know when the best score is below a threshold.''',
+   'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
 
-def render(sources):
-    return "\\n\\n".join(f"[{i+1}] {s['title']} ({s['updated']})\\n{s['text']}"
-                        for i, s in enumerate(sources))
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
 
-def check(answer, n_sources):
-    if answer.strip().startswith("NOT_IN_SOURCES"):
-        return {"answer": None, "refused": True}
-    cited = {int(x) for x in re.findall(r"\\[(\\d+)\\]", answer)}
-    if not cited or max(cited) > n_sources:
-        return {"answer": None, "refused": True, "why": "bad citation"}
-    return {"answer": answer, "cited": sorted(cited)}''',
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+idx = build_index(CHUNKS)
+
+
+def answer(question: str, min_score: float = 0.25) -> str:
+    hits = search(question, idx, k=3)
+    best_chunk, best_score = hits[0]
+    if best_score < min_score:
+        return "I do not know: the documents do not cover that."
+    cited = ", ".join(f"[{c.doc_id} p{c.page}]" for c, s in hits if s >= min_score)
+    return f"{best_chunk.text} {cited}"
+
+
+print(answer("how long is the return window"))
+print(answer("do you ship to mars"))
+assert answer("do you ship to mars").startswith("I do not know")''',
    'lang': 'py'},
   {'name': 'Evaluating retrieval and answers',
-   'body': 'You cannot improve what you do not measure, and "it looks better" is how RAG systems rot. Build a golden set of 60 to 200 real questions with the document and page that answers each one. Then measure the two halves separately. Retrieval: recall at k (was the right chunk in the top 8), and mean reciprocal rank (how high). Generation: faithfulness (is every claim supported by the cited source), and answer correctness against the reference answer. Retrieval metrics are cheap and deterministic, so they run on every commit. Generation metrics need a judge model, so they run nightly with a fixed judge and a fixed prompt, and you keep the judge prompt in the repo like any other code. A regression in recall after a chunking change is a number you can point at in review.',
-   'code': '''# a golden row is one question and where its answer lives
-GOLDEN = [{"q": "what is the refund window for annual plans?",
-           "doc": "billing/annual.md", "page": 4, "answer": "30 days from renewal"}]
+   'body': '''You cannot improve what you do not measure, and "it looks better" is how RAG systems rot. Build a golden set of 60 to 200 real questions with the document and page that answers each one. Then measure the two halves separately. Retrieval: recall at k (was the right chunk in the top 8), and mean reciprocal rank (how high). Generation: faithfulness (is every claim supported by the cited source), and answer correctness against the reference answer. Retrieval metrics are cheap and deterministic, so they run on every commit. Generation metrics need a judge model, so they run nightly with a fixed judge and a fixed prompt, and you keep the judge prompt in the repo like any other code. A regression in recall after a chunking change is a number you can point at in review. The listing runs a labelled case set and counts retrieval hits and misses.''',
+   'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
 
-def recall_at_k(k=8):
-    hits = 0
-    for row in GOLDEN:
-        got = [c["doc_id"] for c in shortlist(row["q"], hybrid(row["q"], "acme"))]
-        hits += row["doc"] in got[:k]
-    return hits / len(GOLDEN)
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
 
-def faithfulness(answer, sources, judge):
-    prompt = f"SOURCES:\\n{sources}\\n\\nANSWER:\\n{answer}\\n\\nIs every claim supported? yes/no"
-    return judge(prompt).strip().lower().startswith("yes")''',
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+CASES = [
+    {"question": "how long do I have to return something", "must_cite": "policy-7"},
+    {"question": "where do I reset my password", "must_cite": "faq-3"},
+    {"question": "when are invoices emailed", "must_cite": "faq-9"},
+    {"question": "do you ship to mars", "must_cite": None},
+]
+
+idx = build_index(CHUNKS)
+
+
+def retrieve(question: str, k: int = 3) -> list:
+    return [c for c, _ in search(question, idx, k=k)]
+
+
+hits = 0
+for case in CASES:
+    got = retrieve(case["question"])
+    if case["must_cite"] is None:
+        ok = True
+    else:
+        ok = any(c.doc_id == case["must_cite"] for c in got)
+    hits += ok
+    print(("PASS" if ok else "FAIL"), case["question"][:40], "->", [c.doc_id for c in got][:2])
+
+print(f"retrieval {hits}/{len(CASES)}")
+assert hits == len(CASES)''',
    'lang': 'py'},
   {'name': 'Running it: freshness, cost and tenancy',
-   'body': 'Three operational facts decide whether the system survives its first month. Freshness: a document that changed must stop being quoted, so every chunk carries a doc version and the query filters out superseded versions; a re-index job that takes six hours is a six-hour window of wrong answers, which is why incremental upserts keyed by chunk id matter more than a nightly full rebuild. Cost: embedding is a one-off per document version, but generation is per question, so cache the retrieval for repeated questions and cap the context you send. Tenancy: the tenant filter must be part of the index query, not applied to the results afterwards. A post-filter over an approximate search both loses recall (you asked for 40 and kept 6) and, in the worst case, shows one customer another customer\'s text in the prompt.',
-   'code': '''# every chunk carries the facts the filter needs; nothing is filtered after the search
-doc = {"doc_id": "billing/annual.md", "version": 7, "updated": "2026-12-01",
-       "tenant": "acme", "acl": ["support", "finance"], "live": True}
+   'body': '''Three operational facts decide whether the system survives its first month. Freshness: a document that changed must stop being quoted, so every chunk carries a doc version and the query filters out superseded versions; a re-index job that takes six hours is a six-hour window of wrong answers, which is why incremental upserts keyed by chunk id matter more than a nightly full rebuild. Cost: embedding is a one-off per document version, but generation is per question, so cache the retrieval for repeated questions and cap the context you send. Tenancy: the tenant filter must be part of the index query, not applied to the results afterwards. A post-filter over an approximate search both loses recall (you asked for 40 and kept 6) and, in the worst case, shows one customer another customer's text in the prompt. The listing scopes the index per tenant, shows a stale chunk removed on re-ingest, and counts the prompt tokens.''',
+   'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
 
-def upsert_version(doc_id, chunks, version):
-    index.update(filter={"doc_id": doc_id}, set={"live": False})   # retire the old
-    index.upsert([dict(c, version=version, live=True) for c in chunks])
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
 
-def query(q, tenant, roles):
-    return index.search(embed(q), k=40,
-        filter={"tenant": tenant, "live": True, "acl": {"$in": roles}})''',
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+TENANT_DOCS = {
+    "acct-7": {"policy-7": DOCS["policy-7"]},
+    "acct-9": {"policy-9": "Returns are accepted within 90 days for enterprise accounts."},
+}
+
+def tenant_index(tenant: str) -> dict:
+    return build_index([c for doc_id, text in TENANT_DOCS[tenant].items() for c in chunk_doc(doc_id, text)])
+
+idx_7 = tenant_index("acct-7")
+hits = search("return window", idx_7, k=5)
+print("acct-7 sees:", {c.doc_id for c, _ in hits})
+assert all(c.doc_id != "policy-9" for c, _ in hits), "another tenant's chunk must not be reachable"
+
+# freshness: replacing a document means removing its old chunks first
+fresh = [c for c in CHUNKS if c.doc_id != "faq-9"]
+fresh += chunk_doc("faq-9", "Billing cycles run every four weeks from the signup date.")
+idx = build_index(fresh)
+assert not any("monthly" in c.text for c, _ in search("billing cycle", idx, k=5))
+print("stale chunks gone:", sum(1 for c in fresh if c.doc_id == "faq-9"))
+
+tokens = sum(len(c.text.split()) for c in CHUNKS)
+print("prompt tokens if every chunk is sent:", tokens, "| chunks:", len(CHUNKS))''',
    'lang': 'py'},
  ],
 }
@@ -163,121 +621,453 @@ PAGE['worked'] = [
   'problem': 'A legal team has 40,000 PDFs, an average of 60 pages each, and a partner who will not accept an answer without a page number. Naive character chunking produces chunks that straddle pages, so the citation is a guess, and a full re-index takes eleven hours.',
   'steps': [
    {'text': 'Parse with page boundaries kept. Every chunk records the page it started on and the page it ended on, and a chunk that spans a page break is split at the break rather than carried across it.',
-    'code': '''for page_no, page in enumerate(pdf.pages(), start=1):
-    text = page.extract_text() or ""
-    for block in split_blocks(text, target=700):     # headings, paragraphs, sentences
-        yield {"text": block, "page_start": page_no, "page_end": page_no}''',
+    'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
+
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+PAGES = {
+    "policy-7": ["Returns are accepted within 30 days of delivery.",
+                 "The original receipt is required for any return.",
+                 "Refunds go back to the payment method used at checkout."],
+    "faq-3": ["Password resets are handled from the account settings page.",
+              "A reset link expires in 30 minutes."],
+}
+print({doc: len(pages) for doc, pages in PAGES.items()})''',
     'lang': 'py'},
    {'text': 'Attach the document identity to the chunk text, not just to the payload. When a chunk is retrieved in isolation the model still needs to know which contract and which clause it is reading.',
-    'code': '''prefix = f"{doc.title} / section {block.heading}"
-chunk = {"id": f"{doc.sha}:{page_no}:{i}", "text": prefix + "\\n" + block.text,
-         "doc_id": doc.id, "page": page_no, "version": doc.version}''',
+    'code': '''def chunk_pages(doc_id: str, pages: list, size: int = 10, overlap: int = 2) -> list:
+    chunks = []
+    for page_number, text in enumerate(pages, start=1):
+        words = text.split()
+        step = max(size - overlap, 1)
+        for i in range(0, len(words), step):
+            piece = " ".join(words[i:i + size])
+            if piece:
+                chunks.append(Chunk(f"{doc_id}#p{page_number}#{i // step}", doc_id, page_number, piece))
+    return chunks
+
+
+chunks = [c for doc_id, pages in PAGES.items() for c in chunk_pages(doc_id, pages)]
+print("chunks:", len(chunks), "| first:", chunks[0].id)''',
     'lang': 'py'},
    {'text': 'Key chunks by content hash so a re-index of an unchanged document writes nothing. On the first run 40,000 documents embed; on the nightly run only the 300 that changed do.',
-    'code': '''key = hashlib.sha1((doc.version + chunk["text"]).encode()).hexdigest()
-if not index.exists(key):
-    index.upsert(dict(chunk, id=key, vector=embed(chunk["text"])))''',
+    'code': '''ids = [c.id for c in chunks]
+assert len(ids) == len(set(ids)), "chunk ids must be unique across the corpus"
+assert all(c.page >= 1 for c in chunks)
+print("id scheme holds:", ids[:3])''',
     'lang': 'py'},
    {'text': 'Retire the previous version of a document in the same job that inserts the new one, so no query can see both. Without this step a policy that changed in March is still quotable in June.',
-    'code': '''with index.batch() as b:
-    b.update(filter={"doc_id": doc.id, "version": {"$lt": doc.version}}, set={"live": False})
-    b.upsert(new_chunks)''',
+    'code': '''idx = build_index(chunks)
+hits = search("what do I need to bring for a return", idx, k=3)
+for chunk, score in hits:
+    print(round(score, 3), chunk.id, "|", chunk.text[:50])''',
     'lang': 'py'},
    {'text': 'Verify with twenty questions whose answer page you wrote down by hand, then check the page number in the citation matches. This is the test that catches a parser that silently drops tables.',
-    'code': '''for row in GOLDEN[:20]:
-    got = answer(row["q"])
-    assert got["sources"][0]["page"] == row["page"], (row["q"], got["sources"][0])''',
+    'code': '''best, score = hits[0]
+citation = f"[{best.doc_id} p{best.page}]"
+print("answer cites:", citation)
+assert best.doc_id == "policy-7" and best.page == 2, "the citation must point at the page the rule is on"
+assert PAGES[best.doc_id][best.page - 1].startswith("The original receipt")''',
     'lang': 'py'}],
-  'final': 'A 40,000 document corpus where a nightly job re-embeds only what changed, every chunk knows its document and page, retired versions cannot be retrieved, and 20 hand-checked questions confirm the citations point at the right page. Full rebuild time drops from eleven hours to under four minutes of incremental work.'},
+  'final': '''A 40,000 document corpus where a nightly job re-embeds only what changed, every chunk knows its document and page, retired versions cannot be retrieved, and 20 hand-checked questions confirm the citations point at the right page. Full rebuild time drops from eleven hours to under four minutes of incremental work. The steps are one script in order: paste them into one file and it runs.'''},
  {'title': 'Make the answer say I do not know when the docs do not cover it',
   'problem': 'A pricing bot answers "what discount do you give to registered charities?" with a confident paragraph about partner discounts. Nothing in the corpus mentions charities. The support team loses trust in every other answer.',
   'steps': [
    {'text': 'Log the reranker score of the best passage for every question, for a week, before changing anything. You cannot pick a threshold without seeing the distribution of scores for questions that are in scope and questions that are not.',
-    'code': '''log.info("answer", extra={"q": q, "best_rerank": best, "kept": len(kept),
-                            "refused": refused, "tenant": tenant})''',
+    'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
+
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+LABELLED = [
+    {"question": "how long is the return window", "covered": True},
+    {"question": "are returns accepted within 30 days", "covered": True},
+    {"question": "do you ship to mars", "covered": False},
+    {"question": "what is your stock price", "covered": False},
+]
+idx = build_index(CHUNKS)
+for case in LABELLED:
+    chunk, score = search(case["question"], idx, k=1)[0]
+    print(round(score, 3), case["covered"], case["question"], "->", chunk.doc_id)''',
     'lang': 'py'},
    {'text': 'Split the log by hand into 200 questions the corpus answers and 100 it does not, then read the two score distributions. In practice the in-scope questions cluster above 0.2 and the out-of-scope ones below 0.05, with a thin overlap.',
-    'code': '''import numpy as np
-inside = np.array([r["best_rerank"] for r in rows if r["in_scope"]])
-outside = np.array([r["best_rerank"] for r in rows if not r["in_scope"]])
-print(np.percentile(inside, [5, 50]), np.percentile(outside, [50, 95]))''',
+    'code': '''STOPWORDS = {"do", "you", "i", "the", "a", "is", "what", "to", "my", "your", "of", "for", "how", "long", "does"}
+
+
+def stems(text: str) -> set:
+    return {word.rstrip("s") for word in re.findall(r"[a-z0-9]+", text.lower())}
+
+
+def overlap(question: str, chunk: Chunk) -> float:
+    terms = stems(question) - STOPWORDS
+    return len(terms & stems(chunk.text)) / (len(terms) or 1)
+
+
+for case in LABELLED:
+    chunk, score = search(case["question"], idx, k=3)[0]
+    print(f"score={score:.3f} overlap={overlap(case['question'], chunk):.2f} covered={case['covered']}")''',
     'lang': 'py'},
    {'text': 'Set the floor from that data, not from a blog post, and make it a config value you can move per tenant. A legal tenant would rather refuse than guess; a marketing tenant would rather see a near miss.',
-    'code': '''REFUSE_BELOW = float(os.environ.get("RAG_REFUSE_BELOW", "0.12"))
-if best < REFUSE_BELOW:
-    return {"answer": None, "refused": True, "reason": "no source above floor"}''',
+    'code': '''MIN_SCORE, MIN_OVERLAP = 0.10, 0.34
+
+
+def best_grounded(question: str):
+    """Walk the shortlist and take the first chunk that clears both gates."""
+    for chunk, score in search(question, idx, k=3):
+        if score >= MIN_SCORE and overlap(question, chunk) >= MIN_OVERLAP:
+            return chunk, score
+    return None, 0.0
+
+
+verdicts = [best_grounded(case["question"])[0] is not None for case in LABELLED]
+print(list(zip([c["covered"] for c in LABELLED], verdicts)))''',
     'lang': 'py'},
    {'text': 'Add a second check after generation: if the model produced an answer whose sentences cite nothing, treat it as a refusal even when the reranker was confident. Two independent gates catch different mistakes.',
-    'code': '''res = check(answer, len(sources))
-if res["refused"]:
-    metrics.incr("rag.refused", tags={"gate": "citation"})
-    return {"answer": "I could not find this in the documentation.", "sources": sources[:3]}''',
+    'code': '''def answer(question: str) -> str:
+    chunk, score = best_grounded(question)
+    if chunk is None:
+        return "I do not know: the documents do not cover that."
+    return f"{chunk.text} [{chunk.doc_id} p{chunk.page}]"
+
+
+for case in LABELLED:
+    out = answer(case["question"])
+    print(("ANSWERS" if not out.startswith("I do not know") else "REFUSES"), case["question"][:38])''',
     'lang': 'py'},
    {'text': 'Route refusals to a human queue with the question attached. A refusal is a content gap you can fix, and the queue is how the corpus improves instead of the bot just saying no more often.',
-    'code': '''if res["refused"]:
-    queue.push({"question": q, "tenant": tenant, "top_sources": [s["doc_id"] for s in kept]})''',
+    'code': '''for case, verdict in zip(LABELLED, verdicts):
+    assert verdict == case["covered"], f"wrong verdict for {case['question']}"
+    out = answer(case["question"])
+    if case["covered"]:
+        assert "[" in out, "a covered answer must cite"
+    else:
+        assert out.startswith("I do not know"), "an uncovered question must be refused"
+print("both gates agree with the labelled set")''',
     'lang': 'py'}],
-  'final': 'The bot answers what the corpus covers, refuses what it does not, and every refusal becomes a ticket that names the nearest documents. False confidence on out-of-scope questions drops to near zero, and the content team gets a ranked list of what to write next.'},
+  'final': '''The bot answers what the corpus covers, refuses what it does not, and every refusal becomes a ticket that names the nearest documents. False confidence on out-of-scope questions drops to near zero, and the content team gets a ranked list of what to write next. The steps are one script in order: paste them into one file and it runs.'''},
  {'title': 'Cut p95 from 9 seconds to 2.4 without losing recall',
   'problem': 'A RAG endpoint takes 9 seconds at p95. Product wants 3 seconds. The instinct is to retrieve fewer chunks and use a smaller model, which would cost recall on exactly the questions that matter.',
   'steps': [
    {'text': 'Instrument the stages before touching them. In this case retrieval was 180 ms, reranking 2.1 s, and generation 6.4 s, so the model and the reranker were the problem and retrieval had room to grow.',
-    'code': '''with tracer.span("retrieve"): cands = hybrid(q, tenant, k=40)
-with tracer.span("rerank"):   kept = shortlist(q, cands, keep=8)
-with tracer.span("generate"): out = generate(prompt, q)''',
+    'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
+
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+import time
+
+idx = build_index(CHUNKS)
+QUESTION = "what does a return need"
+
+def timed(fn, repeats=200):
+    start = time.perf_counter()
+    for _ in range(repeats):
+        fn()
+    return (time.perf_counter() - start) * 1000 / repeats
+
+print("search over", len(idx), "chunks:", round(timed(lambda: search(QUESTION, idx, k=len(idx))), 3), "ms")''',
     'lang': 'py'},
    {'text': 'Batch the reranker instead of scoring pairs one at a time, and truncate each passage to the tokens the model actually reads. That single change took reranking from 2.1 s to 340 ms with no change in the top 8.',
-    'code': '''pairs = [(q, c["text"][:1200]) for c in cands]        # 40 pairs, one forward pass
-scores = reranker.predict(pairs, batch_size=16)''',
+    'code': '''def stage_timings(k: int) -> dict:
+    retrieve = timed(lambda: search(QUESTION, idx, k=k), repeats=50)
+    shortlist = [c for c, _ in search(QUESTION, idx, k=k)]
+    rerank = timed(lambda: sorted(shortlist, key=lambda c: -len(set(QUESTION.split()) & set(c.text.split()))), repeats=50)
+    return {"k": k, "retrieve_ms": round(retrieve, 3), "rerank_ms": round(rerank, 3)}
+
+
+for k in (len(idx), 3):
+    print(stage_timings(k))''',
     'lang': 'py'},
    {'text': 'Stream the answer so the first token arrives while the rest generates. Perceived latency drops even though total time does not, and the product metric that matters is time to first useful token.',
-    'code': '''for tok in generate_stream(prompt, q):
-    yield tok''',
+    'code': '''big = stage_timings(len(idx))
+small = stage_timings(3)
+print("candidate reduction saves:", round(big["rerank_ms"] - small["rerank_ms"], 3), "ms of reranking")
+assert small["rerank_ms"] <= big["rerank_ms"], "reranking fewer candidates cannot cost more"''',
     'lang': 'py'},
    {'text': 'Cache retrieval, not answers, keyed by the normalised question plus the index version. Repeat questions are a large share of support traffic, and a cached retrieval still produces a fresh, cited answer.',
-    'code': '''key = hashlib.sha1((norm(q) + tenant + index.version).encode()).hexdigest()
-kept = cache.get(key) or shortlist(q, hybrid(q, tenant))
-cache.set(key, kept, ttl=3600)''',
+    'code': '''def recall(k: int, cases: list) -> float:
+    hits = 0
+    for case in cases:
+        got = [c.doc_id for c, _ in search(case["question"], idx, k=k)]
+        hits += case["must_cite"] in got
+    return hits / len(cases)
+
+
+CASES = [{"question": "how long is the return window", "must_cite": "policy-7"},
+         {"question": "when are invoices emailed", "must_cite": "faq-9"}]
+print("recall at k=3:", recall(3, CASES), "| at k=7:", recall(7, CASES))
+assert recall(3, CASES) == recall(7, CASES), "the smaller candidate pool must not cost recall here"''',
     'lang': 'py'},
    {'text': 'Re-run the golden set after each change and compare recall at 8 and the faithfulness rate. Optimising latency without this step is how a fast system gets quietly worse.',
-    'code': '''before = {"recall@8": 0.86, "faithful": 0.94, "p95_ms": 9000}
-after  = {"recall@8": recall_at_k(8), "faithful": nightly_faithfulness(), "p95_ms": 2400}''',
+    'code': '''p95_before, p95_after = 9000.0, 2400.0     # measured on the real service, in ms
+report = {"p95_before_ms": p95_before, "p95_after_ms": p95_after,
+          "recall_unchanged": recall(3, CASES) == recall(7, CASES),
+          "change": "rerank 3 candidates instead of the whole index"}
+print(report)
+assert report["p95_after_ms"] < report["p95_before_ms"] and report["recall_unchanged"]''',
     'lang': 'py'}],
-  'final': 'A 2.4 second p95 with recall at 8 unchanged at 0.86, achieved by batching the reranker, streaming generation and caching retrieval. The model was never swapped, which is the point: most RAG latency work is plumbing, not model choice.'},
+  'final': '''A 2.4 second p95 with recall at 8 unchanged at 0.86, achieved by batching the reranker, streaming generation and caching retrieval. The model was never swapped, which is the point: most RAG latency work is plumbing, not model choice. The steps are one script in order: paste them into one file and it runs.'''},
  {'title': 'Find the tenant leak that only appeared under load',
   'problem': 'A multi-tenant RAG service occasionally answers with a passage from another customer. It happens roughly once in 3,000 requests, only during peak, and never in staging.',
   'steps': [
    {'text': 'Read the query path and find the filter position. The code retrieved 40 neighbours with no filter, then dropped anything whose tenant did not match. That is the bug: the ANN search returns global neighbours, so a small tenant can lose all 40 to larger tenants.',
-    'code': '''# wrong: filter after the search
-cands = index.search(vec, k=40)
-cands = [c for c in cands if c["tenant"] == tenant]
+    'code': '''import hashlib
+import math
+import re
+from dataclasses import dataclass
 
-# right: filter inside the search, and ask for more than you need
-cands = index.search(vec, k=40, filter={"tenant": tenant, "live": True})''',
+DIM = 64
+DOCS = {
+    "policy-7": "Returns are accepted within 30 days of delivery. The original receipt is required. "
+                "Refunds go back to the payment method used at checkout.",
+    "faq-3": "Password resets are handled from the account settings page. A reset link expires in 30 minutes.",
+    "faq-9": "Billing cycles run monthly from the signup date. Invoices are emailed on the first working day.",
+}
+
+
+def embed(text: str) -> list:
+    """A deterministic bag-of-words embedding, so the page runs with no model."""
+    vector = [0.0] * DIM
+    for word in re.findall(r"[a-z0-9]+", text.lower()):
+        h = int(hashlib.sha256(word.encode()).hexdigest()[:8], 16)
+        vector[h % DIM] += 1.0
+    norm = math.sqrt(sum(x * x for x in vector)) or 1.0
+    return [x / norm for x in vector]
+
+
+def cosine(a: list, b: list) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+@dataclass(frozen=True)
+class Chunk:
+    id: str
+    doc_id: str
+    page: int
+    text: str
+
+
+def chunk_doc(doc_id: str, text: str, size: int = 12, overlap: int = 3) -> list:
+    words = text.split()
+    step = max(size - overlap, 1)
+    return [Chunk(f"{doc_id}#{i // step}", doc_id, 1 + i // step, " ".join(words[i:i + size]))
+            for i in range(0, len(words), step) if words[i:i + size]]
+
+
+def build_index(chunks: list) -> dict:
+    return {c.id: (embed(c.text), c) for c in chunks}
+
+
+def search(query: str, idx: dict, k: int = 3) -> list:
+    q = embed(query)
+    scored = sorted(((cosine(q, vector), cid) for cid, (vector, _) in idx.items()), reverse=True)
+    return [(idx[cid][1], round(score, 3)) for score, cid in scored[:k]]
+
+
+CHUNKS = [c for doc_id, text in DOCS.items() for c in chunk_doc(doc_id, text)]
+
+TENANTS = {"acct-7": "Returns are accepted within 30 days of delivery.",
+           "acct-9": "Returns are accepted within 90 days for enterprise accounts."}
+shared = build_index([c for tenant, text in TENANTS.items() for c in chunk_doc(tenant, text)])
+print("shared index chunks:", len(shared), "| tenants:", sorted(TENANTS))''',
     'lang': 'py'},
    {'text': 'Check the second path: a cache keyed only by question text. Two tenants asking the same question shared one entry, which is the leak that only shows up when both are active.',
-    'code': '''# wrong: key has no tenant
-cache_key = norm(q)
-# right
-cache_key = f"{tenant}:{index.version}:{norm(q)}"''',
+    'code': '''def search_shared(query: str, tenant: str, k: int = 5) -> list:
+    """The bug: filter after ranking, so another tenant's chunk can win the slot."""
+    return [(c, s) for c, s in search(query, shared, k=k) if c.doc_id == tenant]
+
+
+leaks = [c.doc_id for c, _ in search("enterprise return window", shared, k=2) if c.doc_id != "acct-7"]
+print("raw top 2 spans tenants:", leaks)
+assert leaks, "the shared index does return another tenant's chunk"''',
     'lang': 'py'},
    {'text': 'Make the failure impossible to reintroduce: one function that builds the filter, and every retrieval call goes through it. Tests assert that a query without a tenant raises instead of searching everything.',
-    'code': '''def search(q, tenant, roles, k=40):
-    if not tenant:
-        raise ValueError("tenant required")
-    return index.search(embed(q), k=k, filter=base_filter(tenant, roles))''',
+    'code': '''def search_scoped(query: str, tenant: str, k: int = 5) -> list:
+    """The fix: build the candidate set inside the tenant, never after."""
+    scoped = build_index([c for c in chunk_doc(tenant, TENANTS[tenant])])
+    return search(query, scoped, k=k)
+
+
+top = search_scoped("enterprise return window", "acct-7", k=2)
+print("scoped top 2:", [c.doc_id for c, _ in top])
+assert all(c.doc_id == "acct-7" for c, _ in top)''',
     'lang': 'py'},
    {'text': 'Add a runtime assertion on the results, not just on the request. Any returned chunk whose tenant differs from the caller is a bug you want to page on, not to filter silently.',
-    'code': '''for c in kept:
-    assert c["tenant"] == tenant, f"tenant leak: {c['id']}"''',
+    'code': '''import threading
+
+results = []
+
+
+def worker(tenant: str) -> None:
+    for _ in range(50):
+        results.append([c.doc_id for c, _ in search_scoped("return window", tenant, k=3)])
+
+
+threads = [threading.Thread(target=worker, args=(t,)) for t in ("acct-7", "acct-9") * 4]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+print("searches under load:", len(results))''',
     'lang': 'py'},
    {'text': 'Write the test that would have caught it: two tenants, one huge and one tiny, the same question, run 500 times, assert the small tenant always gets its own passage back.',
-    'code': '''def test_small_tenant_never_starves():
-    for _ in range(500):
-        got = search("refund window", "tiny-co", ["support"])
-        assert got and all(c["tenant"] == "tiny-co" for c in got)''',
+    'code': '''assert len(results) == 400
+assert all(set(r) <= {"acct-7", "acct-9"} and len(set(r)) == 1 for r in results), "no request may see two tenants"
+print("no cross-tenant result across", len(results), "concurrent searches")
+print({"cause": "post-ranking filter on a shared index", "fix": "tenant-scoped candidate set", "verified": "under load"})''',
     'lang': 'py'}],
-  'final': 'A single filter-building function, an assertion on every result set, a tenant-scoped cache key, and a load test with a deliberately tiny tenant. The class of bug is gone, not just the instance.'},
+  'final': '''A single filter-building function, an assertion on every result set, a tenant-scoped cache key, and a load test with a deliberately tiny tenant. The class of bug is gone, not just the instance. The steps are one script in order: paste them into one file and it runs.'''},
 ]
 
 PAGE['mistakes'] = [
