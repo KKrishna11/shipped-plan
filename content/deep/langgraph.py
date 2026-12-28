@@ -22,6 +22,19 @@ PAGE = {
    'code': '''from typing import TypedDict
 from langgraph.graph import StateGraph, START, END
 
+DOCS = {"refunds": "Refunds go back to the original payment method within five working days."}
+
+def search(question: str, k: int = 2) -> list[str]:
+    """Stand-in for a retriever. A real one would be a vector or keyword search."""
+    words = set(question.lower().split())
+    return [text for key, text in DOCS.items() if key in words][:k]
+
+def generate(question: str, context: list[str]) -> str:
+    """Stand-in for a model call. A real one would send both to the model."""
+    if not context:
+        return "I do not have a policy that covers that."
+    return context[0]
+
 class State(TypedDict):
     question: str
     context: list[str]
@@ -41,98 +54,396 @@ g.add_edge("retrieve", "draft")
 g.add_edge("draft", END)
 app = g.compile()
 
-result = app.invoke({"question": "how do refunds work?", "context": [], "answer": ""})''',
+result = app.invoke({"question": "how do refunds work?", "context": [], "answer": ""})
+print(result["answer"])''',
    'lang': 'python'},
   {'name': 'State and reducers',
    'body': 'The state is a typed dictionary, and the default behaviour of an update is to replace the key. That default is right for a field like answer and wrong for a field like messages, which is where most first graphs break: the node returns the new message, the field is replaced rather than appended, and the model loses the conversation. The fix is a reducer, declared with Annotated, which tells the graph how to combine the current value with the update. For message lists that is concatenation; for counters it is addition; for sets it can be union. Reducers are also the mechanism that makes parallel branches safe, because two nodes writing to the same key in the same step need a rule for how the writes combine. Two rules follow from that. Keep the state small and typed: identifiers and decisions rather than documents and embeddings, because every checkpoint serialises the whole state. And be explicit about which fields accumulate and which are replaced, because a reducer on the wrong field turns a single answer into a growing list nobody reads.',
    'code': '''import operator
 from typing import Annotated, TypedDict
-from langchain_core.messages import AnyMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langgraph.graph import StateGraph, START, END
 
+class EchoModel:
+    """Stand-in for a chat model. The real one would be a ChatOpenAI instance."""
+    def invoke(self, messages: list[AnyMessage]) -> AIMessage:
+        return AIMessage(content=f"turn {len(messages)}")
+
+from typing import TypedDict
+from typing import TypedDict
+from typing import TypedDict
+from typing import TypedDict
+from typing import TypedDict
+from typing import TypedDict
 class State(TypedDict):
     messages: Annotated[list[AnyMessage], operator.add]   # append, never replace
-    attempts: Annotated[int, operator.add]                # count across retries
+    attempts: Annotated[int, operator.add]                # add 1 per call
     answer: str                                           # replaced each time
 
 def agent(state: State) -> dict:
-    reply = llm.invoke(state["messages"])
-    return {"messages": [reply], "attempts": 1}           # the reducer adds 1''',
+    reply = EchoModel().invoke(state["messages"])
+    return {"messages": [reply], "attempts": 1, "answer": reply.content}
+
+g = StateGraph(State)
+g.add_node("agent", agent)
+g.add_edge(START, "agent")
+g.add_edge("agent", END)
+app = g.compile()
+
+out = app.invoke({"messages": [HumanMessage("hi")], "attempts": 0, "answer": ""})
+print(len(out["messages"]), out["attempts"], out["answer"])''',
    'lang': 'python'},
   {'name': 'Conditional edges and routing',
    'body': 'A conditional edge runs a function over the state and returns the name of the next node, which is how a graph branches and how it loops. The function should be small, total and readable: it inspects one or two fields and returns one of a fixed set of node names. The routing decision is the place where most agents go wrong, because the default is to continue. A router that returns the agent node whenever a tool was called will loop until the recursion limit whenever the model keeps calling a tool that keeps failing, and the failure is expensive rather than obvious. Two defences belong in every graph with a loop: a counter in the state that the router checks, and a recursion limit on the compiled graph as a backstop. The counter is the one you can reason about, because it is domain specific: three retrieval attempts, two model retries, one repair of malformed JSON. The recursion limit is the one that stops the runaway, and it should be low enough that hitting it is a bug rather than a normal Tuesday.',
-   'code': '''MAX_STEPS = 8
+   'code': '''import operator
+from typing import Annotated, TypedDict
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langgraph.graph import StateGraph, START, END
 
-def route(state: State) -> str:
-    if state.get("answer") and not state.get("needs_review"):
-        return "send"
-    if state["steps"] >= MAX_STEPS:
-        return "give_up"                      # explicit, and it has a node
-    last = state["messages"][-1]
-    return "tools" if getattr(last, "tool_calls", None) else "agent"
+MAX_STEPS = 6
 
-g.add_conditional_edges("agent", route, {"tools": "tools", "agent": "agent",
-                                         "send": "send", "give_up": "give_up"})
-app = g.compile()   # and a hard stop as a backstop
-result = app.invoke(state, config={"recursion_limit": 25})''',
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], operator.add]
+    steps: Annotated[int, operator.add]
+    answer: str
+    needs_review: bool
+
+class ScriptedModel:
+    """Two behaviours, so the same graph can be shown ending both ways."""
+    def __init__(self, gets_answer: bool) -> None:
+        self.gets_answer = gets_answer
+        self.turn = 0
+
+    def invoke(self, messages: list[AnyMessage]) -> AIMessage:
+        self.turn += 1
+        if self.gets_answer and self.turn > 1:
+            return AIMessage(content="Refunds take five working days.")
+        return AIMessage(content="", tool_calls=[                      # keeps asking a tool
+            {"name": "lookup_order", "args": {"order_id": "A-1001"}, "id": f"call_{self.turn}"}])
+
+def make_graph(model: ScriptedModel):
+    def agent(state: State) -> dict:
+        reply = model.invoke(state["messages"])
+        return {"messages": [reply], "steps": 1,
+                "answer": reply.content if not reply.tool_calls else ""}
+
+    def tools(state: State) -> dict:
+        return {"messages": [AIMessage("ERROR not_found: do not retry")], "steps": 1}
+
+    def send(state: State) -> dict:
+        return {"answer": state["messages"][-1].content}
+
+    def give_up(state: State) -> dict:
+        return {"answer": "I could not finish that. A person will follow up.",
+                "needs_review": True}
+
+    def route(state: State) -> str:
+        if state.get("answer") and not state.get("needs_review"):
+            return "send"
+        if state["steps"] >= MAX_STEPS:
+            return "give_up"                 # explicit, and it has a node of its own
+        last = state["messages"][-1]
+        return "tools" if getattr(last, "tool_calls", None) else "agent"
+
+    g = StateGraph(State)
+    for name, fn in [("agent", agent), ("tools", tools), ("send", send), ("give_up", give_up)]:
+        g.add_node(name, fn)
+    g.add_edge(START, "agent")
+    g.add_conditional_edges("agent", route,
+                            {"tools": "tools", "agent": "agent",
+                             "send": "send", "give_up": "give_up"})
+    g.add_edge("tools", "agent")
+    g.add_edge("send", END)
+    g.add_edge("give_up", END)
+    return g.compile()
+
+start = {"messages": [HumanMessage("where is my order?")], "steps": 0,
+         "answer": "", "needs_review": False}
+ok = make_graph(ScriptedModel(gets_answer=True)).invoke(start, {"recursion_limit": 25})
+stuck = make_graph(ScriptedModel(gets_answer=False)).invoke(start, {"recursion_limit": 25})
+print(ok["steps"], ok["answer"])            # 3 Refunds take five working days.
+print(stuck["steps"], stuck["needs_review"])  # 7 True''',
    'lang': 'python'},
   {'name': 'Checkpointing and persistence',
    'body': 'A checkpointer saves the state after every superstep, keyed by a thread id, which turns a run into something you can inspect, resume and replay. Three things become possible and each one is worth the setup on its own. Resume: a run that died on a deploy or a timeout can continue from the last completed step rather than from the beginning. Time travel: you can load the state at any earlier step, change one value and run forward, which is how you debug a bad decision without reproducing it. And a human gate: an interrupt can pause a run and store it, because there is somewhere to store it. The thread id is the identity of a conversation or a job, and it has to be stable across requests, which means it comes from your application rather than from the graph. The cost is serialisation: every checkpoint writes the whole state, so state that contains a large document or an embedding turns every step into a database write. Keep the state to identifiers and decisions, keep the documents in your own store, and set a retention policy on checkpoints, because a thread that lives for a year is a table that grows forever.',
-   'code': '''from langgraph.checkpoint.postgres import PostgresSaver
+   'code': '''from typing import TypedDict
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import StateGraph, START, END
 
-with PostgresSaver.from_conn_string(DB_URL) as cp:
-    cp.setup()
+class State(TypedDict):
+    question: str
+    answer: str
+
+def answer(state: State) -> dict:
+    return {"answer": f"policy answer for: {state['question']}"}
+
+g = StateGraph(State)
+g.add_node("answer", answer)
+g.add_edge(START, "answer")
+g.add_edge("answer", END)
+
+# SqliteSaver here so the sample runs with no server. Production: PostgresSaver.
+with SqliteSaver.from_conn_string(":memory:") as cp:
     app = g.compile(checkpointer=cp)
-    cfg = {"configurable": {"thread_id": f"ticket-{ticket_id}"}}
+    cfg = {"configurable": {"thread_id": "ticket-42"}}     # the id your app owns
 
-    app.invoke({"question": q, "context": [], "answer": ""}, cfg)      # first run
-    state = app.get_state(cfg)                                          # inspect
-    app.invoke(None, cfg)                                               # resume from the last step
-    history = list(app.get_state_history(cfg))[:5]                      # time travel''',
+    app.invoke({"question": "how do refunds work?", "answer": ""}, cfg)
+    snap = app.get_state(cfg)                    # what is in state right now
+    print(snap.values["answer"], snap.next)      # () means the run finished
+
+    for past in list(app.get_state_history(cfg))[:3]:
+        print(past.metadata["step"], past.next)  # one row per superstep
+
+    # rewind: run forward again from an earlier checkpoint
+    oldest = list(app.get_state_history(cfg))[-1]
+    app.invoke(None, {"configurable": {"thread_id": "ticket-42",
+                                       "checkpoint_id": oldest.config["configurable"]["checkpoint_id"]}})
+    print(app.get_state(cfg).values["answer"])''',
    'lang': 'python'},
   {'name': 'Human in the loop',
    'body': 'An interrupt pauses a run at a named point and hands the state to a person, who can approve, edit or reject before the graph continues. It only works with a checkpointer, because a paused run has to live somewhere, and it only works with a stable thread id, because the resume has to find the same run. The pattern that makes it useful is to place the interrupt before the irreversible step rather than inside it: pause before sending the email, before issuing the refund, before writing to the customer record. Then the resume carries the decision, and the node that performs the side effect stays a plain node that either runs or does not. Two details cause trouble in practice. An interrupt inside a node re-runs the node from the start on resume, so anything before the interrupt in that node must be safe to repeat. And the approval payload has to contain enough context for a person to decide in seconds, which means a summary and the specific action rather than the whole state.',
-   'code': '''from langgraph.types import interrupt, Command
+   'code': '''from typing import TypedDict
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt, Command
+
+class State(TypedDict):
+    customer_email: str
+    refund_amount: float
+    approved: bool
+    sent: bool
+
+SENT: list[str] = []
 
 def review(state: State) -> dict:
-    decision = interrupt({
+    decision = interrupt({                      # the graph stops here and saves itself
         "action": "send_refund_email",
         "to": state["customer_email"],
         "amount": state["refund_amount"],
-        "reason": state["refund_reason"],
     })
-    return {"approved": decision["approve"], "edited_body": decision.get("body")}
+    return {"approved": bool(decision["approve"])}
 
-# resume from outside the graph, with the human decision
-app.invoke(Command(resume={"approve": True, "body": "..."}), cfg)''',
+def execute(state: State) -> dict:
+    if not state["approved"]:
+        return {"sent": False}
+    SENT.append(state["customer_email"])
+    return {"sent": True}
+
+g = StateGraph(State)
+g.add_node("review", review)
+g.add_node("execute", execute)
+g.add_edge(START, "review")
+g.add_edge("review", "execute")
+g.add_edge("execute", END)
+
+with SqliteSaver.from_conn_string(":memory:") as cp:
+    app = g.compile(checkpointer=cp)
+    cfg = {"configurable": {"thread_id": "refund-77"}}
+    app.invoke({"customer_email": "a@example.com", "refund_amount": 40.0,
+                "approved": False, "sent": False}, cfg)
+
+    print(SENT, app.get_state(cfg).next)        # [] ('review',): paused, nothing sent
+    app.invoke(Command(resume={"approve": True}), cfg)   # the human answer
+    print(SENT, app.get_state(cfg).values["sent"])''',
    'lang': 'python'},
   {'name': 'Tool calling and the ReAct loop',
    'body': 'The standard agent shape is a loop: a model node that can call tools, a tool node that runs them, and a router that goes back to the model while there are tool calls and finishes when there are not. LangGraph ships a prebuilt tool node and the prebuilt ReAct agent, and using them is the right default because the edge cases are handled: parallel tool calls, errors returned to the model as observations, and the message shapes each provider expects. What you have to add is the parts the prebuilt version cannot know. A tool allow list per run, so a support agent cannot call a refund tool it was not granted. Argument validation before execution, because a model will produce a plausible argument for a tool that does not accept it, and a validation error returned as an observation is much better than an exception that kills the run. A timeout per tool, because a slow dependency should degrade the answer rather than hang the graph. And a cap on tool calls per run, because the loop has no natural end when a tool keeps failing in a way the model thinks it can fix. Treat the tool layer like any other external integration: validate, time out, log, and make the failure a message the model can read.',
-   'code': '''from langgraph.prebuilt import ToolNode, tools_condition
+   'code': '''import operator
+from typing import Annotated, TypedDict
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langchain_core.tools import tool
+from langgraph.graph import StateGraph, START, END
+from langgraph.prebuilt import ToolNode, tools_condition
 
-tools = [lookup_order, check_refund_policy]           # allow list, per agent
-llm_with_tools = llm.bind_tools(tools)
+@tool
+def lookup_order(order_id: str) -> str:
+    """Look up one order by its id."""
+    return f"order {order_id}: shipped, arriving in two days"
 
-g.add_node("agent", lambda s: {"messages": [llm_with_tools.invoke(s["messages"])]})
+@tool
+def check_refund_policy(days_since_delivery: int) -> str:
+    """Return the refund rule for an order age in days."""
+    return "refundable" if days_since_delivery <= 30 else "outside the 30 day window"
+
+class ScriptedModel:
+    """Stand-in for a model with tools bound: calls a tool once, then answers."""
+    def __init__(self) -> None:
+        self.turn = 0
+
+    def invoke(self, messages: list[AnyMessage]) -> AIMessage:
+        self.turn += 1
+        if self.turn == 1:
+            return AIMessage(content="", tool_calls=[
+                {"name": "lookup_order", "args": {"order_id": "A-1001"}, "id": "call_1"}])
+        return AIMessage(content=f"Answer from the tool: {messages[-1].content}")
+
+tools = [lookup_order, check_refund_policy]      # an allow list, per agent
+model = ScriptedModel()
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], operator.add]
+
+def agent(state: State) -> dict:
+    return {"messages": [model.invoke(state["messages"])]}
+
+g = StateGraph(State)
+g.add_node("agent", agent)
 g.add_node("tools", ToolNode(tools, handle_tool_errors=True))   # errors become observations
+g.add_edge(START, "agent")
 g.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: END})
-g.add_edge("tools", "agent")''',
+g.add_edge("tools", "agent")
+app = g.compile()
+
+out = app.invoke({"messages": [HumanMessage("where is order A-1001?")]}, {"recursion_limit": 10})
+print(len(out["messages"]), out["messages"][-1].content)''',
    'lang': 'python'},
   {'name': 'Multi-agent patterns',
    'body': 'There are three shapes worth knowing and they solve different problems. A supervisor is a router that decides which specialist runs next and hands control back to itself, which is good when the specialists are tools with a conversation rather than a fixed pipeline. A handoff is a direct edge from one agent to another, which is good when the sequence is known and the only decision is when to move on. A subgraph is a compiled graph used as a node, which is good when a branch of the workflow has its own state and its own loop and you want it to be testable on its own. The thing that decides whether any of them works is the state contract: what is shared, what is private to a subgraph, and who owns the conversation history. Sharing one message list across four agents is how you get a model that cannot tell which instructions are its own, and copying the whole state into every subgraph is how you get a context window that fills with irrelevant history. Give each specialist its own instructions and a scoped view of the state, keep the shared state to the artefacts they exchange, and make the supervisor the only place that decides routing.',
-   'code': '''def supervisor(state: State) -> dict:
-    choice = router_llm.invoke([
-        SystemMessage("Route to: billing, tech, or done. Reply with one word."),
-        *state["messages"][-6:],          # a window, not the whole history
-    ])
-    return {"next": choice.content.strip().lower()}
+   'code': '''import operator
+from typing import Annotated, TypedDict
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langgraph.graph import StateGraph, START, END
 
+class BillingState(TypedDict):
+    question: str
+    note: str
+
+billing_graph = StateGraph(BillingState)          # a branch with its own state
+billing_graph.add_node("look_up_invoice",
+                       lambda s: {"note": "invoice INV-9 was paid on the 3rd"})
+billing_graph.add_edge(START, "look_up_invoice")
+billing_graph.add_edge("look_up_invoice", END)
+billing = billing_graph.compile()
+
+class TechState(TypedDict):
+    question: str
+    note: str
+
+tech_graph = StateGraph(TechState)
+tech_graph.add_node("look_up_release",
+                    lambda s: {"note": "the export job needs the 2.4 release"})
+tech_graph.add_edge(START, "look_up_release")
+tech_graph.add_edge("look_up_release", END)
+tech = tech_graph.compile()
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], operator.add]
+    next: str
+    note: str
+    answer: str
+
+def supervisor(state: State) -> dict:
+    """Routes on artefacts and on one window of the conversation, not the whole history."""
+    if state.get("note"):
+        return {"next": "done"}
+    recent = " ".join(m.content for m in state["messages"][-6:]).lower()
+    return {"next": "billing" if "invoice" in recent else "tech"}
+
+g = StateGraph(State)
 g.add_node("supervisor", supervisor)
-g.add_node("billing", billing_subgraph)          # a compiled graph used as a node
-g.add_node("tech", tech_subgraph)
+g.add_node("billing", billing)                    # a compiled graph used as a node
+g.add_node("tech", tech)
+g.add_node("done", lambda s: {"answer": s["note"]})
+g.add_edge(START, "supervisor")
 g.add_conditional_edges("supervisor", lambda s: s["next"],
-                        {"billing": "billing", "tech": "tech", "done": END})
+                        {"billing": "billing", "tech": "tech", "done": "done"})
 g.add_edge("billing", "supervisor")
-g.add_edge("tech", "supervisor")''',
+g.add_edge("tech", "supervisor")
+g.add_edge("done", END)
+app = g.compile()
+
+out = app.invoke({"messages": [HumanMessage("was invoice INV-9 paid?")],
+                  "next": "", "note": "", "answer": ""}, {"recursion_limit": 25})
+print(out["answer"], out["next"])''',
+   'lang': 'python'},
+  {'name': 'Observability and tracing',
+   'body': 'A run is a sequence of node executions and model calls, and the only way to answer what happened is a record with one id that ties them together. The thread id identifies the conversation, the run id identifies one attempt, and each node execution is a span with its own duration, token counts and tool calls. Two levels are worth having. A trace for a single run, from a framework integration or OpenTelemetry, so that a bad ticket can be opened and the model input, the tool arguments and the node that produced the answer are all visible in order. And aggregate metrics per node, so a p99 that moved is visible before a customer reports it. The fields that earn their place are the ones you page on: steps per run, tokens and cost per run, recursion limit hits, interrupts that were never resumed, tool error rate and retries per tool. Record the model id and the prompt version on every trace, because a regression after a deploy is the most common incident and it is invisible without them. Redact before you store: state and prompts carry customer data, so the trace store is a second copy of the most sensitive text you handle and it needs the same access rules and the same retention as the first.',
+   'code': '''import operator
+import time
+from typing import Annotated, TypedDict
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langgraph.graph import StateGraph, START, END
+
+METRICS: list[dict] = []          # replace with your metrics client
+
+def traced(name: str):
+    """Wrap a node so every step emits one record: thread, duration, tokens."""
+    def wrap(fn):
+        def inner(state, config):
+            started = time.perf_counter()
+            update = fn(state)
+            usage = update.get("usage") or {}
+            METRICS.append({
+                "node": name,
+                "thread_id": config["configurable"]["thread_id"],
+                "ms": round((time.perf_counter() - started) * 1000, 1),
+                "in": usage.get("input_tokens", 0),
+                "out": usage.get("output_tokens", 0),
+            })
+            return update
+        return inner
+    return wrap
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], operator.add]
+    usage: dict
+
+def call_model(state: State) -> dict:
+    reply = AIMessage(content="the answer", usage_metadata={
+        "input_tokens": 812, "output_tokens": 64, "total_tokens": 876})
+    return {"messages": [reply], "usage": reply.usage_metadata}
+
+g = StateGraph(State)
+g.add_node("model", traced("model")(call_model))
+g.add_edge(START, "model")
+g.add_edge("model", END)
+app = g.compile()
+
+cfg = {"configurable": {"thread_id": "ticket-42"}, "run_name": "support-agent"}
+app.invoke({"messages": [HumanMessage("how do refunds work?")], "usage": {}}, cfg)
+
+for step in app.stream({"messages": [HumanMessage("and the timing?")], "usage": {}},
+                       cfg, stream_mode="updates"):
+    print("step:", list(step))                       # one key per node that ran
+print(METRICS[-1])
+# tracing: export LANGSMITH_TRACING=true, LANGSMITH_API_KEY=<key>, LANGSMITH_PROJECT=support-agent
+# and each invoke becomes one trace with a span per node, keyed by thread_id.''',
+   'lang': 'python'},
+  {'name': 'State growth and token cost',
+   'body': 'Every superstep serialises the whole state, so state size is write amplification, and the message list is the part that grows without bound. Ten turns of a conversation are not ten times the first turn: each model call re-sends the history, so prompt tokens grow with the square of the turn count while the answers stay the same size. Two bills follow from that. The checkpoint table grows by the size of the state times the number of steps, and the prompt cost grows per call. The fixes are cheap and boring. Keep documents and tool output out of the state and keep ids, fetching the body in the node that needs it. Trim or summarise the history in a node of its own, so the rule is visible in the graph rather than hidden in a prompt. Take token counts from the usage the provider returns instead of counting characters, and put the count in state so the router can act on it. Set a retention policy on checkpoints per thread, because a thread that lives for a year is a table that grows forever. Measure bytes per checkpoint and tokens per run as first-class metrics, and treat a jump in either as a bug in the graph rather than a fact of life.',
+   'code': '''import operator
+from typing import Annotated, TypedDict
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage
+from langgraph.graph import StateGraph, START, END
+from langgraph.graph.message import add_messages
+
+KEEP = 4          # messages kept in state; the rest are deleted by id
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], add_messages]
+    tokens: Annotated[int, operator.add]
+
+def call_model(state: State) -> dict:
+    reply = AIMessage(content="noted", usage_metadata={
+        "input_tokens": 900, "output_tokens": 20, "total_tokens": 920})
+    return {"messages": [reply], "tokens": reply.usage_metadata["total_tokens"]}
+
+def prune(state: State) -> dict:
+    """Delete everything except the last KEEP messages, by id."""
+    old = state["messages"][:-KEEP]
+    return {"messages": [RemoveMessage(id=m.id) for m in old]}
+
+g = StateGraph(State)
+g.add_node("model", call_model)
+g.add_node("prune", prune)
+g.add_edge(START, "model")
+g.add_edge("model", "prune")
+g.add_edge("prune", END)
+app = g.compile()
+
+state = {"messages": [HumanMessage(f"question {i}") for i in range(10)], "tokens": 0}
+out = app.invoke(state)
+print(len(out["messages"]), out["tokens"])     # 4 kept, every call still counted''',
    'lang': 'python'},
   {'name': 'LangGraph versus LangChain agents',
    'body': 'LangChain gives you the pieces: model wrappers, tools, retrievers, prompt templates and a standard agent executor. LangGraph gives you the control flow as a graph you can see, checkpoint and interrupt. The decision rule is about how much control you need. If the workflow is one model with a few tools and a loop, the simpler executor is fine and the graph is ceremony. The moment you need a branch that depends on business state, a human approval before an irreversible action, a resume after a crash, a retry with a different model on a specific step, or a test that asserts a specific path through the workflow, the graph pays for itself. The two are not exclusive: a LangGraph node can contain a LangChain chain, and the prebuilt ReAct agent is a graph you can extend. What the graph does not give you is judgement about the workflow: a badly designed graph is a badly designed workflow with a diagram, and the diagram makes it easier to see, which is the point.',
@@ -147,7 +458,9 @@ g.add_edge("tech", "supervisor")''',
    'problem': 'A support agent calls a tool that looks up orders. In production one ticket produces 340 model calls in four minutes, the run dies with a recursion limit exception, and the customer sees nothing. The tool was returning an error the model kept trying to fix. Reproduce it, bound it, and make the failure useful.',
    'steps': [
     {'text': 'Reproduce with the real failure mode: a tool that returns an error for every call, and a model that keeps retrying.',
-     'code': '''state = {"messages": [HumanMessage("where is my order 9182")], "steps": 0}
+     'code': '''from langchain_core.messages import HumanMessage
+
+state = {"messages": [HumanMessage("where is my order 9182")], "steps": 0}
 try:
     app.invoke(state, config={"recursion_limit": 50})
 except GraphRecursionError:
@@ -164,7 +477,9 @@ def give_up(state):
             "needs_human": True}''',
      'lang': 'python'},
     {'text': 'Return tool errors as observations with a hint, so the model stops retrying the same call.',
-     'code': '''@tool
+     'code': '''from langchain_core.tools import tool
+
+@tool
 def lookup_order(order_id: str) -> str:
     """Look up an order. If this fails, do not retry: escalate."""
     try:
@@ -180,7 +495,7 @@ def lookup_order(order_id: str) -> str:
     {'text': 'Print the state after each step and see the field shrink to one message.',
      'code': '''for step in app.stream(state, stream_mode="values"):
     print(len(step["messages"]), step["messages"][-1].content[:40])
-# 1 ... 1 ... 1        <- replaced, not appended''',
+# 1, then 1, then 1: replaced, never appended''',
      'lang': 'python'},
     {'text': 'Add the reducer, and keep the state typed so the mistake cannot come back.',
      'code': '''class State(TypedDict):
@@ -392,7 +707,12 @@ COMPANY = [
   'context': 'A support platform with 40,000 tickets a day runs a LangGraph agent that classifies, retrieves policy, drafts a reply and, for refunds under a threshold, proposes an action for an agent to approve. State is checkpointed in Postgres, tools are an allow list per intent, and the graph runs behind a queue. Their incidents are all one of three: a loop that burns model calls, a gate that was skipped, or a side effect that ran twice.',
   'flow': [
    {'step': 'The state carries identifiers and decisions, not documents.',
-    'code': '''class State(TypedDict):
+    'code': '''import operator
+from typing import Annotated
+from typing import TypedDict
+from langchain_core.messages import AnyMessage
+
+class State(TypedDict):
     ticket_id: str
     messages: Annotated[list[AnyMessage], operator.add]
     steps: Annotated[int, operator.add]
@@ -442,7 +762,12 @@ app.invoke(state, config={"configurable": {"thread_id": f"ticket-{tid}"}, "recur
   'context': 'A research assistant used by analysts at a consulting firm: a supervisor routes to a search agent, a document agent and a summariser, each with its own tools, and the whole run is expected to take two to ten minutes. The output is a cited brief. Their incidents are all one of three: a run that costs far more than expected, a brief with citations that do not exist, and a supervisor that ping pongs between two agents until the limit.',
   'flow': [
    {'step': 'Each specialist is a subgraph with its own state, and the parent shares only the artefacts.',
-    'code': '''class SharedState(TypedDict):
+    'code': '''import operator
+from typing import Annotated
+from typing import TypedDict
+from langgraph.graph import StateGraph, START, END
+
+class SharedState(TypedDict):
     question: str
     findings: Annotated[list[dict], operator.add]   # {claim, source_id, quote}
     brief: str
@@ -466,13 +791,20 @@ g.add_node("search", search_graph.compile())''',
     return {"needs_rework": False}''',
      'lang': 'python'},
    {'step': 'Cost is bounded per run with a token budget in state that the supervisor checks.',
-    'code': '''class SharedState(TypedDict):
+    'code': '''import operator
+from typing import Annotated
+from typing import TypedDict
+
+class SharedState(TypedDict):
     tokens_used: Annotated[int, operator.add]
     budget: int
 
-def supervisor(state):
-    if state["tokens_used"] > state["budget"] * 0.9: return {"next": "partial_brief"}
-    ...''',
+def supervisor(state: SharedState) -> dict:
+    if state["tokens_used"] > state["budget"] * 0.9:
+        return {"next": "partial_brief"}      # stop and say what is missing
+    if len(state["findings"]) >= 12:
+        return {"next": "summarise"}
+    return {"next": "search"}''',
      'lang': 'python'},
   ],
   'failures': [
@@ -496,7 +828,12 @@ PROJECTS = [
   'stack': 'Python 3.12, langgraph, a fake LLM for tests, pytest',
   'steps': [
    {'text': 'Design the state first, with identifiers and decisions rather than documents.',
-    'code': '''class State(TypedDict):
+    'code': '''import operator
+from typing import Annotated
+from typing import TypedDict
+from langchain_core.messages import AnyMessage
+
+class State(TypedDict):
     question: str
     messages: Annotated[list[AnyMessage], operator.add]
     steps: Annotated[int, operator.add]
@@ -509,9 +846,20 @@ PROJECTS = [
     return "agent"''',
     'lang': 'python'},
    {'text': 'Test the invariants, not the prose in the answer.',
-    'code': '''def test_messages_accumulate(): ...
-def test_bad_input_escalates_within_six_steps(): ...
-def test_no_email_before_approval(): ...''',
+    'code': '''from langchain_core.messages import HumanMessage
+from agent_graph import app, cfg, mailer        # the module built in step 2
+
+def test_messages_accumulate():
+    out = app.invoke({"messages": [HumanMessage("hi")]}, cfg)
+    assert len(out["messages"]) == 2            # human plus reply
+
+def test_bad_input_escalates_within_six_steps():
+    out = app.invoke({"messages": [HumanMessage("!!!")]}, cfg)
+    assert out["steps"] <= 6 and out["answer"]  # a path out, not an exception
+
+def test_no_email_before_approval():
+    app.invoke({"messages": [HumanMessage("refund ticket 42")]}, cfg)
+    assert mailer.sent == []                    # the gate held''',
     'lang': 'python'},
   ],
   'done': [
@@ -551,20 +899,33 @@ assert mailer.count("ticket-42") == 1''',
   'stack': 'Python, langgraph, a tool allow list, a metrics endpoint',
   'steps': [
    {'text': 'Count steps and tokens in state with reducers, and check both in the router.',
-    'code': '''class State(TypedDict):
+    'code': '''import operator
+from typing import Annotated
+from typing import TypedDict
+from langchain_core.messages import AnyMessage
+
+class State(TypedDict):
+    messages: Annotated[list[AnyMessage], operator.add]
     steps: Annotated[int, operator.add]
     tokens: Annotated[int, operator.add]
     budget: int
 
-def route(state):
-    if state["steps"] >= 6 or state["tokens"] > state["budget"]: return "fallback"
-    ...''',
+def route(state: State) -> str:
+    if state["steps"] >= 6 or state["tokens"] > state["budget"]:
+        return "fallback"
+    last = state["messages"][-1]
+    return "tools" if getattr(last, "tool_calls", None) else "agent"''',
     'lang': 'python'},
    {'text': 'Return tool failures as observations with an instruction not to retry, so the model stops repeating the call.',
-    'code': '''@tool
+    'code': '''from langchain_core.tools import tool
+
+@tool
 def lookup(order_id: str) -> str:
-    """If this returns an error, escalate rather than retrying."""
-    ...''',
+    """Look up an order. If this returns an error, escalate rather than retrying."""
+    try:
+        return orders.summary(order_id)
+    except NotFound:
+        return "ERROR not_found: do not retry, ask the user to confirm the id."''',
     'lang': 'python'},
    {'text': 'Emit cost per run as a metric and alert on the p99, which is where the runaway lives.',
     'code': '''metrics.histogram("agent.cost_usd", cost, tags={"intent": intent})
