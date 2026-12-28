@@ -665,3 +665,143 @@ VIDEOS = {
     'why': 'A walkthrough of design-first from the tool vendor that popularised the workflow. Watch it for the review step, then keep the document in your own repository.',
   },
 }
+
+# the five standard interview concepts the page does not cover
+PAGE['concepts'] += [
+ {'name': 'Backward compatibility and additive change',
+  'body': "A change is backward compatible when every correct client that works today keeps working without being redeployed, and that definition is stricter than most teams assume. Adding an optional request field is safe. Adding a required one is not. Adding a field to a response is safe for a client that ignores unknown fields and breaking for one that validates strictly, which is why tolerant readers are part of the contract rather than a client's private choice. Changing a type is breaking even when the values look the same, so a number that becomes a string breaks every parser. Adding a value to an enum is breaking for any client with an exhaustive switch, so either declare enums open in the contract or version the change. The silent one is a semantic change: the field is still called total, it is now net of tax, no schema diff catches it, and every consumer is quietly wrong. The practical control is a schema diff in CI that classifies each change as compatible or breaking, plus a rule that semantics never change under the same name.",
+  'code': r'''# contract check in CI: classify the diff instead of hoping
+from openapi_diff import compare
+
+old = load_spec("openapi.v1.yaml")
+new = load_spec("openapi.v2.yaml")
+report = compare(old, new)
+
+BREAKING_KINDS = {"request-property-required-added", "response-property-removed",
+                  "property-type-changed", "enum-value-removed", "path-removed"}
+
+breaking = [c for c in report.changes if c.kind in BREAKING_KINDS]
+for c in report.changes:
+    print(("BREAKING " if c.kind in BREAKING_KINDS else "ok       "), c.kind, c.path)
+
+if breaking:
+    raise SystemExit(f"{len(breaking)} breaking change(s): ship a new version or revert")''',
+  'lang': 'python'},
+ {'name': 'Webhooks and outbound event notifications',
+  'body': "A webhook is your API in reverse: you call the customer's server, so every failure mode you handle for inbound requests becomes a failure mode you own. Sign the payload with an HMAC over the raw body plus a timestamp, and send the signature in a header, so the receiver can prove the request came from you and reject a replay outside a short window. Deliver at least once and say so: include an event id the receiver dedupes on, because a retry after a timeout will arrive twice and a payment confirmation applied twice is a real bug. Do not promise ordering, because retries and parallel delivery reorder events, so put a sequence number or a version on the payload and let the receiver decide. Answer fast and do the work after: a receiver that processes for ten seconds before responding will time out, so the contract should be a 2xx within a second and a queue behind it. Then build the operational half, a retry schedule with backoff, a dead letter list, a replay endpoint, and a way to rotate the signing secret without breaking every subscriber at once.",
+  'code': r'''import hashlib, hmac, json, time, uuid
+import requests
+
+SECRET = b"whsec_from_your_config"
+
+def sign(body: bytes, ts: int) -> str:
+    return hmac.new(SECRET, f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+
+def deliver(url: str, event: dict, attempt: int = 1) -> bool:
+    event = {**event, "id": event.get("id") or str(uuid.uuid4()), "attempt": attempt}
+    body = json.dumps(event, separators=(",", ":")).encode()
+    ts = int(time.time())
+    r = requests.post(url, data=body, timeout=5, headers={
+        "Content-Type": "application/json",
+        "X-Event-Id": event["id"],              # the receiver dedupes on this
+        "X-Timestamp": str(ts),
+        "X-Signature": f"t={ts},v1={sign(body, ts)}",
+    })
+    if r.status_code >= 300:
+        if attempt < 6:
+            time.sleep(min(3600, 2 ** attempt))
+            return deliver(url, event, attempt + 1)
+        dead_letter(event)                      # replayable from the console
+        return False
+    return True
+
+# the receiving side: verify over the raw body, then dedupe on the event id
+def verify(raw: bytes, header: str, tolerance: int = 300) -> bool:
+    parts = dict(p.split("=", 1) for p in header.split(","))
+    ts = int(parts["t"])
+    if abs(time.time() - ts) > tolerance:
+        return False
+    return hmac.compare_digest(sign(raw, ts), parts["v1"])''',
+  'lang': 'python'},
+ {'name': 'Bulk and batch endpoints',
+  'body': "A client that needs twenty orders today will call your endpoint twenty times, and twenty round trips cost more than the payloads. A bulk endpoint collapses that into one request with two possible shapes. The synchronous shape takes a list of items, applies them, and returns one result per item, which suits tens to a few hundred small writes. The asynchronous shape takes a batch, answers 202 with a job id and a Location header, and lets the client poll or receive a webhook when the job finishes, which is the only sane option for thousands of rows or a job that takes minutes. Either way, cap the size explicitly, because an uncapped list is an accidental denial of service, and enforce the cap with a 413 rather than a timeout. A batch is not a transaction: give each item its own idempotency key, validate the whole request before executing any of it so a malformed item at position forty does not leave the first thirty-nine applied, and document that the response order matches the request order so a client can zip them together.",
+  'code': r'''from fastapi import FastAPI
+from pydantic import BaseModel, conlist
+
+app = FastAPI()
+
+class Item(BaseModel):
+    sku: str
+    qty: int
+    idempotency_key: str
+
+class BulkIn(BaseModel):
+    items: conlist(Item, min_length=1, max_length=500)   # a cap, enforced by validation
+
+@app.post("/v1/orders/bulk")
+def bulk(body: BulkIn):
+    results = []
+    for i, item in enumerate(body.items):
+        try:
+            order = place_order(item.sku, item.qty, key=item.idempotency_key)
+            results.append({"index": i, "status": 201, "order_id": order["id"]})
+        except ValueError as e:                    # a per-item failure, not a request failure
+            results.append({"index": i, "status": 422, "error": str(e)})
+    failed = [r for r in results if r["status"] >= 400]
+    return {"results": results,                    # same order as the request
+            "applied": len(results) - len(failed),
+            "failed": len(failed)}''',
+  'lang': 'python'},
+ {'name': 'Deprecation and sunset process',
+  'body': "A deprecation is a communication process with dates, not an annotation in a document. It starts with measurement: who calls the endpoint, per API key, per client version and per endpoint, because an endpoint with three callers is a conversation and one with three hundred is a campaign. Then announce, with a date for the last supported day and a date the endpoint stops answering, in the changelog, in the docs, in the response headers and in a message to every registered owner. The headers are the cheap part and worth doing properly: Deprecation on every response from the old version, and Sunset with the date it will disappear. Then give the callers a path, which means a migration guide with a mapping from old field to new field, and dual-run where the old version is served by an adapter over the new implementation so you fix a bug once. Brownouts, where the old endpoint returns 410 for an hour on a published schedule, are the most effective reminder there is. Finish by returning 410 with a link to the replacement, not a 404 that looks like a typo.",
+  'code': r'''# every response from a deprecated route carries the dates
+from datetime import datetime, timezone
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
+
+SUNSET = datetime(2027, 6, 30, tzinfo=timezone.utc)
+
+class DeprecationHeaders(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/v1/"):
+            response.headers["Deprecation"] = 'version="v1"; sunset="2027-06-30"'
+            response.headers["Sunset"] = SUNSET.strftime("%a, %d %b %Y %H:%M:%S GMT")
+            response.headers["Link"] = '<https://docs.example.com/v2/migrate>; rel="deprecation"'
+        return response
+
+# after the sunset date the old path answers honestly instead of 404ing
+def gone(request):
+    return JSONResponse(status_code=410, content={
+        "error": "version_retired", "message": "v1 was retired on 2027-06-30",
+        "migration": "https://docs.example.com/v2/migrate"})''',
+  'lang': 'python'},
+ {'name': 'Partial failure in bulk operations',
+  'body': "A bulk endpoint that returns 200 or 500 has thrown away the information the client needs. The useful contract reports per item: the index, the identifier the client sent, a status, and an error code when it failed, so a caller can retry exactly the failures instead of the whole batch. Three decisions go with that. Validate the request as a whole before executing any of it, so a bad item at position forty does not leave thirty-nine orders created; then execute with best effort and report the results. Decide the HTTP status deliberately: 200 with a per-item report is easiest for clients, 207 Multi-Status exists for this case, and a 400 is right only when the batch itself is malformed. And make each item idempotent on its own key, because the retry of a partially applied batch will resend the items that already succeeded. For anything with side effects outside the database, a payment, an email, a shipment, record the compensation for each applied item so a failed batch can be undone rather than argued about.",
+  'code': r'''from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+
+app = FastAPI()
+
+@app.post("/v1/invoices/bulk", status_code=207)          # Multi-Status: some items may fail
+def bulk(invoices: list[dict]):
+    for inv in invoices:                                  # phase 1: validate all of it
+        if not inv.get("customer_id") or inv.get("amount", 0) <= 0:
+            return JSONResponse(status_code=400, content={
+                "error": "invalid_batch",
+                "detail": f"bad invoice {inv.get('ref')}: customer_id and a positive amount are required"})
+
+    results, applied = [], []
+    for inv in invoices:                                  # phase 2: best effort, reported per item
+        try:
+            row = create_invoice(inv)                     # keyed on inv["ref"], so a retry is safe
+            applied.append(row["id"])
+            results.append({"ref": inv["ref"], "status": 201, "id": row["id"]})
+        except Exception as e:
+            results.append({"ref": inv["ref"], "status": 422, "error": str(e)})
+
+    return {"results": results,
+            "applied": applied,
+            "retry": [r["ref"] for r in results if r["status"] >= 400]}''',
+  'lang': 'python'},
+]
