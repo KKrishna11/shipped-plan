@@ -17,13 +17,13 @@ PAGE = {
  'concepts': [
   {'name': 'One thread, one event loop, and what blocks it',
    'body': 'Your JavaScript runs on one thread. I/O (network, files, DNS) is handed to libuv, which uses the operating system or a thread pool and queues the callback when it finishes. The loop drains microtasks, then runs ready callbacks. Anything CPU-bound in your code, a big JSON parse, an image resize, a tight loop over a million rows, stops the loop for its whole duration, and every request waits.',
-   'code': 'import http from "node:http";\n\nhttp.createServer((req, res) => {\n  if (req.url === "/hash") {\n    // 700ms of CPU on the same thread as every other request\n    const out = crypto.pbkdf2Sync("pw", "salt", 600000, 32, "sha512");\n    return res.end(out.toString("hex"));\n  }\n  res.end("ok");\n}).listen(3000);\n\n// symptom: one slow endpoint, and /health starts timing out too\n// fix: move the CPU work to a worker thread or a separate service'},
+   'code': 'import http from "node:http";\nimport crypto from "node:crypto";\n\nhttp.createServer((req, res) => {\n  if (req.url === "/hash") {\n    // 700ms of CPU on the same thread as every other request\n    const out = crypto.pbkdf2Sync("pw", "salt", 600000, 32, "sha512");\n    return res.end(out.toString("hex"));\n  }\n  res.end("ok");\n}).listen(3000);\n\n// symptom: one slow endpoint, and /health starts timing out too\n// fix: move the CPU work to a worker thread or a separate service'},
   {'name': 'Modules, package.json and the lockfile',
    'body': 'A project is a package.json (name, scripts, dependencies, engines) plus a lockfile that pins the exact tree. ES modules use `import`/`export` and are the modern default; CommonJS uses `require`. `dependencies` ship to production, `devDependencies` do not. A caret range accepts minor upgrades, which is convenient and occasionally how a build breaks on a Tuesday.',
-   'code': '{\n  "type": "module",\n  "engines": { "node": ">=22" },\n  "scripts": { "start": "node src/server.js", "dev": "node --watch src/server.js" },\n  "dependencies": { "express": "^5.1.0" },\n  "devDependencies": { "vitest": "^3.0.0" }\n}\n\n// ESM\nimport express from "express";\nexport function routes(app) { /* ... */ }\n\n// commit the lockfile, and install with the lockfile in CI\n// npm ci  (not npm install) so the build is the tree you tested'},
+   'code': '{\n  "type": "module",\n  "engines": { "node": ">=22" },\n  "scripts": { "start": "node src/server.js", "dev": "node --watch src/server.js" },\n  "dependencies": { "express": "^5.1.0" },\n  "devDependencies": { "vitest": "^3.0.0" }\n}\n\n// ESM\nimport express from "express";\n\nexport function routes(app) {\n  app.get("/healthz", (req, res) => res.json({ ok: true }));\n  return app;\n}\n\n// commit the lockfile, and install with it in CI\n// npm ci  (not npm install) so the build is the tree you tested'},
   {'name': 'Config and secrets at boot',
    'body': 'Configuration comes from the environment, is validated once at startup, and the process refuses to start if something required is missing. That turns a runtime error three hours later into a crash on deploy, which is the cheapest possible failure. Secrets never live in the repo: they arrive as environment variables or are fetched from a secret manager at boot.',
-   'code': 'function config() {\n  const need = ["DATABASE_URL", "JWT_SECRET", "PORT"];\n  const missing = need.filter(k => !process.env[k]);\n  if (missing.length) throw new Error(`missing env: ${missing.join(", ")}`);\n  return {\n    db: process.env.DATABASE_URL,\n    jwt: process.env.JWT_SECRET,\n    port: Number(process.env.PORT),\n    nodeEnv: process.env.NODE_ENV ?? "development",\n  };\n}\nexport const cfg = config();       // fail fast, once\n\n// never: if (process.env.NODE_ENV === "production") { const key = "sk_live_..." }'},
+   'code': 'function config() {\n  const need = ["DATABASE_URL", "JWT_SECRET", "PORT"];\n  const missing = need.filter((k) => !process.env[k]);\n  if (missing.length) throw new Error(`missing env: ${missing.join(", ")}`);\n  return {\n    db: process.env.DATABASE_URL,\n    jwt: process.env.JWT_SECRET,\n    port: Number(process.env.PORT),\n    nodeEnv: process.env.NODE_ENV ?? "development",\n  };\n}\nexport const cfg = config();       // fail fast, once\n\n// never branch on NODE_ENV to choose a key that is committed in the source'},
   {'name': 'HTTP servers and middleware',
    'body': 'A Node HTTP server is a function of request and response. Frameworks add routing and middleware: functions that run in order, can end the request, or pass it on with `next()`. The order is the design. Error handling is middleware too, and it only catches what reaches it, so async errors need to be passed to `next` or thrown inside a handler the framework wraps.',
    'code': 'import express from "express";\nconst app = express();\n\napp.use(express.json({ limit: "100kb" }));      // bound the body\napp.use(requestId);                             // attach an id for logs\napp.get("/orders/:id", async (req, res, next) => {\n  try {\n    const order = await db.orders.find(req.params.id);\n    if (!order) return res.status(404).json({ error: "not found" });\n    res.json(order);\n  } catch (err) { next(err); }                  // async errors need this\n});\n\napp.use((err, req, res, next) => {              // last, four arguments\n  req.log.error({ err });\n  res.status(err.status ?? 500).json({ error: "internal" });\n});'},
@@ -62,7 +62,7 @@ PAGE = {
     {'text': 'Stream the file from disk to object storage rather than reading it back into memory.',
      'code': 'await pipeline(createReadStream(tmp), s3UploadStream);'},
     {'text': 'Add a request timeout and clean up the temp file in a finally block, so a failed upload leaves nothing behind.',
-     'code': 'try { ... } finally { await rm(tmp, { force: true }); }'},
+     'code': 'const ctl = new AbortController();\nconst timer = setTimeout(() => ctl.abort(), 30_000);\ntry {\n  await pipeline(req, createWriteStream(tmp), { signal: ctl.signal });\n} finally {\n  clearTimeout(timer);\n  await rm(tmp, { force: true });\n}'},
     {'text': 'Load test it: twenty concurrent 100MB uploads with memory flat instead of climbing.',
      'code': '// RSS stays near 180MB; previously it crossed 2GB and was killed'}],
    'final': 'Uploads that cost constant memory per request, fail fast above a limit, and leave no temp files behind.'},
@@ -146,3 +146,218 @@ PAGE = {
   ('Node.js best practices', 'https://github.com/goldbergyoni/nodebestpractices'),
  ],
 }
+
+# the standard interview concept set, filled in beyond the eight above
+MORE = [
+ {"name": "Promises, microtasks and the order things actually run",
+  "body": "An await pauses the function and resumes it from the microtask queue, after the current synchronous block and before the next timer or I/O callback. Every then, catch and queueMicrotask lands in that same queue, and the loop drains it completely before moving on, so a microtask that queues another microtask can starve timers and I/O. Promise.all rejects as soon as one input rejects; allSettled waits for every one and reports each outcome; a promise nobody handles becomes an unhandled rejection and, by default, terminates the process. Knowing the order is how you explain a log that looks out of sequence.",
+  "code": 'console.log("1 sync");\n\nsetTimeout(() => console.log("5 timer"), 0);\n\nPromise.resolve().then(() => console.log("3 microtask"));\nqueueMicrotask(() => console.log("4 microtask"));\n\nconsole.log("2 sync");\n// 1 sync, 2 sync, 3 microtask, 4 microtask, 5 timer\n\nasync function load() {\n  console.log("a");        // the body runs synchronously until the first await\n  await null;              // pauses here; the rest resumes as a microtask\n  console.log("c");\n}\n\nload();\nconsole.log("b");\n// a, b, c: c resumes only after the synchronous block and the queue above\n\nconst results = await Promise.allSettled([\n  Promise.resolve("ok"),\n  Promise.reject(new Error("upstream 500")),\n]);\nconsole.log(results.map((r) => r.status));   // [\'fulfilled\', \'rejected\']'},
+ {"name": "EventEmitter: the callback contract",
+  "body": "Most of Node's core objects are emitters: a server emits request, a socket emits data and close, a stream emits error. on adds a listener, once adds one that removes itself after the first call, off removes it, and emit calls the listeners synchronously in the order they were added. An error event with no listener throws, which is why every emitter you own should have one. A listener holds whatever its closure captures, so a listener added per request without removal keeps every response alive: that is a memory leak, and the MaxListenersExceededWarning at eleven listeners is Node telling you about it.",
+  "code": r'''import { EventEmitter } from "node:events";
+
+class Orders extends EventEmitter {
+  place(order) {
+    this.emit("placed", order);
+  }
+}
+
+const orders = new Orders();
+orders.on("error", (err) => console.error("order failed:", err.message));
+
+function onPlaced(order) {
+  console.log("email for", order.id);
+}
+
+orders.on("placed", onPlaced);
+orders.once("placed", (o) => console.log("first order only:", o.id));
+
+orders.place({ id: 1 });
+orders.place({ id: 2 });
+
+console.log("listeners:", orders.listenerCount("placed"));   // 1
+orders.off("placed", onPlaced);
+console.log("listeners:", orders.listenerCount("placed"));   // 0
+
+orders.emit("error", new Error("card declined"));'''},
+ {"name": "Files and paths: fs/promises and the write that is atomic",
+  "body": "fs/promises returns promises, so it composes with await; the sync calls block the loop for the whole read or write, which is fine at boot and wrong per request. Build paths with path.join, never string concatenation, and in an ES module there is no __dirname: derive it from import.meta.url with fileURLToPath. A write that must not leave a half file behind goes to a temporary name in the same directory and is then renamed, which is atomic on one filesystem, so a reader sees the old file or the new one and never a truncated one. Branch on the error code, ENOENT, EACCES, not on the message.",
+  "code": r'''import { readFile, writeFile, rename, mkdir } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));   // ESM has no __dirname
+
+async function readConfig(name) {
+  const file = path.join(here, "config", name);
+  try {
+    return JSON.parse(await readFile(file, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return {};
+    throw err;
+  }
+}
+
+async function saveConfig(name, value) {
+  const dir = path.join(here, "config");
+  await mkdir(dir, { recursive: true });
+  const file = path.join(dir, name);
+  const tmp = file + ".tmp";
+  await writeFile(tmp, JSON.stringify(value, null, 2));
+  await rename(tmp, file);          // atomic: old file or new file, never half
+}
+
+await saveConfig("app.json", { port: 3000 });
+console.log(await readConfig("app.json"));'''},
+ {"name": "child_process: spawn, exec and the shell",
+  "body": "spawn runs a program with an argument array and no shell, streams its output and gives you the exit code and signal. exec runs a command string through a shell, buffers the output, and is where a variable becomes command injection. execFile is the middle ground: no shell, buffered output, a callback. Use spawn for long output or a long-running child, execFile for a short command with arguments, and never exec with a string a user influenced. Handle all three outcomes, error, non-zero exit and signal, and kill your children during shutdown so a deploy does not leave them orphaned.",
+  "code": r'''import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+
+const run = promisify(execFile);
+
+// no shell: a filename with a semicolon is just a filename
+const { stdout } = await run("ls", ["-1", "/tmp"]);
+console.log("entries:", stdout.split("\n").filter(Boolean).length);
+
+// a stream, for output you cannot hold in memory
+const child = spawn("node", ["--version"]);
+child.stdout.on("data", (chunk) => process.stdout.write(chunk));
+child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+
+const code = await new Promise((resolve, reject) => {
+  child.on("error", reject);
+  child.on("close", resolve);
+});
+console.log("exit code", code);'''},
+ {"name": "Security holes that are specific to Node",
+  "body": "A JSON body can carry a __proto__ or constructor key, so merging it into an object can change behaviour somewhere else: that is prototype pollution, and the fix is to pick known keys instead of merging. A regular expression built from user input can hang the single thread, which is ReDoS. eval, new Function and vm with user input are remote code execution. Your dependency tree is code you run with your privileges, so pin it, audit it, and do not install a package you cannot explain. Set the standard headers, limit the body size, validate at the edge, and never branch on NODE_ENV to pick a secret that is committed.",
+  "code": r'''import express from "express";
+
+const app = express();
+app.use(express.json({ limit: "100kb" }));      // a bound on the body
+
+// copy only the keys you expect: a merge would carry __proto__ through
+function pick(body, keys) {
+  const out = {};
+  for (const key of keys) {
+    if (Object.hasOwn(body, key)) out[key] = body[key];
+  }
+  return out;
+}
+
+app.post("/users", (req, res) => {
+  const input = pick(req.body, ["email", "name"]);
+  if (typeof input.email !== "string" || !input.email.includes("@")) {
+    return res.status(422).json({ error: "invalid email" });
+  }
+  return res.status(201).json({ user: input });
+});
+
+app.listen(3000);'''},
+ {"name": "Testing a service: node:test and a real request",
+  "body": "Inject what a handler depends on, a db object, a clock, an HTTP client, so a test can pass a fake without mocking a module system. Then test the route over a real request on port 0, because the status code and the JSON body are the contract a client sees. node:test and node:assert are built in, so a small service needs no test framework; supertest is only worth adding when you want a fluent request API. Cover the error path and the empty case, not only the happy response, because that is what breaks in production.",
+  "code": r'''import express from "express";
+import test from "node:test";
+import assert from "node:assert/strict";
+
+// in a project this lives in src/app.js and the test imports it
+function createApp(db) {
+  const app = express();
+  app.get("/orders/:id", async (req, res, next) => {
+    try {
+      const order = await db.findOrder(req.params.id);
+      if (!order) return res.status(404).json({ error: "not found" });
+      return res.json(order);
+    } catch (err) {
+      return next(err);
+    }
+  });
+  return app;
+}
+
+// run with: node --test app.test.js
+test("404 for a missing order", async () => {
+  const db = { findOrder: async () => null };
+  const server = createApp(db).listen(0);
+  const { port } = server.address();
+  const res = await fetch(`http://127.0.0.1:${port}/orders/42`);
+  assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), { error: "not found" });
+  server.close();
+});'''},
+ {"name": "Memory: what leaks, and how to see it",
+  "body": "V8 frees what nothing references, so a leak is a reference you did not mean to keep: a module-level Map used as a cache, a listener added per request, a closure captured by an interval, an unbounded queue. The signal is heapUsed that keeps climbing after a full garbage collection while traffic is flat. Take two heap snapshots under real traffic and compare them by retained size, which points at the object holding the rest. A cache with no bound is a leak with a friendly name, so cap it or use an LRU, and clear timers when the thing they belong to goes away.",
+  "code": r'''import v8 from "node:v8";
+
+// node --expose-gc --inspect server.js
+// snapshot before the traffic that grows memory, and again after it
+console.log(v8.writeHeapSnapshot("/tmp/before.heapsnapshot"));
+console.log(v8.writeHeapSnapshot("/tmp/after.heapsnapshot"));
+
+// the numbers to watch: heapUsed should come back down after a collection
+setInterval(() => {
+  const { heapUsed, heapTotal, rss, external } = process.memoryUsage();
+  console.log({
+    heapUsedMb: Math.round(heapUsed / 1e6),
+    heapTotalMb: Math.round(heapTotal / 1e6),
+    rssMb: Math.round(rss / 1e6),
+    externalMb: Math.round(external / 1e6),
+  });
+}, 10_000).unref();'''},
+ {"name": "Outbound calls: timeouts, pools and partial failure",
+  "body": "fetch has no whole-exchange timeout you can rely on, so pass AbortSignal.timeout and treat the abort as a failure rather than something to retry forever. A 500 is not an exception in fetch: check res.ok, or you will parse an error page as JSON. Promise.allSettled lets one dead dependency degrade part of a page instead of failing all of it. Connections are reused by the global agent, which is what you want, but cap concurrency per origin so one slow dependency cannot take every socket and every pending request with it.",
+  "code": r'''async function getJson(url, ms = 3000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(ms) });
+  if (!res.ok) throw new Error(`upstream ${res.status} for ${url}`);
+  return res.json();
+}
+
+const results = await Promise.allSettled([
+  getJson("https://example.com"),
+  getJson("https://example.org"),
+]);
+
+for (const r of results) {
+  if (r.status === "fulfilled") console.log("ok", r.value.url ?? r.value);
+  else console.log("failed", r.reason.message);
+}'''},
+]
+
+PAGE["concepts"].extend(MORE)
+
+PAGE["mistakes"].extend([
+ {"title": "Awaiting one request at a time in a loop",
+  "wrong": "const out = [];\nfor (const id of ids) {\n  const res = await fetch(`${base}/${id}`);\n  out.push(await res.json());\n}",
+  "right": "const out = await Promise.all(\n  ids.map(async (id) => {\n    const res = await fetch(`${base}/${id}`);\n    return res.json();\n  })\n);",
+  "why": "Each await waits for the previous round trip, so a hundred ids at 50ms each is five seconds with the loop doing nothing. Promise.all starts them together and waits once. Do not go unbounded either: a thousand sockets at once can exhaust file descriptors or trip a rate limit, so send them in chunks of ten or use a small pool."},
+ {"title": "A listener added on every request",
+  "wrong": "app.use((req, res, next) => {\n  bus.on(\"order:paid\", () => res.end(\"paid\"));   // added per request, never removed\n  next();\n});",
+  "right": "app.use((req, res, next) => {\n  const onPaid = () => res.end(\"paid\");\n  bus.on(\"order:paid\", onPaid);\n  res.on(\"close\", () => bus.off(\"order:paid\", onPaid));\n  next();\n});",
+  "why": "Every request adds a listener that closes over its response, so the emitter keeps every response object alive after the request is over. Memory grows with traffic, the same handler runs many times per event, and Node prints MaxListenersExceededWarning at eleven listeners. Remove the listener when the request ends, or use once when one call is all you need."},
+ {"title": "Passing a variable to exec",
+  "wrong": "import { exec } from \"node:child_process\";\nexec(`convert ${filename} out.png`, done);",
+  "right": "import { execFile } from \"node:child_process\";\nexecFile(\"convert\", [filename, \"out.png\"], done);",
+  "why": "exec runs the string through a shell, so a filename containing a semicolon, a backtick or $( ) becomes a second command with your process's privileges. execFile passes an argument array with no shell, so the filename stays a filename. If you truly need a pipeline, build it from fixed parts, never from user input."},
+])
+
+PAGE["interview"].extend([
+ {"q": "What runs first, a promise callback or a setTimeout?",
+  "a": "The promise callback. It is a microtask and runs as soon as the current synchronous block ends; the timer is a macrotask and runs in a later loop iteration. The whole microtask queue drains before the next timer, which is why a chain of microtasks can delay a timer indefinitely."},
+ {"q": "How do you stop a CPU-heavy task from blocking requests?",
+  "a": "Move it off the main thread: a worker_thread for CPU work inside the same process, or a separate service or queue for something long. Splitting it into chunks with setImmediate keeps the loop breathing but does not make it fast. The symptom to name is that every endpoint slows down, not just the heavy one, because they share one thread."},
+ {"q": "What is an EventEmitter, and what is special about the error event?",
+  "a": "It is Node's callback registry: on adds a listener, emit calls them synchronously, once removes itself. An error event with no listener throws instead of being ignored, which is deliberate: an unhandled failure should be loud. Every emitter you own should have an error listener, and every listener you add per request should be removed when the request ends."},
+ {"q": "How do you write a file so a crash cannot leave it half written?",
+  "a": "Write to a temporary file in the same directory, then rename it over the target. rename is atomic within one filesystem, so a reader sees either the old file or the complete new one. Writing in place means a crash leaves a truncated file that looks valid."},
+ {"q": "spawn or exec?",
+  "a": "spawn when the output is large or the child runs for a while, because it streams and never builds a shell. execFile when you have a short command with arguments, since it buffers and still avoids the shell. exec only when you genuinely need shell features, and never with a string a user influenced, because that is command injection."},
+ {"q": "How do you test an HTTP handler?",
+  "a": "Inject its dependencies so the test can pass a fake db or client, then start the app on port 0 and make a real request, asserting on the status and body a client would see. node:test and node:assert are built in. Test the error and empty paths as well as the success path."},
+ {"q": "How do you find a memory leak in a Node service?",
+  "a": "Watch heapUsed after a forced collection under steady traffic: if it climbs, take two heap snapshots and diff them by retained size to find what is holding the objects. The usual causes are an unbounded cache, a listener added per request, a timer that is never cleared, and a closure that captures a request."},
+ {"q": "How do you call a third-party API without letting it take your service down?",
+  "a": "A timeout on every call, AbortSignal.timeout for fetch, a cap on concurrency per origin so it cannot consume every socket, a check on res.ok because a 500 is not an exception, and allSettled or a circuit breaker so a dead dependency degrades one part of the page instead of all of it."},
+])
+
+PAGE["next"].append(("The event loop, on its own page", "https://kkrishna11.github.io/shipped-plan/skill/event-loop/"))
