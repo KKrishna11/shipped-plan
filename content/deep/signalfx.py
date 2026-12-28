@@ -18,8 +18,11 @@ PAGE = {
  },
  "concepts": [
   {"name": "A metrics pipeline with detectors on top",
-   "body": "Data enters in one of three ways: an agent on the host, a Smart Agent or OpenTelemetry collector in a cluster, or an integration that pulls from a cloud provider. It is sent to a gateway endpoint, which authenticates with an access token, buffers, and forwards to ingest. Ingest validates the metric name and the dimension set, applies any metricization or filtering rules, and writes into the metrics store. On top of that store sit four things that are really the same query engine: charts, dashboards, detectors and the API. A detector is not a separate system: it is a SignalFlow program evaluated on a schedule, with a condition and a duration, and the alert it raises is routed to a team through a notification service. Understanding that one pipeline is what makes the product predictable, because every symptom is either data that never arrived, a series that is too wide, or a detector that is looking at the wrong shape.",
-   "code": r"""# what the agent is pointed at: realm and token decide where data lands
+   "body": "Data enters in one of three ways: an agent on the host, a Smart Agent or OpenTelemetry collector in a cluster, or an integration that pulls from a cloud provider. It is sent to a gateway endpoint, which authenticates with an access token, buffers, and forwards to ingest. Ingest validates the metric name and the dimension set, applies any metricization or filtering rules, and writes into the metrics store. On top of that store sit four things that are really the same query engine: charts, dashboards, detectors and the API. A detector is not a separate system: it is a SignalFlow program evaluated on a schedule, with a condition and a duration, and the alert it raises is routed to a team through a notification service. Understanding that one pipeline is what makes the product predictable, because every symptom is either data that never arrived, a series that is too wide, or a detector that is looking at the wrong shape. It also tells you where to debug: a metric that is missing in a chart is missing at ingest, and no amount of dashboard editing will bring it back.",
+   "code": r"""# API_TOKEN: an org access token with API access, kept out of the repo
+export API_TOKEN="$SPLUNK_API_TOKEN"
+
+# what the agent is pointed at: realm and token decide where data lands
 # /etc/splunk/otel/config.yaml (or the older signalfx-agent config)
 exporters:
   signalfx:
@@ -34,11 +37,11 @@ curl -s -H "X-SF-Token: $API_TOKEN" \
 
 # and the metric names this org has actually sent
 curl -s -H "X-SF-Token: $API_TOKEN" \
-  "https://api.us1.signalfx.com/v2/metric?limit=20" | jq '.results[].name' | head
-# cpu.utilization, memory.utilization, container_cpu_utilization ...""",
+  "https://api.us1.signalfx.com/v2/metric?limit=20" | jq '.results[].name'
+# cpu.utilization, memory.utilization, container_cpu_utilization, disk.utilization""",
    "lang": "bash"},
   {"name": "Dimensions and metric time series: the series is the cost",
-   "body": "A metric name on its own is not a series. A series is a metric name plus one specific set of dimension values, and every new combination creates a new series. That is what makes the model powerful, because a query can group by any dimension without a schema change, and it is what makes it dangerous, because a dimension whose value changes often multiplies the series count. A pod name that includes a deployment hash, a container id, a request id or a full URL each create a new series per instance, and a dashboard grouped by that dimension draws thousands of lines and costs accordingly. The dimensions worth having are the ones you would filter or group by: service, environment, host, cluster, region, version, and a bounded status code. The ones to drop or hash are anything unique per request, per process or per deploy.",
+   "body": "A metric name on its own is not a series. A series is a metric name plus one specific set of dimension values, and every new combination creates a new series. That is what makes the model powerful, because a query can group by any dimension without a schema change, and it is what makes it dangerous, because a dimension whose value changes often multiplies the series count. A pod name that includes a deployment hash, a container id, a request id or a full URL each create a new series per instance, and a dashboard grouped by that dimension draws thousands of lines and costs accordingly. The dimensions worth having are the ones you would filter or group by: service, environment, host, cluster, region, version, and a bounded status code. The ones to drop or hash are anything unique per request, per process or per deploy. The practical test before adding a dimension is to name the query that would use it, and if the answer is a single trace rather than a chart, it belongs in a span attribute where it costs nothing.",
    "code": r"""# the series count, which is the number that decides cost and query speed
 curl -s -H "X-SF-Token: $API_TOKEN" \
   "https://api.us1.signalfx.com/v2/datapoint?query=series_count&start=1h-ago" | jq
@@ -49,13 +52,38 @@ curl -s -H "X-SF-Token: $API_TOKEN" \
 
 # the pattern that explodes: a dimension with an unbounded value set
 # kubernetes_pod_name = checkout-7d9f4c8b6-2xk9p      <- new value every deploy
-# container_id        = 9f2c1a...                     <- new value every start
+# container_id        = 9f2c1a8b4e5d6f70            <- new value every start
 
 # and the ones worth keeping, because you would group by them
 # service.name, deployment.environment, k8s.cluster.name, host.name, version""",
    "lang": "bash"},
+  {"name": "Query performance: why a chart is slow",
+   "body": "A slow chart in this product is almost never the network. It is the number of series the program touches multiplied by the number of points per series. Four things decide both, and each is a line in the program. The filter decides how many series match: no filter on a busy cluster means tens of thousands. The window decides how many points the engine has to read: seven days at ten second resolution is over sixty thousand points per series, and a screen cannot draw that. The aggregation decides whether the work happens in the store or in the browser, because a mean over five minutes reduces ten second data before it is returned. And the rollup decides how a counter is read: a cumulative counter queried without a rate rollup returns the total since the process started, which is both wrong on a chart and expensive to compute. The order to fix them is filter first, then window and resolution, then aggregation, because the first one changes the size of everything after it.",
+   "code": r"""# slow: every series, full resolution, no reduction
+data('container_cpu_utilization').publish()
+
+# fast: one service, an explicit rollup, a mean over five minutes
+data('container_cpu_utilization',
+     filter=filter('service.name', 'checkout') and filter('deployment.environment', 'prod'),
+     rollup='average')
+  .mean(over='5m')
+  .publish(label='cpu')
+
+# a counter read as a rate, not as a running total
+data('container_network_receive_bytes_total',
+     filter=filter('service.name', 'checkout'),
+     rollup='rate')
+  .sum(over='1m')
+  .publish(label='rx bytes/s')
+
+# the same question over a long window: let the store aggregate first
+data('container_cpu_utilization', filter=filter('service.name', 'checkout'))
+  .max(over='1h')
+  .publish(label='peak per hour, 30 days')
+# 720 points per series instead of 2.6 million""",
+   "lang": "js"},
   {"name": "Charts and dashboards: the query behind the picture",
-   "body": "A chart is a SignalFlow program with a publish, and a dashboard is a grid of charts with shared filters. The two levers that decide whether a chart is useful are the resolution and the aggregation. A chart over seven days at ten second resolution asks for 60,480 points per series, most of which the screen cannot show, and it does that on every refresh. A chart with a wildcard dimension and no filter draws every series that matches, which on a busy cluster is a wall of lines nobody can read. The charts that survive are the ones with a time shift for comparison, a filter at the dashboard level rather than per chart, and a resolution that matches the window. A chart is also the fastest way to write a detector, because the program you got right on screen is the program you paste into the detector.",
+   "body": "A chart is a SignalFlow program with a publish, and a dashboard is a grid of charts with shared filters. The two levers that decide whether a chart is useful are the resolution and the aggregation. A chart over seven days at ten second resolution asks for 60,480 points per series, most of which the screen cannot show, and it does that on every refresh. A chart with a wildcard dimension and no filter draws every series that matches, which on a busy cluster is a wall of lines nobody can read. The charts that survive are the ones with a time shift for comparison, a filter at the dashboard level rather than per chart, and a resolution that matches the window. A chart is also the fastest way to write a detector, because the program you got right on screen is the program you paste into the detector. The habit worth building is naming the chart after the question it answers rather than the metric it plots, because a dashboard of metric names is a dashboard nobody opens.",
    "code": r"""# a chart program: filter, aggregate, publish
 data('cpu.utilization', filter=filter('service.name', 'checkout'))
   .mean(over='5m')
@@ -75,7 +103,7 @@ data('cpu.utilization').publish()
 # filter('service.name', '$service') where $service is a dashboard variable""",
    "lang": "js"},
   {"name": "Detectors: static, sudden change, historical anomaly",
-   "body": "A detector is a set of rules over a SignalFlow program. Each rule has a severity, a threshold, a duration, and a clear condition, and the detector decides which series the rule applies to. The three kinds worth knowing: static, where you name the number and the duration; sudden change, where the rule fires on the rate of change rather than the level, which catches a jump from a healthy baseline without knowing the baseline; and historical anomaly, where the platform learns the weekly shape of the series and fires when it departs from it. Every detector needs a clear condition, or it stays open after the problem is gone, and a duration that is long enough that a single scrape cannot open it. The failure mode is a detector on a wide series set, which opens one incident per pod and turns a small problem into a page storm.",
+   "body": "A detector is a set of rules over a SignalFlow program. Each rule has a severity, a threshold, a duration, and a clear condition, and the detector decides which series the rule applies to. The three kinds worth knowing: static, where you name the number and the duration; sudden change, where the rule fires on the rate of change rather than the level, which catches a jump from a healthy baseline without knowing the baseline; and historical anomaly, where the platform learns the weekly shape of the series and fires when it departs from it. Every detector needs a clear condition, or it stays open after the problem is gone, and a duration that is long enough that a single scrape cannot open it. The failure mode is a detector on a wide series set, which opens one incident per pod and turns a small problem into a page storm. The other failure is a detector that measures the average, because an average hides the one pod that is on fire while it drags the rest down with it.",
    "code": r"""# the program a detector runs, with the condition attached
 data('cpu.utilization', filter=filter('service.name', 'checkout'))
   .mean(over='5m')
@@ -100,8 +128,78 @@ resource "signalfx_detector" "checkout_cpu" {
   }
 }""",
    "lang": "bash"},
+  {"name": "Alert routing: who hears about it, and when",
+   "body": "A detector decides that something is wrong. Routing decides whether a person finds out. In this product a detector rule names a notification target, which is a team or a set of integrations: email, a webhook, PagerDuty, Splunk On-Call. Teams are the unit that matters, because a team is who gets paged, and a detector with no team is a chart with a red border. The routing decisions that keep a rotation sane are: one detector per symptom rather than per metric, severities that mean something (critical pages, warning does not), and a rule for who receives what so that a database detector does not wake the frontend team. The other half is silence: a maintenance window or a mute on a detector, with an end time, because a mute without one is the same as a deleted alert that nobody remembers deleting. The measure of the whole chain is the page-to-acknowledge time, and the number of alerts that nobody acted on, which is the number that predicts whether the next real one is ignored.",
+   "code": r"""# the notification target is a team, and the detector names it
+resource "signalfx_detector" "checkout_errors" {
+  name = "checkout error rate"
+  program_text = <<-EOF
+    errors = data('service.request.duration.nanoseconds.count',
+                  filter=filter('sf_service','checkout') and filter('sf_error','true')).sum()
+    total  = data('service.request.duration.nanoseconds.count',
+                  filter=filter('sf_service','checkout')).sum()
+    rate = (errors / total).scale(100)
+    detect(when(rate > 1, lasting='5m')).publish('critical')
+  EOF
+  rule {
+    detect_label  = "critical"
+    severity      = "Critical"
+    notifications = ["Team,Checkout", "Slack,checkout-alerts"]
+  }
+}
+
+# what a team actually has pointed at it, from the API
+curl -s -H "X-SF-Token: $API_TOKEN" \
+  "https://api.us1.signalfx.com/v2/team" | jq '.results[] | {name, id}'
+
+# and the mutes, which are the reason a page did not happen
+curl -s -H "X-SF-Token: $API_TOKEN" \
+  "https://api.us1.signalfx.com/v2/detector?limit=100" \
+  | jq '.results[] | select(.mute != null) | {name, muted: .mute}'
+# any detector muted with no end date is an alert you have silently deleted""",
+   "lang": "bash"},
+  {"name": "The Terraform provider: dashboards and detectors as code",
+   "body": "Every object you click together in the console has a Terraform resource, and the ones that matter are detectors, teams, dashboard groups, dashboards and muting rules. The reason to use the provider is not tidiness. It is that a detector changed by hand during an incident has no record of who changed it or why, and a dashboard that only exists in the console cannot be recreated when someone deletes it. With the provider, the program text, the thresholds and the notification targets live in a repository, so a change is a pull request with a diff and a review, and an accidental deletion is a revert. The workflow has three habits that keep it honest. Import the existing objects first, so the first apply does not duplicate everything you already have. Keep the token out of the state file by passing it as a variable from the environment. And plan before apply on every change, because the provider will tell you that a detector is going to be replaced when you expected it to be updated.",
+   "code": r"""terraform {
+  required_providers {
+    signalfx = { source = "splunk-terraform/signalfx" }
+  }
+}
+
+variable "sfx_token" { sensitive = true }
+
+provider "signalfx" {
+  auth_token = var.sfx_token        # TF_VAR_sfx_token, never in the repo
+}
+
+resource "signalfx_team" "checkout" {
+  name        = "Checkout"
+  description = "Owns checkout and payment"
+  notifications_critical = ["Email,checkout-oncall@example.com"]
+}
+
+resource "signalfx_detector" "checkout_latency" {
+  name      = "checkout latency p95"
+  team      = signalfx_team.checkout.id
+  program_text = <<-EOF
+    signal = data('service.request.duration.nanoseconds.p95',
+                  filter=filter('sf_service','checkout')).mean(over='5m')
+    detect(when(signal > 800000000, lasting='10m')).publish('critical')
+  EOF
+  rule {
+    detect_label  = "critical"
+    severity      = "Critical"
+    notifications = ["Team,Checkout"]
+  }
+}
+
+# bring what already exists under management, before the first apply
+# terraform import signalfx_detector.checkout_latency <detector-id>
+# terraform plan     # expect no changes for an imported object
+# terraform apply""",
+   "lang": "bash"},
   {"name": "APM: traces, the service map and tag spotlight",
-   "body": "The APM side of the product instruments services with the Splunk OpenTelemetry distribution, collects spans, and stitches them into traces with a service map on top. Splunk's differentiator is that it keeps full fidelity traces rather than sampling, which means a slow request you saw in an incident is still there when you look an hour later. The service map is built from the parent child relationships in those spans, so it shows which services call which, with latency and error rate on the edges. Tag Spotlight lets you ask which tag value correlates with errors, which is how you get from a broken endpoint to the customer tier or the region that is failing. The failure that matters is the same one as in any tracing system: a service without instrumentation breaks the trace at its boundary, and the first service in the path takes the blame for everything downstream.",
+   "body": "The APM side of the product instruments services with the Splunk OpenTelemetry distribution, collects spans, and stitches them into traces with a service map on top. Splunk's differentiator is that it keeps full fidelity traces rather than sampling, which means a slow request you saw in an incident is still there when you look an hour later. The service map is built from the parent child relationships in those spans, so it shows which services call which, with latency and error rate on the edges. Tag Spotlight lets you ask which tag value correlates with errors, which is how you get from a broken endpoint to the customer tier or the region that is failing. The failure that matters is the same one as in any tracing system: a service without instrumentation breaks the trace at its boundary, and the first service in the path takes the blame for everything downstream. So the first question in any APM investigation is which services in the path have no spans at all, because that gap explains more slow requests than any single span does.",
    "code": r"""# what the APM side has for a service, from the API
 curl -s -H "X-SF-Token: $API_TOKEN" \
   "https://api.us1.signalfx.com/v2/apm/trace?limit=3&service=checkout" | jq '.traces[].duration'
@@ -119,8 +217,46 @@ data('service.request.duration.nanoseconds.count')
 # and the question Tag Spotlight answers: which tag value correlates with errors
 # error rate by http.status_code, by customer.tier, by cloud.region""",
    "lang": "js"},
+  {"name": "Profiler: from a slow span to the hot stack",
+   "body": "A trace tells you which span was slow. A profiler tells you which line of code inside it was burning the CPU, and the two together are the difference between a guess and a fix. The mechanism is sampling: a profiler interrupts the process many times a second, records the stack of every thread, and aggregates the stacks into a flame graph where the width of a frame is the share of samples that were inside it. Sampling is why the overhead is small enough to leave on, and why a single sample means nothing while ten thousand are a measurement. Always-on profiling keeps that running continuously and joins the stacks to the spans in flight, so you can open a slow trace and read the frames that were on the CPU during it. Two things break it. Symbol files or debug information missing, which gives you addresses instead of function names, and a language runtime whose profiler is not supported, which gives you an empty profile rather than an error. The first question about a profile is always how many samples it contains.",
+   "code": r"""# the mechanism an always-on profiler runs: sample the stacks, aggregate by frame
+import collections, sys, threading, time, traceback
+
+samples = collections.Counter()
+stop = threading.Event()
+
+def sample_stacks():
+    me = threading.get_ident()
+    while not stop.is_set():
+        for ident, frame in sys._current_frames().items():
+            if ident == me:              # never count the sampler itself
+                continue
+            # the leaf frame is where the CPU was when the sample was taken
+            stack = traceback.extract_stack(frame)
+            if len(stack) > 1:
+                leaf = stack[-1]
+                samples["%s:%d %s" % (leaf.filename.split("/")[-1], leaf.lineno, leaf.name)] += 1
+        time.sleep(0.01)                 # 100 samples a second, negligible overhead
+
+def burn():
+    total = 0
+    for i in range(3_000_000):
+        total += i * i                   # the hot line you are looking for
+    return total
+
+t = threading.Thread(target=sample_stacks, daemon=True)
+t.start()
+burn()
+stop.set(); t.join(timeout=1)
+
+total_samples = sum(samples.values())
+for where, n in samples.most_common(3):
+    print("%5.1f%%  %s" % (100.0 * n / total_samples, where))
+# the frame with the largest share is the one to look at, and the sample count
+# is what makes the number a measurement rather than an anecdote""",
+   "lang": "py"},
   {"name": "The collector: receivers, processors and exporters",
-   "body": "The Smart Agent that SignalFx shipped is now the Splunk OpenTelemetry Collector, and the shape changed from configuration flags to a pipeline of three stages. Receivers produce metrics and traces: hostmetrics for CPU and disk, kubeletstats for containers, the prometheus receiver for anything that exposes an endpoint. Processors modify them in flight: batch to reduce requests, memory_limiter to stop the collector eating the node, filter to drop the series you do not want, and attributes to drop a dimension. Exporters send them out: signalfx for metrics, sapm or otlp for traces. The service section wires the three together into pipelines, and the agent runs as a daemon per host or a daemonset per cluster. The failure mode is a collector with no memory limiter and no filter: it forwards everything, including the dimensions nobody groups by, and the ingest bill reflects the default configuration rather than a decision.",
+   "body": "The Smart Agent that SignalFx shipped is now the Splunk OpenTelemetry Collector, and the shape changed from configuration flags to a pipeline of three stages. Receivers produce metrics and traces: hostmetrics for CPU and disk, kubeletstats for containers, the prometheus receiver for anything that exposes an endpoint. Processors modify them in flight: batch to reduce requests, memory_limiter to stop the collector eating the node, filter to drop the series you do not want, and attributes to drop a dimension. Exporters send them out: signalfx for metrics, sapm or otlp for traces. The service section wires the three together into pipelines, and the agent runs as a daemon per host or a daemonset per cluster. The failure mode is a collector with no memory limiter and no filter: it forwards everything, including the dimensions nobody groups by, and the ingest bill reflects the default configuration rather than a decision. The second failure is a config that validates but never starts, because a processor is named in a pipeline and not defined, which the validate command catches in a second.",
    "code": r"""# the three stages, and the two processors that stop most problems
 receivers:
   hostmetrics:
@@ -150,37 +286,12 @@ service:
 # validate before you deploy, which catches every typo
 otelcol validate --config=/etc/splunk/otel/config.yaml""",
    "lang": "bash"},
-  {"name": "Alert routing: who hears about it, and when",
-   "body": "A detector decides that something is wrong. Routing decides whether a person finds out. In this product a detector rule names a notification target, which is a team or a set of integrations: email, a webhook, PagerDuty, Splunk On-Call. Teams are the unit that matters, because a team is who gets paged, and a detector with no team is a chart with a red border. The routing decisions that keep a rotation sane are: one detector per symptom rather than per metric, severities that mean something (critical pages, warning does not), and a rule for who receives what so that a database detector does not wake the frontend team. The other half is silence: a maintenance window or a mute on a detector, with an end time, because a mute without one is the same as a deleted alert that nobody remembers deleting.",
-   "code": r"""# the notification target is a team, and the detector names it
-resource "signalfx_detector" "checkout_errors" {
-  name = "checkout error rate"
-  program_text = <<-EOF
-    errors = data('service.request.duration.nanoseconds.count',
-                  filter=filter('sf_service','checkout') and filter('sf_error','true')).sum()
-    total  = data('service.request.duration.nanoseconds.count',
-                  filter=filter('sf_service','checkout')).sum()
-    rate = (errors / total).scale(100)
-    detect(when(rate > 1, lasting='5m')).publish('critical')
-  EOF
-  rule {
-    detect_label  = "critical"
-    severity      = "Critical"
-    notifications = ["Team,Checkout", "Slack,checkout-alerts"]
-  }
-}
-
-# what a team actually has pointed at it, from the API
-curl -s -H "X-SF-Token: $API_TOKEN" "https://api.us1.signalfx.com/v2/team" | jq '.results[] | {name, id}'
-
-# and the mutes, which are the reason a page did not happen
-curl -s -H "X-SF-Token: $API_TOKEN" "https://api.us1.signalfx.com/v2/detector?limit=100"   | jq '.results[] | select(.detectorOrigins != null) | {name, muted: .mute}'
-# any detector muted with no end date is an alert you have silently deleted""",
-   "lang": "bash"},
   {"name": "Cost and cardinality: what to drop before you send it",
-   "body": "You pay for what you send and how many series it becomes, and the two controls are volume and cardinality. Volume is the easy one: a collection interval of ten seconds instead of thirty triples the number of data points for the same information, and most dashboards do not need that resolution. Cardinality is the harder one: dropping a dimension with ten thousand values can cut the series count by an order of magnitude without losing a question anyone asks, because nobody groups by container id. Metricization rules go the other way and let you turn high volume logs or events into a small number of metrics, which is often cheaper than shipping every event. The discipline is to review the series count by metric once a month, look at the top ten metrics by series, and ask for each dimension whether anyone has ever filtered or grouped by it.",
+   "body": "You pay for what you send and how many series it becomes, and the two controls are volume and cardinality. Volume is the easy one: a collection interval of ten seconds instead of thirty triples the number of data points for the same information, and most dashboards do not need that resolution. Cardinality is the harder one: dropping a dimension with ten thousand values can cut the series count by an order of magnitude without losing a question anyone asks, because nobody groups by container id. Metricization rules go the other way and let you turn high volume logs or events into a small number of metrics, which is often cheaper than shipping every event. The discipline is to review the series count by metric once a month, look at the top ten metrics by series, and ask for each dimension whether anyone has ever filtered or grouped by it. The one thing not to do is delete a metric to save money: a metric that nobody charts this month is the one you will want during the incident next month, while a dimension nobody groups by is safe to drop today.",
    "code": r"""# the top metrics by series count, which is where the bill is
-curl -s -H "X-SF-Token: $API_TOKEN"   "https://api.us1.signalfx.com/v2/metrictimeseries?limit=100"   | jq '[.results[] | {metric: .metric, dims: (.dimensions | length)}] | group_by(.metric)
+curl -s -H "X-SF-Token: $API_TOKEN" \
+  "https://api.us1.signalfx.com/v2/metrictimeseries?limit=100" \
+  | jq '[.results[] | {metric: .metric, dims: (.dimensions | length)}] | group_by(.metric)
         | map({metric: .[0].metric, series: length}) | sort_by(-.series) | .[0:10]'
 
 # the same information at a third of the volume
@@ -191,13 +302,36 @@ curl -s -H "X-SF-Token: $API_TOKEN"   "https://api.us1.signalfx.com/v2/metrictim
 #   metric_names: ["container_cpu_utilization"]   # replaced by the pod level metric
 
 # metricization: logs into a few metrics, instead of shipping every event
-curl -s -X POST -H "X-SF-Token: $API_TOKEN" -H 'Content-Type: application/json'   "https://api.us1.signalfx.com/v2/metricization-rule" -d '{
+curl -s -X POST -H "X-SF-Token: $API_TOKEN" -H 'Content-Type: application/json' \
+  "https://api.us1.signalfx.com/v2/metricization-rule" -d '{
   "name": "nginx status codes",
   "query": "source:nginx",
   "metricName": "nginx.requests",
   "dimensions": ["status", "upstream"],
   "aggregation": "count"
 }'""",
+   "lang": "bash"},
+  {"name": "Retention: how long each signal lives, and what you keep yourself",
+   "body": "Metrics, traces, logs and profiles have separate retention, set by the contract rather than by the detector, and the number differs per signal because the cost per point differs. The engineering consequence is the part that gets missed: retention is a deadline on every question you plan to ask. A year-over-year comparison, a capacity plan, or an audit of last quarter cannot be answered from a signal that keeps ninety days, and no query fixes that after the fact. So the design is to decide, per signal, what you need at full resolution for how long, what you need as a rollup forever, and what you will export and own. Rollups are cheap because they are small: an hourly mean for a year is 8,760 points per series, which is a file rather than a database. The other half is resolution: the store keeps recent data at full resolution and older data coarser, so a chart over last quarter is a different query from a chart over the last hour, and reading it as if it were the same is how a spike disappears.",
+   "code": r"""# decide with numbers: points per series, at two resolutions, for a year
+SERIES=2400            # the series count for one service, measured above
+for RES in 10 60; do
+  POINTS=$(( 365 * 24 * 60 / RES ))
+  echo "resolution ${RES}s: $POINTS points/series, $(( POINTS * SERIES )) points total"
+done
+# 10s: 3,153,600 points/series and 7.5 billion points for one service
+# 60s:   525,600 points/series and 1.2 billion: the rollup is the difference
+
+# what you keep forever: a daily and an hourly rollup, exported as a file
+curl -s -H "X-SF-Token: $API_TOKEN" \
+  "https://api.us1.signalfx.com/v2/metrictimeseries?query=metric%3Dcpu.utilization" \
+  | jq '.count'
+# write the rollup to object storage you control, one row per hour per series
+
+# and the query that matches the age of the data
+data('cpu.utilization', filter=filter('service.name','checkout'))
+  .mean(over='1h')
+  .publish(label='hourly mean, 90 days')""",
    "lang": "bash"},
  ],
 }
