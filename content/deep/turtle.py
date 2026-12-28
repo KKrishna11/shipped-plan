@@ -133,6 +133,41 @@ for _ in range(36):
 # hide the cursor when the marks are the point
 t.hideturtle()""",
    "lang": "py"},
+  {"name": "Performance limits: what the canvas can hold, and how to measure it",
+   "body": "Turtle keeps every mark as a retained item on a Tk canvas, so the cost of a drawing is the number of items, not the number of pixels. A few thousand segments draw in well under a second; tens of thousands make the window sluggish, make every screen update slower, and climb in memory because each item holds its coordinates. Three settings and one habit keep a drawing inside that budget. tracer(0) with a single update removes the redraw per command, which is where most of the time goes. Fewer, longer segments do the same work with fewer items: a circle drawn with a large steps value is a polygon with that many items, and goto between known points beats a hundred tiny forwards. And the turtle itself can be hidden, which removes one item and the cursor redraw. The habit is to measure instead of guessing: time the drawing, and count the canvas items, because those two numbers tell you whether the problem is arithmetic or rendering, and only one of them is fixed by a faster loop.",
+   "code": r"""import time
+import turtle
+
+screen = turtle.Screen()
+t = turtle.Turtle()
+t.speed(0)
+screen.tracer(0)                 # no redraw per command: the biggest single win
+
+start = time.perf_counter()
+for i in range(2000):
+    t.forward(i * 0.2)
+    t.right(59)
+screen.update()                  # one redraw for the whole drawing
+elapsed = time.perf_counter() - start
+
+canvas = screen.getcanvas()
+items = len(canvas.find_all())   # one item per segment, plus the turtle
+print("segments drawn: 2000, canvas items: %d, %.2fs" % (items, elapsed))
+
+# the same shape with a quarter of the items: fewer, longer segments
+t.reset(); t.hideturtle()
+screen.tracer(0)
+for i in range(0, 2000, 4):
+    t.goto(i * 0.2, i * 0.05)
+screen.update()
+print("canvas items now: %d" % len(screen.getcanvas().find_all()))
+
+# and the check that says the drawing is the limit, not the loop
+start = time.perf_counter()
+for i in range(2000):
+    t.forward(0)                 # arithmetic only, no new items
+print("2000 empty iterations: %.4fs" % (time.perf_counter() - start))""",
+   "lang": "py"},
   {"name": "Events, keys and a program that responds",
    "body": "Turtle is not only drawing: the screen dispatches events, so a program can respond to keys and clicks. onkey binds a function to a key name, listen makes the window receive key events, and onclick or onscreenclick gives you the coordinates of a click. That is enough to build the classic turtle games: a player that moves with arrow keys, a target that moves when clicked, a race where several turtles advance by random amounts. The structure matters more than the API: the handlers change state, and a loop or a timer redraws. With tracer on, the redraw happens automatically; with tracer off, you call update yourself. This is the same event loop idea as any GUI toolkit, which is why turtle is a reasonable first encounter with event driven programming. The habit to build is that handlers stay small and only change state, while a loop or a timer does the drawing, because a handler that draws a long figure blocks the window exactly as a slow callback blocks a tkinter application.",
    "code": r"""import turtle
@@ -157,6 +192,48 @@ def place(x, y):
 screen.onscreenclick(place)
 
 screen.mainloop()""",
+   "lang": "py"},
+  {"name": "Multiple turtles: clones, roles and a race",
+   "body": "One turtle is a pen, several turtles are actors, and the difference is the moment turtle stops being a drawing tool and becomes a simulation. Each Turtle() instance keeps its own position, heading, pen and colour, and they all draw on the same screen. clone() copies the current turtle's shape and state, which is how you make a set of identical agents without repeating the setup. The trap that catches everyone is the module level functions: turtle.forward(10) moves the default turtle, not the object you created, so a program that mixes the two moves two different cursors and the drawing looks possessed. The second trap is speed, because every turtle is another canvas item to redraw, so a race of five is fine and a swarm of five hundred needs tracer(0) and a redraw per frame rather than per move. The use that teaches the most is a race: several turtles, random steps, a finish line, and a winner printed at the end, because it needs state per turtle, a loop, a random number and a condition all at once.",
+   "code": r"""import random
+import turtle
+
+screen = turtle.Screen()
+screen.setup(width=600, height=400)
+screen.tracer(0)                         # redraw once per frame, not per move
+
+track = turtle.Turtle(visible=False)     # the finish line is a turtle too
+track.penup(); track.goto(250, -180); track.pendown()
+track.left(90)
+for _ in range(9):                       # a dashed finish line
+    track.forward(20); track.penup(); track.forward(20); track.pendown()
+
+runners = []
+colours = ['crimson', 'navy', 'seagreen', 'orange', 'purple']
+for i, colour in enumerate(colours):
+    r = turtle.Turtle(shape='turtle')
+    r.color(colour)
+    r.penup()
+    r.goto(-280, 160 - i * 60)
+    runners.append(r)
+
+# clone() is the other way to make an actor: a copy of the current state
+leader = turtle.Turtle(shape='turtle')
+leader.penup(); leader.goto(-280, -160)
+follower = leader.clone()
+follower.color('grey')
+
+winner = None
+while winner is None:
+    for r in runners:
+        r.forward(random.randint(1, 12))
+        if r.xcor() >= 250:
+            winner = r.pencolor()
+            break
+    screen.update()                      # one redraw for the whole frame
+
+print('winner:', winner)
+screen.exitonclick()""",
    "lang": "py"},
   {"name": "Colour, fills and text",
    "body": "Colour in turtle has two channels: the pen colour and the fill colour, set together with color(pencolor, fillcolor) or separately. A filled shape needs begin_fill before the outline and end_fill after it, and the fill follows the path the turtle walked, which is why a shape drawn with penup has no fill. Colour can be a name, a hex string or an rgb tuple, and the range for rgb depends on the colour mode, which is a common source of wrong colours when values are passed in the wrong scale. Text is written with write, with a font tuple and an alignment, and it is drawn at the turtle's position like any other mark. These are the details that separate a diagram from a doodle, and they are also the first place a learner meets the idea of an API with options rather than a single command. The practical test of a legible figure is whether it survives being printed in greyscale: a fill that looked distinct in colour becomes the same grey as the outline, and a label that sat on a light background disappears entirely.",
@@ -242,8 +319,18 @@ screen.update()"""},
      "code": r"""t.hideturtle()"""},
     {"text": "Measure it, so the improvement is a number rather than a feeling.",
      "code": r"""import time
+import turtle
+
+screen = turtle.Screen()
+t = turtle.Turtle()
+t.speed(0)
+
 start = time.perf_counter()
-# ... drawing ...
+screen.tracer(0)
+for i in range(400):
+    t.forward(i * 0.6)
+    t.right(59)
+screen.update()
 print(f'{time.perf_counter() - start:.2f}s')"""},
    ],
    "final": "Animation was on for every one of four hundred segments. speed(0) plus tracer(0) with a single update turns a four minute drawing into a fraction of a second, and the measurement is what stops the setting being removed by accident. It is worth printing the time next to the drawing in the lesson notes, because a number is more convincing than an instruction."},
@@ -264,7 +351,14 @@ print(f'{time.perf_counter() - start:.2f}s')"""},
     {"text": "Print the position and heading at the start and end of a call to prove the restore works, rather than reading the code again.",
      "code": r"""def branch(length, depth):
     start = (t.xcor(), t.ycor(), t.heading())
-    # ... drawing ...
+    if depth > 0 and length >= 5:
+        t.forward(length)
+        t.right(30)
+        branch(length * 0.7, depth - 1)
+        t.left(60)
+        branch(length * 0.7, depth - 1)
+        t.right(30)
+        t.backward(length)
     end = (t.xcor(), t.ycor(), t.heading())
     assert all(abs(a - b) < 1e-6 for a, b in zip(start, end)), (start, end)"""},
     {"text": "Reduce the depth to two or three while debugging, so the shape is small enough to reason about.",
