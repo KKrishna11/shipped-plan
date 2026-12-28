@@ -88,7 +88,11 @@ function counts(cats) {
       if (!seen[e.slug]) { seen[e.slug] = 1; if (e.hasPage) pages++; }
     });
   });
-  return { entries: entries, distinct: Object.keys(seen).length, pages: pages };
+  // how many of the sheet's skills actually have a full page written
+  var full = 0;
+  var deep = window.DEEP || {};
+  Object.keys(deep).forEach(function (k) { if (seen[k]) full++; });
+  return { entries: entries, distinct: Object.keys(seen).length, pages: pages, full: full };
 }
 
 function readCSV(url, bundled) {
@@ -102,7 +106,7 @@ function readCSV(url, bundled) {
       if (!cats || !cats.length) throw new Error("empty");
       return cats;
     });
-  // a hung request must not hold up the page: fail after 3s so the fallback runs
+  // a hung request must not hold the page: fail after 3s so the fallback runs
   return Promise.race([work, new Promise(function (_, reject) {
     setTimeout(function () { reject(new Error("timeout")); }, 3000);
   })]);
@@ -139,6 +143,7 @@ function findSkill(data, slug) {
 function coverageLine(c) {
   return '<p class="coverage"><b>' + c.entries + '</b> entries in the sheet · <b>' + c.distinct +
     '</b> distinct skills · <b>' + c.pages + '</b> with a page' +
+    (typeof c.full === "number" ? ' · <b>' + c.full + '</b> written in full' : '') +
     (c.pages < c.distinct ? ' · <span class="gap">' + (c.distinct - c.pages) + ' still to write</span>' : '') + "</p>";
 }
 
@@ -172,7 +177,7 @@ function viewHome(data) {
     '<ol class="stages">' + stages + "</ol>" +
     '<p class="small">The sheet decides what is covered. This order, and the writing on each page, is the site&rsquo;s own.</p>';
   document.title = "Shipped — every skill on the sheet, in the order that gets you hired";
-  document.getElementById("topbar-meta").textContent = data.counts.distinct + " skills";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=data.counts.distinct + " skills";})();
 }
 
 
@@ -291,7 +296,7 @@ function viewContents(data) {
   });
   render();
   document.title = "Every skill on the sheet — Shipped";
-  document.getElementById("topbar-meta").textContent = data.counts.entries + " entries";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=data.counts.entries + " entries";})();
 }
 
 function viewStage(data, n) {
@@ -312,7 +317,7 @@ function viewStage(data, n) {
       (st.n < data.stages.length ? '<a href="#/stage/' + (st.n + 1) + '">Stage ' + (st.n + 1) + " →</a>" : "") +
     "</div>";
   document.title = st.name + " — Shipped";
-  document.getElementById("topbar-meta").textContent = "Stage " + st.n;
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent="Stage " + st.n;})();
 }
 
 function part(no, label, body) {
@@ -359,7 +364,7 @@ function viewSkill(data, slug) {
     "</div>" +
     '<div class="pager"><a href="#/contents">Every skill</a><span class="spacer"></span><a href="#/portfolio">Portfolio →</a></div>';
   document.title = e.name + " — what it is, what still matters, what to build";
-  document.getElementById("topbar-meta").textContent = found.category;
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=found.category;})();
 }
 
 function viewPortfolio(data) {
@@ -391,7 +396,7 @@ function viewPortfolio(data) {
     "</section>" + body +
     '<div class="pager"><a href="#/contents">Every skill</a><span class="spacer"></span></div>';
   document.title = "Portfolio — Shipped";
-  document.getElementById("topbar-meta").textContent = items.length + " shipped";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=items.length + " shipped";})();
 }
 
 
@@ -632,7 +637,7 @@ function viewDeep(slug) {
   main.innerHTML = h;
   main.classList.add("deep-shell");
   document.title = p.title + " — Shipped";
-  document.getElementById("topbar-meta").textContent = minutes + " min read";
+  (function(){var tm=document.getElementById("topbar-meta")||document.querySelector(".topbar-meta");if(tm)tm.textContent=minutes + " min read";})();
   return true;
 }
 
