@@ -115,3 +115,13 @@ s("pytorch",
   "Tensors track their own gradients and you write the loop yourself, so every step is inspectable. The framework is small; the discipline of the loop, the checkpoint and the inference mode is the skill.",
   "A training harness with validation, best-checkpoint saving, early stopping and resume, plus a fine-tune of a pretrained backbone that has to beat a frozen baseline in measured numbers.",
   "The failures are inference without eval() and no_grad, saving the whole model instead of the state_dict, keeping loss tensors that hold the graph, and tuning the model while the dataloader is the bottleneck.")
+
+s("agent-frameworks",
+  "The agent loop, tool schemas, state and memory, graphs versus free-running loops, checkpoints and idempotency, approval gates, budgets and timeouts, and tracing and evals.",
+  "An agent is a loop around a model that can call your functions. The framework decides where the loop can be paused, what survives a crash, and what you can see when it goes wrong.",
+  [("Anthropic, building effective agents", "https://www.anthropic.com/engineering/building-effective-agents"),
+   ("LangGraph, persistence", "https://langchain-ai.github.io/langgraph/concepts/persistence/"),
+   ("OpenAI, function calling", "https://platform.openai.com/docs/guides/function-calling")],
+  "Most shipped agents are one model, four to eight tools and a state machine. Structure beats prompting once a process has steps that must not be skipped, money that needs a human, or a run that must survive a deploy.",
+  "A support agent with four tools, a step budget, an approval gate on the money tool, a trace per run, and a resume after a kill, plus fifty eval cases built from its own failures.",
+  "The failures are a loop with no step or cost ceiling, side effects that are not idempotent, tool output treated as instructions, and multi-agent designs where one agent with tools would have been enough.")
