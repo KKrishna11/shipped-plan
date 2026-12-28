@@ -639,3 +639,130 @@ WHERE o.status='paid' AND p.provider_id IS NULL;''',
 INTERVIEW_KINDS = [
  "system design", "fundamentals", "fundamentals", "practical", "debugging",
  "debugging", "debugging", "practical", "system design", "practical"]
+
+# the four standard interview concepts the page does not cover
+PAGE['concepts'] += [
+ {'name': '3-D Secure and SCA',
+  'body': "Strong customer authentication is a regulatory requirement in several markets and a risk tool everywhere: the issuer asks the customer to prove they are the cardholder, with a code, an app approval or a biometric, before the payment is authorised. In the card networks that is 3-D Secure, and the modern version does the check invisibly for most low-risk payments and challenges only the ones that need it, which is why the flow has three outcomes rather than two: frictionless success, a challenge the customer must complete, and a failure. The engineering shape is what matters. The authentication happens on the provider's page or in an iframe, never in your own form, and the result comes back as a token your server uses to authorise the payment. The customer can abandon mid-challenge, so the order stays pending and the webhook decides the outcome. And a challenge adds ten to thirty seconds to the pay tap, which is why it belongs in the latency budget rather than in a surprise.",
+  'code': r'''# the server creates the payment intent and tells the client whether a challenge is needed
+import stripe
+
+def create_payment(order) -> dict:
+    intent = stripe.PaymentIntent.create(
+        amount=order.total_minor,
+        currency=order.currency,
+        customer=order.customer_stripe_id,
+        payment_method_types=["card"],
+        payment_method_options={"card": {"request_three_d_secure": "automatic"}},
+        metadata={"order_id": order.id},
+        idempotency_key=f"order-{order.id}",          # one intent per order, however often retried
+    )
+    return {"client_secret": intent.client_secret,
+            "needs_action": intent.status == "requires_action"}   # the challenge, not a failure
+
+# and the authoritative outcome, whichever way the challenge went
+def on_webhook(event: dict) -> None:
+    intent = event["data"]["object"]
+    order_id = intent["metadata"]["order_id"]
+    if event["type"] == "payment_intent.succeeded":
+        mark_paid(order_id, intent["id"])
+    elif event["type"] in ("payment_intent.payment_failed", "payment_intent.canceled"):
+        mark_failed(order_id, intent.get("last_payment_error", {}).get("code", "unknown"))''',
+  'lang': 'python'},
+ {'name': 'PCI scope and card data',
+  'body': "The card networks' security standard applies to every system that stores, processes or transmits card data, and the cheapest way to comply is to make sure your systems never touch it. The pattern is tokenisation at the provider: the browser sends the card details directly to the provider's hosted field, the provider returns a token, and your server only ever sees the token, the last four digits and the brand. That keeps the heavy requirements off your infrastructure, and it is why a checkout that posts a card number to your own API is a decision to take on the full audit. Two further rules matter in practice. Never log the request body on a payment endpoint, because a card number in a log is a card number in scope. And be careful with the pieces that creep in: a saved card is a token, a refund is an API call, but a screenshot of a card in a support ticket is card data, and so is a CSV export from a provider dashboard.",
+  'code': r'''# hosted fields: the browser talks to the provider, the server only ever sees a token
+import re
+import stripe
+
+CARD_IN_TEXT = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+
+def redact(payload: dict) -> dict:
+    """Nothing that looks like a card number reaches a log, a queue or a support tool."""
+    out = {}
+    for k, v in payload.items():
+        if isinstance(v, str):
+            out[k] = CARD_IN_TEXT.sub("[card]", v)
+        elif isinstance(v, dict):
+            out[k] = redact(v)
+        else:
+            out[k] = v
+    return out
+
+def pay(order, token: str) -> dict:
+    # token comes from the provider's hosted field: the PAN never touched this server
+    intent = stripe.PaymentIntent.create(
+        amount=order.total_minor, currency=order.currency,
+        payment_method=token, confirm=True,
+        idempotency_key=f"order-{order.id}")
+    # store only what you are allowed to store and what support actually needs
+    save_payment_ref(order.id, intent.id, intent.charges.data[0].payment_method_details.card.last4)
+    return redact({"status": intent.status, "intent": intent.id})''',
+  'lang': 'python'},
+ {'name': 'Fraud and risk checks',
+  'body': "Fraud checks run between the customer tapping pay and the money being captured, and the design question is what a blocked order costs versus a fraudulent one. Three signals do most of the work: velocity, the same card or address or device trying many orders quickly; mismatch, a billing country, a shipping country and an IP that do not agree; and history, a new account with a high-value order and a first-time card. The provider's own risk score covers a lot of this, and its rules engine lets you decide per outcome: allow, review, block. The pattern that works is to allow the clear ones, hold the ambiguous ones for review, and block only what is clearly bad, because a false block loses a customer permanently while a review costs a few hours. Two rules: never tell the customer why they were declined in detail, since that is a guide for the next attempt, and make the review queue a real queue with an SLA, because a held order that nobody reviews is a cancelled order with extra steps.",
+  'code': r'''# allow, review or block, with the reasons recorded and the queue actually worked
+from dataclasses import dataclass
+
+@dataclass
+class Signals:
+    orders_last_hour: int
+    billing_country: str
+    shipping_country: str
+    ip_country: str
+    account_age_days: int
+    amount_minor: int
+    card_seen_before: bool
+
+def assess(s: Signals) -> tuple[str, list[str]]:
+    reasons = []
+    if s.orders_last_hour > 3:
+        reasons.append("velocity")
+    if len({s.billing_country, s.shipping_country, s.ip_country}) > 1:
+        reasons.append("country_mismatch")
+    if s.account_age_days < 1 and s.amount_minor > 500000:
+        reasons.append("new_account_high_value")
+    if not s.card_seen_before and s.amount_minor > 200000:
+        reasons.append("new_card")
+
+    if "velocity" in reasons or len(reasons) >= 3:
+        return "block", reasons
+    if reasons:
+        return "review", reasons          # a person decides, with an SLA on the queue
+    return "allow", reasons
+
+print(assess(Signals(1, "IN", "IN", "IN", 400, 129900, True)))
+print(assess(Signals(5, "IN", "AE", "NL", 0, 800000, False)))''',
+  'lang': 'python'},
+ {'name': 'Testing with sandbox and test cards',
+  'body': "A payment integration is tested against the provider's sandbox with the provider's test cards, and the point of the exercise is the failure paths rather than the happy one. The sandbox gives you deterministic cards: one that always succeeds, one that is declined, one that requires authentication, one that fails after authorisation. Each of those is a scenario your order state machine has to handle, and the one people forget is the asynchronous one, where the customer never returns to your success page and the only signal is a webhook. Two habits make the tests worth having. Drive the webhook directly rather than through the browser, since the webhook is the authoritative event and a test that only covers the redirect proves nothing about the order that matters. And test the duplicate webhook, because the provider retries and a handler that is not idempotent will mark an order paid twice or ship it twice.",
+  'code': r'''# the failure paths, driven through the provider's sandbox and the webhook handler
+import pytest
+import stripe
+
+CARDS = {
+    "success":        "4242424242424242",
+    "declined":       "4000000000000002",
+    "needs_3ds":      "4000002500003155",
+    "fails_on_capture": "4000000000000341",
+}
+
+@pytest.mark.parametrize("case,expected_state", [
+    ("success", "paid"),
+    ("declined", "payment_failed"),
+    ("needs_3ds", "requires_action"),
+])
+def test_checkout_paths(case, expected_state, order, api, provider):
+    token = provider.tokenise(CARDS[case])
+    resp = api.post("/checkout/pay", json={"order_id": order.id, "token": token})
+    assert resp.status_code in (200, 402)
+    assert api.get(f"/orders/{order.id}").json()["state"] == expected_state
+
+def test_webhook_is_idempotent(api, order, provider):
+    event = provider.webhook_event("payment_intent.succeeded", order.id)
+    api.post("/webhooks/payments", json=event)
+    api.post("/webhooks/payments", json=event)          # the provider retries: same event twice
+    assert api.get(f"/orders/{order.id}").json()["state"] == "paid"
+    assert api.get(f"/orders/{order.id}/shipments").json()["count"] == 1''',
+  'lang': 'python'},
+]
