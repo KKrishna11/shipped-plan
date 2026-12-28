@@ -460,3 +460,43 @@ DIAGRAMS["multimodal-llms"] = {"concept": {
         ),
     },
 }}
+DIAGRAMS["model-selection-and-inference-optimization"] = {"concept": {
+    "Cascades: small first, escalate the hard ones": {
+        "svg": chain([
+            {"t": "Request", "s": "a ticket, a question, a message", "f": "fails here: no eval set, so nobody knows what good looks like"},
+            {"t": "Small model", "s": "answers 85-90% of traffic", "f": "fails here: it is confidently wrong and the confidence check passes"},
+            {"t": "Confidence and validation", "s": "schema check, threshold, rule checks", "f": "fails here: threshold set by feel, so escalation is 3% or 40%"},
+            {"t": "Escalate the rest", "s": "the expensive model sees only the hard cases", "f": "fails here: escalation rate creeps and the saving disappears"},
+            {"t": "Cost and quality", "s": "measured per thousand, not per token", "f": "fails here: nobody watches the rate, so the bill drifts back up"},
+            {"t": "Dashboard", "s": "escalation rate, accuracy, cost per thousand", "f": "fails here: a prompt change moves the rate and no alert fires"},
+        ]),
+        "caption": "A cascade, and the six places it stops saving money.",
+        "steps": steps(
+            ("Request", "is whatever the product sends, at the length it really is", "one prompt with the real system rules and context", "the eval set was built from short demo inputs, so the cost and accuracy numbers do not survive real prompts: sample from production"),
+            ("Small model", "answers the easy majority at a fraction of the price", "a label or an answer plus a confidence signal", "the small model is confidently wrong on a category it never saw, and no threshold catches it: validate the output against rules, not just confidence"),
+            ("Confidence and validation", "decides whether this answer is good enough to send", "a boolean and a reason", "the threshold was set by feel, so escalation is either 3 percent (and quality suffers) or 40 percent (and the saving vanishes): calibrate it against the eval set"),
+            ("Escalate", "sends only the hard cases to the expensive model", "the same request, to a second model", "escalation creeps upward as traffic shifts, and the bill returns to where it started: alert on the rate, not just on cost"),
+            ("Cost and quality", "are measured together, per thousand requests, at p95 latency", "a table someone can act on", "cost per token looks fine while output length grows: track input and output tokens separately and cap max_tokens"),
+            ("Dashboard", "shows the escalation rate next to accuracy and cost, so a change is visible", "one number per concern, alerting on the rate", "a prompt edit moves the small model's confidence and nobody notices for a month: alert on the escalation rate as a regression signal"),
+        ),
+    },
+    "Cost per thousand, at the latency you promised": {
+        "svg": chain([
+            {"t": "Input tokens", "s": "system, examples, retrieved, history", "f": "fails here: retrieved context grows to 5k tokens per call"},
+            {"t": "Input price", "s": "per million tokens, per model", "f": "fails here: model swapped for quality, price 20x"},
+            {"t": "Output tokens", "s": "the answer, capped", "f": "fails here: no max_tokens, so answers ramble"},
+            {"t": "Output price", "s": "usually several times input", "f": "fails here: treated as the same cost as input"},
+            {"t": "Volume", "s": "requests per month, at real lengths", "f": "fails here: volume estimated from a demo week"},
+            {"t": "Cost per thousand", "s": "the number the product owner sees", "f": "fails here: reported per token, which nobody can act on"},
+        ]),
+        "caption": "The arithmetic of an LLM bill, and where it goes wrong.",
+        "steps": steps(
+            ("Input tokens", "carry the rules, examples, retrieved context and history", "one count per request, logged", "retrieved context quietly grows from 3k to 5k tokens and nobody notices until the invoice: log the split per request and alert on p95"),
+            ("Input price", "is per million tokens and varies by an order of magnitude across models", "a multiplier on every call", "a model swap for two points of quality multiplies the input cost by twenty: put the price in the decision table, not in the release notes"),
+            ("Output tokens", "are the answer the user reads", "a second count, capped by max_tokens", "without a cap, a chatty model writes 600 tokens where 200 would do, at several times the price: cap it and measure how often it hits the cap"),
+            ("Output price", "is usually higher per token than input", "a larger multiplier than most people assume", "a team optimises the prompt and leaves the output unbounded: the cheaper lever is often the shorter answer"),
+            ("Volume", "is the number of calls per month at the real lengths", "a multiplication", "volume estimated from a demo week undercounts by 4x in a festival month: use last month's real counts and add headroom"),
+            ("Cost per thousand", "is the figure that lets a product owner compare this to a server", "one number, with p95 next to it", "reported per token, it means nothing to the person who signs off: convert to cost per thousand at your real lengths, every time"),
+        ),
+    },
+}}
