@@ -100,8 +100,8 @@ UPDATE accounts SET balance = balance - 100 WHERE id = 1;
 COMMIT;
 
 -- the deadlock: two sessions, opposite order
--- session A: UPDATE accounts SET ... WHERE id = 1;  then id = 2
--- session B: UPDATE accounts SET ... WHERE id = 2;  then id = 1
+-- session A: UPDATE accounts SET balance = balance - 100 WHERE id = 1; then id = 2
+-- session B: UPDATE accounts SET balance = balance - 100 WHERE id = 2; then id = 1
 -- ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction
 -- fix: always touch rows in id order, and retry the whole transaction on 1213
 
@@ -159,7 +159,197 @@ ALTER TABLE orders ADD CONSTRAINT fk_courier FOREIGN KEY (courier_id)  -- 3. enf
 -- watch for the lock wait while any of this runs
 SELECT * FROM sys.innodb_lock_waits\\G''',
    'lang': 'sql'},
- ],
+  {'name': 'Selectivity, cardinality and why the optimizer ignores your index',
+   'body': 'Selectivity is how many distinct values a column has relative to the rows: a unique id is highly selective, a boolean is not. The optimizer uses that, plus the distribution of values, to choose between an index and a full scan, and it is usually right. A condition that matches a large fraction of the table is cheaper to answer by reading the table than by walking an index and then fetching rows, which is why an index on a status column with three values sits unused while a query for one of them scans. Cardinality also explains the surprise on a composite index: the order of the columns decides how much of the tree a prefix can prune. When an index exists and is not used, read EXPLAIN rather than assuming a bug, then check the statistics with ANALYZE TABLE, because a stale histogram makes a good index look useless.',
+   'lang': 'sql',
+   'code': r"""-- how selective is the column? close to 1 is good, close to 0 is not
+SELECT
+  COUNT(DISTINCT status) / COUNT(*) AS status_selectivity,
+  COUNT(DISTINCT customer_id) / COUNT(*) AS customer_selectivity
+FROM orders;
+
+-- status_selectivity 0.0003 (three values), customer_selectivity 0.41
+
+EXPLAIN SELECT * FROM orders WHERE status = 'shipped';
+-- type: ALL, rows: 4200000  -> a scan is cheaper than 4M index lookups
+
+EXPLAIN SELECT * FROM orders WHERE customer_id = 42;
+-- type: ref, key: idx_customer, rows: 12  -> the index earns its keep
+
+-- refresh the statistics the optimizer reasons about
+ANALYZE TABLE orders;"""},
+  {'name': 'The N+1 query, and how to see it before a user does',
+   'body': 'An ORM makes a list query and then a second query per row, so a page that shows twenty orders issues twenty one statements. It works fine on a developer machine with fifty rows and collapses at ten thousand, because the cost is round trips rather than bytes. The fix is to fetch the related rows in one query and join them in memory, which is a join or an IN query depending on the ORM. The way to find it is to count statements per request rather than to guess: enable the general log for a minute, or read the ORM query log in a test, and assert a budget. A test that fails when a page exceeds three statements catches the next N+1 the week it is written, which is cheaper than finding it in a production profile six months later.',
+   'lang': 'python',
+   'code': r"""# the N+1: one query for the page, one per order
+orders = db.query("SELECT * FROM orders WHERE customer_id = %s LIMIT 20", (cid,))
+for o in orders:
+    o.lines = db.query("SELECT * FROM order_line WHERE order_id = %s", (o.id,))
+# 21 round trips for one page
+
+# the fix: two queries, joined in memory
+orders = db.query("SELECT * FROM orders WHERE customer_id = %s LIMIT 20", (cid,))
+ids = [o["id"] for o in orders]
+lines = db.query(
+    "SELECT * FROM order_line WHERE order_id IN (%s)" % ",".join(["%s"] * len(ids)), ids)
+by_order = {}
+for line in lines:
+    by_order.setdefault(line["order_id"], []).append(line)
+for o in orders:
+    o["lines"] = by_order.get(o["id"], [])
+
+# and a test that keeps it honest
+assert db.statement_count() <= 3, "this page has an N+1 again\""""},
+  {'name': 'MVCC, the undo log, and what a long transaction costs',
+   'body': 'InnoDB does not block readers with writers: each row carries hidden transaction information, and a consistent read reconstructs an older version from the undo log. That is why a plain SELECT under REPEATABLE READ sees a snapshot rather than the latest committed rows, and why a reader never waits for a writer. The bill arrives with a long running transaction, because the undo versions it can still see must be kept, so the undo log grows, purge falls behind, and every query pays for the history. A transaction left open by an idle connection in a pool is the usual cause. The numbers to watch are the transaction age and the history list length, and the fix is almost always to shorten the transaction rather than to add memory.',
+   'lang': 'sql',
+   'code': r"""-- who is holding history open, and for how long
+SELECT trx_id, trx_state, trx_started,
+       TIMESTAMPDIFF(SECOND, trx_started, NOW()) AS age_s,
+       trx_rows_locked, trx_query
+FROM information_schema.innodb_trx
+ORDER BY trx_started
+LIMIT 5;
+
+-- history list length: versions kept alive for old snapshots
+SHOW ENGINE INNODB STATUS;
+-- History list length 1842331   -> purge is far behind
+
+-- the transaction that caused it: an app that opened one and then
+-- called an external API before committing
+-- KILL 41207;   -- last resort, after the query above names it"""},
+  {'name': 'Redo log, binlog and what durability actually promises',
+   'body': 'Two logs with two jobs. The redo log is InnoDB crash recovery: a committed transaction is durable when its redo record is flushed, and innodb_flush_log_at_trx_commit decides whether that happens on every commit, once a second, or not at all. The binary log is statement level replication and point-in-time recovery: it is what a replica replays and what a backup restore rolls forward. A commit that is durable in the redo log can still be missing from a replica, which is the difference between a crash and a lagging read. Two settings matter in an interview. Set both flush modes to the safe value on anything holding money, and accept the throughput cost. And understand that sync_binlog plus innodb_flush_log_at_trx_commit is the pair that decides whether a power cut loses a second of commits.',
+   'lang': 'sql',
+   'code': r"""-- the two settings that decide how much a power cut can lose
+SHOW VARIABLES LIKE 'innodb_flush_log_at_trx_commit';   -- 1: flush on every commit
+SHOW VARIABLES LIKE 'sync_binlog';                       -- 1: flush the binlog per commit
+
+-- 1 and 1: a committed transaction survives a crash and is on the replica
+-- 2 and 0: faster, and up to a second of commits is gone after a crash
+
+-- what the binlog lets you do: replay from a backup to a moment
+-- mysqlbinlog --start-datetime='2026-12-01 09:00:00' \
+--   --stop-datetime='2026-12-01 09:04:00' binlog.000042 | mysql -u root -p app
+
+SHOW MASTER STATUS;
+-- File: binlog.000042  Position: 19384722"""},
+  {'name': 'Connection pooling and max_connections',
+   'body': 'A MySQL connection is a thread with a stack and a session state, so a few thousand of them cost memory and context switches, and max_connections is a ceiling that produces a hard error rather than a slow query. An application pool is the right shape: a small number of long lived connections reused across requests, sized to the database rather than to the request rate. The arithmetic that surprises people is that twenty app instances with a pool of twenty five is five hundred connections, which is already more than a mid sized instance wants. Size the pool from the work: connections equal to the cores serving queries, times a small factor, and queue in the application rather than in the database. A pool with a wait timeout and a leak detector is worth more than a bigger max_connections.',
+   'lang': 'sql',
+   'code': r"""SHOW VARIABLES LIKE 'max_connections';     -- 151 on a default install
+SHOW STATUS LIKE 'Threads_connected';     -- right now
+SHOW STATUS LIKE 'Threads_running';       -- actually executing, not idle
+SHOW STATUS LIKE 'Max_used_connections';  -- the high water mark since start
+
+-- who is connected, and from where
+SELECT user, host, COUNT(*) AS conns
+FROM information_schema.processlist
+GROUP BY user, host
+ORDER BY conns DESC;
+
+-- the pool on the application side: small, bounded, with a wait timeout
+# pool = Pool(minconn=2, maxconn=10, timeout=5)   # 20 instances -> 200 connections"""},
+  {'name': 'Buffer pool sizing and the working set',
+   'body': 'InnoDB reads and writes pages through the buffer pool, so a read that finds its page in memory is orders of magnitude cheaper than one that goes to disk. The size to aim for is the working set, the pages the application actually touches, not the size of the database. innodb_buffer_pool_size is the single most consequential setting on a dedicated server, and the mistake in both directions is common: too small and every query waits on IO, too large and the operating system has no memory for the rest of the process. Read the hit ratio and the pages read per second rather than guessing, and give the pool most of the memory on a database host that does nothing else. On a shared host, leave room for the connections, the replication threads and the OS page cache.',
+   'lang': 'sql',
+   'code': r"""SHOW VARIABLES LIKE 'innodb_buffer_pool_size';    -- bytes
+SHOW STATUS LIKE 'Innodb_buffer_pool_read_requests';   -- logical reads
+SHOW STATUS LIKE 'Innodb_buffer_pool_reads';           -- physical reads
+SHOW STATUS LIKE 'Innodb_buffer_pool_pages_free';
+
+-- hit ratio: keep this above 0.99 for an OLTP workload
+SELECT
+  ROUND(100 * (1 - (
+    (SELECT VARIABLE_VALUE FROM performance_schema.global_status
+      WHERE VARIABLE_NAME = 'Innodb_buffer_pool_reads') /
+    (SELECT VARIABLE_VALUE FROM performance_schema.global_status
+      WHERE VARIABLE_NAME = 'Innodb_buffer_pool_read_requests')
+  )), 3) AS hit_ratio_pct;
+
+-- pages free near zero plus a falling hit ratio means the pool is too small"""},
+  {'name': 'Partitioning, and when it is the wrong tool',
+   'body': 'Partitioning splits one table into physical pieces that share a definition, so a query with a partition key condition reads fewer pieces and a delete of old data can drop a partition instead of deleting rows. It is not a substitute for an index: a query without the partition key in the predicate opens every partition, which is slower than the unpartitioned table. The shapes that work are range by time, for a table that is read and pruned by date, and hash by a key with an even spread. The shapes that fail are hash by a column that is not in the query, and a range partition with a hot partition for today. The real win in most systems is the retention delete, because DROP PARTITION is instant and a million row DELETE holds locks and grows the undo log.',
+   'lang': 'sql',
+   'code': r"""CREATE TABLE events (
+  id BIGINT NOT NULL AUTO_INCREMENT,
+  created_at DATETIME NOT NULL,
+  kind VARCHAR(32) NOT NULL,
+  payload JSON,
+  PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (TO_DAYS(created_at)) (
+  PARTITION p2026_11 VALUES LESS THAN (TO_DAYS('2026-12-01')),
+  PARTITION p2026_12 VALUES LESS THAN (TO_DAYS('2027-01-01')),
+  PARTITION pmax VALUES LESS THAN MAXVALUE
+);
+
+-- retention is a metadata operation, not a million row delete
+ALTER TABLE events DROP PARTITION p2026_11;
+
+-- but a query without the partition key opens every partition
+EXPLAIN SELECT * FROM events WHERE kind = 'signup';
+-- partitions: p2026_11,p2026_12,pmax  -> three pieces, one table scan each"""},
+  {'name': 'Backup, restore and point in time recovery',
+   'body': 'A backup is only a backup if a restore has been timed and verified. Two kinds cover the ground. A logical dump such as mysqldump is portable, readable and slow to restore on a large database, which makes it right for small databases and for a single table. A physical backup copies the data files, which is what XtraBackup and the managed snapshot services do, and it restores in minutes rather than hours. Either one restores to a point in time only with the binary log, so the recovery procedure is a base backup plus a replay up to just before the mistake. Test that procedure on a real copy, because the failure mode is discovering at 3am that the restore needs a parameter nobody has, or that the binlogs expired last week.',
+   'lang': 'bash',
+   'code': r"""# logical: portable, slow on a big database, fine for one schema
+mysqldump --single-transaction --routines --triggers \
+  --source-data=2 app > app-2026-12-01.sql
+
+# physical: copy the files, restore in minutes (Percona XtraBackup)
+xtrabackup --backup --target-dir=/backups/base-2026-12-01 --user=backup
+xtrabackup --prepare --target-dir=/backups/base-2026-12-01
+
+# restore the base, then replay the binlog up to just before the mistake
+xtrabackup --copy-back --target-dir=/backups/base-2026-12-01
+mysqlbinlog --stop-datetime='2026-12-01 09:03:59' binlog.000042 | mysql -u root -p
+
+# and prove it, on a copy, with a number you can quote
+# restore time 00:07:20, last verified 2026-12-01"""},
+  {'name': 'Monitoring: the four numbers that explain a slow database',
+   'body': 'Four numbers answer most "the database is slow" questions. Connections and threads running, which says whether you are saturated or blocked. Buffer pool hit ratio, which says whether reads are going to disk. The slow query log, which names the statements, not the tables. And replication lag, which says whether a reader is stale. Around those, the OS level numbers that MySQL cannot see: disk latency, because a slow volume looks exactly like a slow query, and CPU steal, because a noisy neighbour on a shared host looks like a database problem. A dashboard that shows these six on one screen turns an hour of guessing into a glance, and the slow query log with long_query_time set low for a day is the cheapest profiling you will ever do.',
+   'lang': 'sql',
+   'code': r"""-- saturation, in one line
+SHOW STATUS WHERE Variable_name IN
+  ('Threads_connected', 'Threads_running', 'Aborted_connects', 'Slow_queries');
+
+-- the statements worth reading, ranked by total time
+SELECT digest_text, count_star AS calls,
+       ROUND(sum_timer_wait / 1e12, 2) AS total_s,
+       ROUND(avg_timer_wait / 1e12, 3) AS avg_s,
+       sum_rows_examined AS rows_examined
+FROM performance_schema.events_statements_summary_by_digest
+ORDER BY sum_timer_wait DESC
+LIMIT 5;
+
+-- replication lag on a replica
+SHOW REPLICA STATUS;
+-- Seconds_Behind_Source: 0
+-- the OS side, which MySQL cannot report: iostat -x 1"""},
+  {'name': 'JSON columns: when they help and when they hurt',
+   'body': 'MySQL has a JSON type with functions to extract and search inside a document, and it is useful for a payload that is genuinely schemaless: a webhook body you store and replay, a set of per tenant settings, an event that changes shape. It is the wrong tool for anything you filter, sort or join on often, because a JSON path is an expression, not a column, and an index on it needs a generated column and a matching index. The rule that keeps schemas honest is to promote a field to a real column the second a query depends on it. JSON also skips the type checking a column gives you, so validation moves into the application, which is fine when you own the writer and dangerous when three services do.',
+   'lang': 'sql',
+   'code': r"""CREATE TABLE webhook_events (
+  id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  received_at DATETIME NOT NULL,
+  body JSON NOT NULL
+);
+
+INSERT INTO webhook_events (received_at, body) VALUES
+  (NOW(), '{"type": "payment.succeeded", "amount": 1250, "currency": "INR"}');
+
+-- extract, and index the extraction rather than the document
+SELECT body->>'$.type' AS kind, COUNT(*)
+FROM webhook_events
+GROUP BY kind;
+
+ALTER TABLE webhook_events
+  ADD COLUMN kind VARCHAR(40) GENERATED ALWAYS AS (body->>'$.type') STORED,
+  ADD INDEX idx_kind (kind);
+
+EXPLAIN SELECT * FROM webhook_events WHERE kind = 'payment.succeeded';
+-- type: ref, key: idx_kind   -> a generated column is the only way to index JSON"""},
+],
   'worked': [
    {'title': 'The order history page that took 1.2 seconds',
     'problem': 'The page lists a customer\'s recent paid orders. There is an index on customer_id, and the team added it months ago when the page was slow the first time. At 4 million orders the page takes 1.2 seconds for a customer with a few thousand orders.',
@@ -298,7 +488,48 @@ WHERE event_name LIKE 'wait/lock/metadata%';''',
    {'title': 'Adding a column with ALTER on a table that is serving traffic',
     'wrong': '''ALTER TABLE orders ADD COLUMN courier_id BIGINT;   -- at noon, on 12M rows''',
     'right': '''ALGORITHM=INSTANT where possible, gh-ost where not, and expand and contract for the rest''',
-    'why': 'Some ALTERs rebuild the table and hold a metadata lock, so every query waits behind the change, and the bigger the table the longer the outage. You find it as a deploy window where latency goes to seconds and connections pile up, and as a migration that "worked in staging" on a table a thousandth the size. State the algorithm, test on a production sized copy, and use a background copy tool for anything that rewrites rows.'}],
+    'why': 'Some ALTERs rebuild the table and hold a metadata lock, so every query waits behind the change, and the bigger the table the longer the outage. You find it as a deploy window where latency goes to seconds and connections pile up, and as a migration that "worked in staging" on a table a thousandth the size. State the algorithm, test on a production sized copy, and use a background copy tool for anything that rewrites rows.'},
+  {'title': 'Adding an index and assuming it will be used',
+   'wrong': 'CREATE INDEX idx_status ON orders (status);  -- and the query still scans',
+   'right': 'check selectivity, then EXPLAIN, then ANALYZE TABLE if the statistics are stale',
+   'why': 'A column with three values is not selective, so reading the table is cheaper than walking the index and fetching most of the rows. You find it in EXPLAIN as type: ALL with a row count near the table size. The fix is a composite index that starts with a selective column, or a covering index, not a second index on the same column.'},
+  {'title': 'Fixing an N+1 by adding a cache',
+   'wrong': 'the page makes 200 queries, so cache the result for a minute',
+   'right': 'fetch the related rows in one query and join them in memory',
+   'why': 'The cache hides the round trips until a cold start or a cache miss, and then the same page takes a second under load. You find it when the first request after a deploy is slow and the rest are fine. Count statements per request and assert a budget in a test.'},
+  {'title': 'Leaving a transaction open across a network call',
+   'wrong': 'BEGIN, insert the order, call the payment API, COMMIT',
+   'right': 'call the API first, then open a transaction for the writes only',
+   'why': 'The undo history it needs is kept for the length of the call, purge falls behind, and every other query pays for the versions. You find it as a rising history list length and a slow drift in latency that resets when the process restarts. Keep transactions short and let the external call live outside them.'},
+  {'title': 'Tuning for speed with unsafe flush settings on money',
+   'wrong': 'innodb_flush_log_at_trx_commit=0 and sync_binlog=0 on a payments database',
+   'right': 'both at 1 for anything that must survive a crash, and accept the cost',
+   'why': 'A power cut loses up to a second of committed transactions, and the loss is invisible until the audit. You find it in a post mortem, not in a benchmark. The throughput you gain is smaller than the reconciliation you will do.'},
+  {'title': 'Sizing the pool by the request rate',
+   'wrong': 'pool of 50 per instance across 20 instances against a 151 connection limit',
+   'right': 'a small pool sized to the database, with a wait timeout and a queue in the app',
+   'why': 'A thousand connections is a thousand threads on the database, and the errors arrive as too many connections rather than as slowness. You find it at the first traffic peak. Size from cores, not from requests, and let the application wait.'},
+  {'title': 'Setting the buffer pool to the size of the database',
+   'wrong': 'innodb_buffer_pool_size = the disk used by the data directory',
+   'right': 'sized to the working set, leaving memory for connections and the OS',
+   'why': 'The pool competes with the rest of the process and the page cache, and a host that swaps is slower than one with a smaller pool. You find it as IO wait with a hit ratio that never improves. Read the hit ratio and pages free, then size from what the workload touches.'},
+  {'title': 'Partitioning to make a query faster',
+   'wrong': 'PARTITION BY HASH(user_id) and then query by created_at',
+   'right': 'partition on the column the queries filter on, or do not partition at all',
+   'why': 'A query without the partition key opens every partition, so it is slower than the unpartitioned table it replaced. You find it in EXPLAIN with every partition listed. Partition for retention and for a predicate you actually filter on.'},
+  {'title': 'A backup that has never been restored',
+   'wrong': 'a nightly dump and a dashboard that says it succeeded',
+   'right': 'a restore rehearsed on a copy, timed, with the binlog replay included',
+   'why': 'The failure is discovered at the worst moment, usually as a missing parameter or an expired binlog. You find it during the incident instead of before it. Restore to a scratch host monthly and write down the restore time.'},
+  {'title': 'Reading only the average query time',
+   'wrong': 'average latency is 4ms, so the database is healthy',
+   'right': 'p95 and p99, the slow query log, and the OS disk latency beside them',
+   'why': 'An average hides the query that takes two seconds for one user in twenty, and a slow volume looks exactly like a slow query from inside MySQL. You find it in a complaint, not on the dashboard. Put percentiles and disk latency on the same screen.'},
+  {'title': 'Indexing a JSON path without a generated column',
+   'wrong': 'CREATE INDEX idx_type ON events ((body->>"$.type"));',
+   'right': 'a stored generated column for the field, and an index on the column',
+   'why': 'A functional index over an expression is fragile across versions and does not help every query shape, while a stored column is a normal column the optimizer understands. You find it as an index that exists and is never chosen. Promote a JSON field to a column the moment a query depends on it.'},
+],
   'interview': [
    {'q': 'What does an index cost, and how do you decide what to index?',
     'a': 'An index costs disk and write time, because every insert, update and delete maintains it, and it costs memory in the buffer pool. I index what the queries filter and sort by, in the order the query uses those columns, and I drop indexes nothing uses. The test is EXPLAIN on the real queries, not a feeling about which columns look important.'},
@@ -319,7 +550,32 @@ WHERE event_name LIKE 'wait/lock/metadata%';''',
    {'q': 'What is the difference between utf8 and utf8mb4, and why does it matter?',
     'a': 'MySQL\'s utf8 is a three byte subset that cannot store characters outside the basic plane, so emoji and some scripts fail or get truncated. utf8mb4 is real UTF-8. It matters because the failure appears as an insert error or mojibake long after the schema was created, and because columns with different collations cannot be joined on an index.'},
    {'q': 'How do you change the schema of a large table without downtime?',
-    'a': 'Pick the cheapest mechanism that does the job: ALGORITHM=INSTANT for a column that needs no rewrite, INPLACE with LOCK=NONE for an index, and a background copy tool like gh-ost when the change rewrites rows. For a rename or a type change I use expand and contract: add the new column, backfill in batches, deploy code that writes both and reads the new one, then drop the old column in a later release. I state the algorithm so the statement fails rather than quietly locking the table.'}],
+    'a': 'Pick the cheapest mechanism that does the job: ALGORITHM=INSTANT for a column that needs no rewrite, INPLACE with LOCK=NONE for an index, and a background copy tool like gh-ost when the change rewrites rows. For a rename or a type change I use expand and contract: add the new column, backfill in batches, deploy code that writes both and reads the new one, then drop the old column in a later release. I state the algorithm so the statement fails rather than quietly locking the table.'},
+  {'q': 'Why would the optimizer ignore an index that exists?',
+   'a': 'Because the index is not worth it for that query. If the predicate matches a large share of the rows, or the column has three distinct values, a scan reads less work than walking the tree and fetching most rows. The other cause is stale statistics, which ANALYZE TABLE fixes. I read EXPLAIN, look at rows and type, then decide whether a composite or covering index would actually change the plan.'},
+  {'q': 'What is selectivity, and how does it decide an index?',
+   'a': 'The ratio of distinct values to rows. A unique id is highly selective and an index on it prunes to one row; a status flag is not, and the index prunes almost nothing. For a composite index, the order of the columns sets how much a prefix can prune, which is why the selective column comes first and why a query that skips the first column cannot use it well.'},
+  {'q': 'How do you find an N+1 query?',
+   'a': 'Count statements per request rather than reading the ORM code. Enable the query log for a minute, or assert a statement budget in a test around the page. The fix is to fetch the related rows in one query, either a join or an IN query, and assemble in memory. A cache hides it until the first cold request and then the page is slow again.'},
+  {'q': 'What does MVCC buy you, and what does it cost?',
+   'a': 'Readers never block writers, because a consistent read reconstructs an older version from the undo log. The cost is that old versions must be kept while a snapshot needs them, so a long transaction grows the history list and slows purge. I watch transaction age and history list length, and I keep transactions short rather than adding memory.'},
+  {'q': 'What is the difference between the redo log and the binary log?',
+   'a': 'The redo log is InnoDB crash recovery: it makes a committed transaction durable. The binary log is replication and point in time recovery: it is what a replica replays and what a restore rolls forward. A commit can be durable locally and still not have reached a replica, which is the difference between a crash and replication lag.'},
+  {'q': 'How much can a crash lose, and what decides it?',
+   'a': 'innodb_flush_log_at_trx_commit and sync_binlog. At 1 and 1 nothing committed is lost, at the cost of a flush per commit. At 0 or 2 you gain throughput and can lose up to a second of commits, which is an acceptable trade on a cache and not on a ledger. I set both to the safe value on anything holding money.'},
+  {'q': 'How many connections should a pool have?',
+   'a': 'Few, and sized from the database rather than from the request rate: a small multiple of the cores serving queries, per instance, multiplied by the number of instances to stay under max_connections. Requests queue in the application with a wait timeout, which is better than a thousand threads context switching inside MySQL. Threads_running rather than Threads_connected tells you whether you are saturated.'},
+  {'q': 'How do you size the buffer pool?',
+   'a': 'To the working set, not the database. A read that hits the pool avoids disk, so the number to watch is the hit ratio and the pages read per second, and the mistake in both directions is common: too small and every query waits on IO, too large and the process competes with the OS for memory. On a dedicated host it takes most of the memory; on a shared one it leaves room for connections and the page cache.'},
+  {'q': 'When is partitioning worth it?',
+   'a': 'When queries filter on the partition key, so the optimizer prunes, or when retention is the goal, because DROP PARTITION is instant where a million row DELETE holds locks and grows the undo log. It is not an index: a query without the key opens every partition. Range by time for events, and never hash on a column the queries do not use.'},
+  {'q': 'How do you prove a backup is real?',
+   'a': 'Restore it to a scratch host, replay the binlog to a chosen second, and time it. A dump that reports success proves the dump ran, not that the restore works. I keep a physical base backup for speed, the binlogs for the point in time part, and a written restore time from the last rehearsal.'},
+  {'q': 'Which numbers do you put on a database dashboard?',
+   'a': 'Threads running and connected, buffer pool hit ratio, slow query count and the top statements by total time, replication lag, and the OS disk latency and CPU steal. The last two matter because a slow volume and a noisy neighbour look identical to a slow query from inside MySQL. Percentiles rather than averages, because the average hides the query that hurts.'},
+  {'q': 'When do you use a JSON column?',
+   'a': 'For a payload that is genuinely schemaless: a stored webhook body, per tenant settings, an event whose shape changes. Not for anything filtered or joined often, because a JSON path is an expression rather than a column and indexing it needs a generated column. The moment a query depends on a field, I promote it to a real column.'},
+],
   'practice': [
    {'task': 'Take one slow query from a real application, run EXPLAIN, add or reorder an index, and show the plan before and after with the real row counts.',
     'good': 'The before plan quoted with type, rows and Extra, the index justified by the filter and sort order, and the after plan showing fewer rows and no filesort. A good answer says which index was dropped and why the new one replaces it.'},
@@ -644,4 +900,7 @@ FROM information_schema.columns a, information_schema.columns b LIMIT 3000000;''
 
 INTERVIEW_KINDS = [
  "fundamentals", "fundamentals", "debugging", "practical", "system design",
- "debugging", "debugging", "system design", "fundamentals", "practical"]
+ "debugging", "debugging", "system design", "fundamentals", "practical",
+ "debugging", "fundamentals", "debugging", "system design", "fundamentals",
+ "fundamentals", "practical", "practical", "system design", "debugging",
+ "debugging", "practical"]
